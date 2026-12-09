@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 IS_WINDOWS = os.name == "nt"
+NEXT = "next"  # a stage handler's "continue with the next stage of the configured pipeline"
 
 
 def now_iso() -> str:
@@ -49,7 +50,8 @@ def read_text(path: Path | str, default: str | None = None) -> str | None:
     p = Path(path)
     if not p.exists():
         return default
-    return p.read_text(encoding="utf-8", errors="replace")
+    # utf-8-sig drops the BOM Windows PowerShell 5.1 adds (`Set-Content -Encoding utf8`), which json.loads rejects.
+    return p.read_text(encoding="utf-8-sig", errors="replace")
 
 
 def write_text(path: Path | str, text: str) -> Path:

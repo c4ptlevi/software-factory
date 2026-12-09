@@ -41,17 +41,21 @@ In the PR branch: `docs/factory/<id>/` (design.md, design.json, verification-pla
    `loop.max_replans`. A falsified environment/domain assumption re-plans immediately.
 4. **publish** opens a PR with the design, plan, proof report (per-requirement status: proved / proved-trusting /
    tested / failed) and `reproduce_proof.py`.
-5. After every phase the agent writes a retrospective (learned, reusable, undocumented, pitfalls, skills used and
-   how helpful they were) → `<home>/memory/<id>/` and the Obsidian vault `<home>/vault/`.
+5. Each phase agent also writes a retrospective in the same call (learned, reusable, undocumented, pitfalls,
+   skills used) → `<home>/memory/<id>/` and the Obsidian vault `<home>/vault/`.
 6. **wrapup**: the librarian turns memories into vault notes and new skills; skills are graded and curated.
+   Extra stages (docs, changelog, …) can be added to `pipeline` in the config; they run after code and their
+   changes are kept only if validation still passes.
 
 ## Skills
 
 - `{{SF}} skills list` — catalog with origin and status · `{{SF}} skills scan [--full]` — usage from Copilot sessions
-- `{{SF}} skills grade` — score (agent ratings, outcomes, evals, trigger rate) + recommendation
-  (keep / promote / update / merge / discard / observe)
-- `{{SF}} skills eval [names…]` — run each skill's evals.json with and without the skill
-- `{{SF}} skills curate [--apply]` — apply update / merge / discard (snapshots go to `<home>/skills-archive`)
+- `{{SF}} skills grade` — score = mean(phase success of the sessions that used it, eval pass rate); agents'
+  self-ratings are shown but not scored; recommendation keep / promote / update / merge / discard / observe
+- `{{SF}} skills eval [names…] [--ab]` — run each skill's evals.json (`--ab`: also without the skill, to measure lift)
+- `{{SF}} skills curate [--apply]` — apply update / merge / discard (snapshots go to `<home>/skills-archive`);
+  changes to seed skills become proposals in `<home>/curation/proposals/`
+- `{{SF}} skills apply [NAME]` — list pending seed-skill proposals, or apply one (then review it with `git diff`)
 
 ## Troubleshooting
 
@@ -59,4 +63,6 @@ In the PR branch: `docs/factory/<id>/` (design.md, design.json, verification-pla
 - Lean not found → install elan and set `env.ELAN_HOME` in `factory.local.json`.
 - Statuses: `running` · `validated` · `published` · `published-unverified` (PR opened with failing evidence, marked
   in the proof) · `failed` · `done`. Why a round failed: `<home>/runs/<id>/history.md` and `reports/`.
+- `! error` lines in `{{SF}} status <id>` are bookkeeping failures (retrospective, librarian, skills); the run's
+  code result is unaffected.
 - To retry a failed task with more budget: `{{SF}} run --task-file <home>/runs/<id>/task.md --max-iterations 5 --max-replans 3`.

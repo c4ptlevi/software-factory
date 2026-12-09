@@ -104,7 +104,7 @@ def cmd_resume(args, cfg, home) -> int:
     if args.no_watch:
         f.state["options"]["watch"] = False
         if f.state["stage"] == "watch":
-            f.state["stage"] = "wrapup"
+            f.state["stage"] = f.next_stage("watch")
     if f.state["stage"] == "done":
         log("run already finished")
         print(summarize(f.state))
@@ -134,6 +134,8 @@ def cmd_status(args, cfg, home) -> int:
                 print(f"  {a['phase']:9} {a['attempt']:10} {a['session_id'][:8]} "
                       f"{'ok' if a.get('success') else 'FAIL' if a.get('success') is False else '-':4} "
                       f"{a.get('duration', 0):>7}s skills={','.join(a.get('skills') or []) or '-'}")
+            for e in state.get("maintenance_errors") or []:
+                print(f"  ! {e['error']}")
             print(f"  run dir:  {home / 'runs' / run_id}\n  worktree: {state['worktree']}")
         return 0
     for p in sorted((home / "runs").glob("*/state.json")):
@@ -208,9 +210,26 @@ def cmd_skills(args, cfg, home) -> int:
         cat = skills.catalog(home)
         skills.ensure_meta(cat)
         if args.action == "list":
+            pending = skills.pending_proposals(home)
             for n, i in sorted(cat.items()):
                 meta = i.meta or {}
-                print(f"{n:34} {i.origin:10} {meta.get('status', '-'):10} v{meta.get('version', '-')}  {i.description[:80]}")
+                flag = "  [proposal pending]" if n in pending else ""
+                print(f"{n:34} {i.origin:10} {meta.get('status', '-'):10} v{meta.get('version', '-')}  "
+                      f"{i.description[:80]}{flag}")
+        elif args.action == "apply":
+            if not args.names:
+                pending = skills.pending_proposals(home)
+                for n, rec in sorted(pending.items()):
+                    print(f"{n}: {skills.proposals_dir(home) / n}  absorbs={','.join(rec.get('absorbs', [])) or '-'}")
+                print("nothing pending" if not pending else "review a proposal, then: sf skills apply NAME")
+            for name in args.names:
+                try:
+                    rec = skills.apply_proposal(home, cat, name)
+                except ValueError as exc:
+                    log(f"error: {exc}")
+                    return 2
+                print(f"applied the curator's proposal to {rec['applied_to']} (previous version: "
+                      f"{rec['previous_version']}); review with git diff before committing")
         elif args.action == "scan":
             print(skills.scan_sessions(ledger, full=args.full))
         elif args.action == "grade":
@@ -353,8 +372,8 @@ def build_parser() -> argparse.ArgumentParser:
     common(sub.add_parser("librarian", help="(re)build vault notes and skills from a run's memories"), True, True
            ).set_defaults(func=cmd_librarian)
     sp = common(sub.add_parser("skills", help="skill tracking, grading, evals and curation"))
-    sp.add_argument("action", choices=["list", "scan", "grade", "eval", "curate"])
-    sp.add_argument("names", nargs="*", help="skills to evaluate (eval)")
+    sp.add_argument("action", choices=["list", "scan", "grade", "eval", "curate", "apply"])
+    sp.add_argument("names", nargs="*", help="skills to evaluate (eval) or proposals to apply (apply)")
     sp.add_argument("--full", action="store_true", help="rescan every session (scan)")
     sp.add_argument("--ab", action="store_true", help="eval: also run each case without the skill (A/B baseline)")
     sp.add_argument("--apply", action="store_true", help="apply curation actions (curate)")

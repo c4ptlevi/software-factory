@@ -3,14 +3,16 @@
   intake -> design (design.md + design.json: requirements R*, assumptions A*, decisions D*)
          -> verify (Lean spec + evidence plan + tests) -> plan-check (fix loop) -> freeze -> baseline
          -> code <-> validate (bounded) ... exhausted / falsified assumption -> replan (back to design)
+         -> [custom stages: kept only if validation still passes]
          -> publish PR (design + verification plan + proof) -> watch PR comments (revision rounds)
          -> wrapup: librarian (Obsidian vault + new skills) and skill grading / evals / curation
-Every agent phase is followed by a retrospective in the same Copilot session (memory files).
+The stage order comes from `pipeline` in factory.json. Every agent phase ends with a retrospective (memory files).
 """
 from __future__ import annotations
 
 import json
 import platform
+import re
 import shutil
 import time
 from pathlib import Path
@@ -25,12 +27,15 @@ from .copilot import AgentResult, CopilotRunner
 from .git import Git, GitError
 from .github import MARKER, GitHub
 from .intake import Task, render_task_md
-from .util import (IS_WINDOWS, append_jsonl, log, new_run_id, now_iso, python_exe, read_json, read_text, tail,
+from .util import (IS_WINDOWS, NEXT, append_jsonl, log, new_run_id, now_iso, python_exe, read_json, read_text, tail,
                    write_json, write_text)
 
 SF_SCRIPT = FACTORY_ROOT / "sf.py"
 BODY_LIMIT = 60000
 PRIORITIES = {"must", "should", "could"}
+BUILTIN_STAGES = ("design", "verify", "code", "publish", "watch", "wrapup")
+RESERVED_STAGES = {"done", NEXT, "respond", "librarian", "curate", "retro", "eval", "judge"}
+STAGE_NAME = re.compile(r"^[a-z][a-z0-9_-]*$")
 GIT_EXCLUDES = """# software-factory: never commit tool/test byproducts
 __pycache__/
 *.py[cod]
@@ -103,9 +108,42 @@ def check_design(docs: vf.Docs) -> list[str]:
     return errors
 
 
+def check_pipeline(cfg: dict) -> list[str]:
+    """`pipeline` = design, verify, code, then optional custom stages, then any of publish, watch, wrapup."""
+    pipe = get(cfg, "pipeline", list(BUILTIN_STAGES))
+    if not isinstance(pipe, list) or not all(isinstance(s, str) for s in pipe):
+        return ["`pipeline` must be a list of stage names"]
+    errors: list[str] = []
+    dup = sorted({s for s in pipe if pipe.count(s) > 1})
+    if dup:
+        errors.append(f"stages listed more than once: {', '.join(dup)}")
+    if pipe[:3] != ["design", "verify", "code"]:
+        errors.append("the pipeline must start with design, verify, code")
+    rest = pipe[3:]
+    custom = [s for s in rest if s not in BUILTIN_STAGES]
+    tail_stages = [s for s in rest if s in BUILTIN_STAGES]
+    if rest != custom + tail_stages:
+        errors.append("custom stages go between code and publish/watch/wrapup (their changes are re-validated "
+                      "before anything is published)")
+    if tail_stages != [s for s in BUILTIN_STAGES if s in tail_stages]:
+        errors.append("publish, watch and wrapup must stay in that order")
+    if "watch" in pipe and "publish" not in pipe:
+        errors.append("watch needs publish (there is no PR to watch otherwise)")
+    for s in custom:
+        if s in RESERVED_STAGES or not STAGE_NAME.match(s):
+            errors.append(f"'{s}' cannot be a stage name (reserved, or not lowercase letters/digits/-/_)")
+        elif not get(cfg, f"phases.{s}.brief"):
+            errors.append(f"custom stage '{s}' needs phases.{s}.brief (path to its markdown brief)")
+    return errors
+
+
 class Factory:
     def __init__(self, cfg: dict, home: Path, state: dict):
+        errors = check_pipeline(cfg)
+        if errors:
+            raise FactoryError("invalid `pipeline` in the config: " + "; ".join(errors))
         self.cfg = cfg
+        self.pipeline: list[str] = list(get(cfg, "pipeline", list(BUILTIN_STAGES)))
         self.home = home
         self.state = state
         self.run_id: str = state["run_id"]
@@ -125,6 +163,9 @@ class Factory:
     @classmethod
     def create(cls, cfg: dict, home: Path, task: Task, repo: Path, *, publish: bool = True,
                watch: bool = True) -> "Factory":
+        errors = check_pipeline(cfg)
+        if errors:
+            raise FactoryError("invalid `pipeline` in the config: " + "; ".join(errors))
         root = Git.toplevel(repo)
         if not root:
             raise FactoryError(f"{repo} is not inside a git repository")
@@ -160,7 +201,8 @@ class Factory:
             "repo": str(root), "worktree": str(worktree), "branch": branch, "remote": remote,
             "remote_branch": remote_branch, "base_sha": start, "round_base": start, "base_branch": base_branch,
             "task": {"title": task.title, "source": task.source, "pr": task.pr},
-            "options": {"publish": bool(publish and has_remote), "watch": bool(watch)},
+            "options": {"publish": bool(publish and has_remote),
+                        "watch": bool(watch and get(cfg, "watch.enabled", True))},
             "revision": 0, "replan": 0, "replans_total": 0, "code_iter": 0, "attempts": [], "failures": [],
             "validation": None, "freeze_commit": None, "pr": pr_state, "feedback_seen": list(task.feedback_ids),
             "watch": {}, "validated_evidence": [], "last_failure_report": None, "change_request": None,
@@ -203,6 +245,19 @@ class Factory:
         return f"r{self.state['revision']}p{self.state['replan']}" + (f"i{iteration}" if iteration else "")
 
     # ================================================================== driving
+    def next_stage(self, stage: str) -> str:
+        if stage in self.pipeline:
+            i = self.pipeline.index(stage)
+            return self.pipeline[i + 1] if i + 1 < len(self.pipeline) else "done"
+        return self.resolve(stage)
+
+    def resolve(self, target: str) -> str:
+        """A jump to a stage the pipeline leaves out lands on the next built-in stage the pipeline has."""
+        if target == "done" or target in self.pipeline:
+            return target
+        start = BUILTIN_STAGES.index(target) + 1 if target in BUILTIN_STAGES else BUILTIN_STAGES.index("publish")
+        return next((s for s in BUILTIN_STAGES[start:] if s in self.pipeline), "done")
+
     def drive(self, stop: set[str] | frozenset[str] = frozenset()) -> None:
         handlers = {"design": self.phase_design, "verify": self.phase_verify, "code": self.phase_code,
                     "publish": self.phase_publish, "watch": lambda: watch_mod.watch(self), "wrapup": self.phase_wrapup}
@@ -210,8 +265,8 @@ class Factory:
             stage = self.state["stage"]
             log(f"===== {stage} [{self.label()}] =====")
             self.event("stage", to=stage)
-            nxt = handlers[stage]()
-            self.state["stage"] = nxt
+            nxt = handlers[stage]() if stage in handlers else self.phase_custom(stage)
+            self.state["stage"] = self.next_stage(stage) if nxt == NEXT else self.resolve(nxt)
             self.save()
 
     def run(self) -> dict:
@@ -255,12 +310,15 @@ class Factory:
 
     def agent(self, phase: str, *, attempt: str, brief: Path | None = None, prompt: str | None = None,
               resume: str | None = None, deny: list[str] | tuple = (), cwd: Path | None = None,
-              timeout_min: float | None = None) -> AgentResult:
+              timeout_min: float | None = None, retro: bool = True) -> AgentResult:
         pcfg = get(self.cfg, f"phases.{phase}", {}) or {}
         if prompt is None:
             prompt = (f"You are the {phase} agent of the software factory (run {self.run_id}). Read your brief at "
                       f"{brief} and carry it out completely and autonomously; nobody can answer questions. "
                       f"Finish with a short summary of what you did.")
+        if retro and get(self.cfg, "memory.retro_after_each_phase", True):
+            prompt += " " + memory.retro_request(run_id=self.run_id, phase=phase, attempt=attempt,
+                                                 run_dir=self.run_dir, memory_dir=self.memory_dir, fresh=not resume)
         n = sum(1 for a in self.state["attempts"] if a["phase"] == phase and a["attempt"] == attempt)
         log_path = self.run_dir / "logs" / f"{phase}-{attempt}{f'-{n}' if n else ''}.jsonl"
         res = self.runner.run(
@@ -279,7 +337,7 @@ class Factory:
         return res
 
     def outcome(self, phase: str, attempt: str, res: AgentResult, success: bool, detail: str) -> None:
-        """Record whether the phase achieved its goal, then ask the same session what it learned."""
+        """Record whether the phase achieved its goal and collect the phase's retrospective (memory)."""
         self.ledger.record_outcome(res.session_id, self.run_id, phase, attempt, success, detail[:2000])
         for a in reversed(self.state["attempts"]):
             if a["session_id"] == res.session_id:
@@ -294,8 +352,10 @@ class Factory:
                 cwd=self.worktree, run_dir=self.run_dir, memory_dir=self.memory_dir, vault=self.vault,
                 agent_result=res, outcome=("SUCCESS: " if success else "FAILED: ") + detail[:500])
             self.ledger.record_feedback(retro)
+            if not retro["captured"]:
+                self.maintenance_error(f"retrospective {phase} {attempt}", "the agent wrote no retrospective")
         except Exception as exc:  # memory must never break the loop
-            log(f"retrospective for {phase} {attempt} failed: {exc}")
+            self.maintenance_error(f"retrospective {phase} {attempt}", exc)
 
     def history_path(self) -> Path:
         return self.run_dir / "history.md"
@@ -335,7 +395,7 @@ class Factory:
         self.git.commit_all(f"factory: design ({att})\n\n{design.get('title', '')}")
         counts = {k: len(pk._ids(design, k)) for k in ("requirements", "assumptions", "decisions")}
         self.outcome("design", att, res, True, f"design written: {counts}")
-        return "verify"
+        return NEXT
 
     # ================================================================== verification plan
     def phase_verify(self) -> str:
@@ -365,7 +425,7 @@ class Factory:
                     note = f" ({len(warnings)} warning(s))" if warnings else ""
                     self.outcome("verify", att, res, True, f"plan frozen at {self.state['freeze_commit'][:10]}; "
                                                            f"baseline behaved as planned{note}")
-                    return "code"
+                    return NEXT
                 if falsified and get(self.cfg, "validation.replan_on_falsified_assumption", True):
                     reason = f"baseline falsified assumption(s) {', '.join(falsified)} before any code was written"
                     self.outcome("verify", att, res, False, reason)
@@ -424,6 +484,12 @@ class Factory:
         return errors, warnings, falsified, rpt
 
     # ================================================================== code <-> validate
+    def frozen_deny(self) -> list[str]:
+        """Deny rules for the file-edit tool. Shell writes are not covered: validate() restores tampered files."""
+        rel = self.docs.rel
+        locked = sorted((read_json(self.docs.path(vf.LOCK_FILE)) or {}).get("files") or [])
+        return [f"write({rel}/**)"] + [f"write({f})" for f in locked if not f.startswith(rel + "/")]
+
     def phase_code(self) -> str:
         d = self.docs
         lock = read_json(d.path(vf.LOCK_FILE)) or {}
@@ -431,7 +497,7 @@ class Factory:
             raise FactoryError("no verification lock: the verify phase has not completed")
         max_iter = int(get(self.cfg, "loop.max_code_iterations", 3))
         locked = sorted(lock["files"])
-        deny = [f"write({d.rel}/**)"] + [f"write({f})" for f in locked if not f.startswith(d.rel + "/")]
+        deny = self.frozen_deny()
         report = self.state.get("last_failure_report")
         session: str | None = None
         for i in range(int(self.state.get("code_iter") or 0) + 1, max_iter + 1):
@@ -455,7 +521,7 @@ class Factory:
             if vr.passed:
                 self.state["last_failure_report"] = None
                 self.outcome("code", att, res, True, f"validation passed: Lean ok, {ok}/{total} evidence checks")
-                return "publish"
+                return NEXT
             design, plan = vf.load(d)
             rpt = self.report(f"failure-{att}.md", vf.failure_report(design, plan, vr))
             report = str(rpt)
@@ -469,6 +535,41 @@ class Factory:
                                    f"{', '.join(vr.falsified)}: the design rests on something untrue", rpt)
         return self.replan(f"validation still failing after {max_iter} implementation iteration(s)",
                            Path(report) if report else None)
+
+    # ================================================================== custom stages
+    def custom_brief(self, name: str) -> Path:
+        spec = str(get(self.cfg, f"phases.{name}.brief", "") or "")
+        if not spec:
+            raise FactoryError(f"stage '{name}' is not configured (phases.{name}.brief)")
+        p = Path(spec).expanduser()
+        for cand in [p] if p.is_absolute() else [self.worktree / p, memory.TEMPLATES / p]:
+            if cand.is_file():
+                return cand
+        raise FactoryError(f"brief for stage '{name}' not found: {spec} (absolute, repo-relative or a factory template)")
+
+    def phase_custom(self, name: str) -> str:
+        """A configured extra step on the validated code (docs, changelog, ...): kept only if validation still passes."""
+        att = self.label()
+        before = self.git.head()
+        prev_vr, prev_validation = self.last_vr, self.state.get("validation")
+        brief = self.brief(f"{name}-{att}", str(self.custom_brief(name)), stage=name)
+        res = self.agent(name, brief=brief, attempt=att, deny=self.frozen_deny())
+        self.git.commit_all(f"factory: {name} ({att})")
+        if self.git.head() == before:
+            self.outcome(name, att, res, res.ok, "no changes" if res.ok else f"agent exited with {res.exit_code}")
+            return NEXT
+        vr = self.validate(f"{name}-{att}")
+        ok, total = vr.counts()
+        if vr.passed:
+            self.outcome(name, att, res, True, f"changes kept: validation still passes ({ok}/{total} evidence)")
+            return NEXT
+        design, plan = vf.load(self.docs)
+        rpt = self.report(f"failure-{name}-{att}.md", vf.failure_report(design, plan, vr))
+        log(f"{name} broke validation; its changes are reverted (report: {rpt})")
+        self.git.reset_hard(before)
+        self.last_vr, self.state["validation"] = prev_vr, prev_validation
+        self.outcome(name, att, res, False, f"changes reverted: validation failed ({ok}/{total} evidence), see {rpt}")
+        return NEXT
 
     def validate(self, tag: str) -> vf.ValidationResult:
         lock = read_json(self.docs.path(vf.LOCK_FILE)) or {}
@@ -541,8 +642,9 @@ class Factory:
         self.state.pop("revision_failed", None)
         self.save()
 
-    # ================================================================== publish
-    def phase_publish(self) -> str:
+    # ================================================================== proof + publish
+    def prove(self) -> tuple[vf.ValidationResult, str]:
+        """Write proof.json / proof.md for the current commit (re-validating if the code changed since)."""
         d = self.docs
         lock = read_json(d.path(vf.LOCK_FILE)) or {}
         vr = self.last_vr if self.last_vr and self.last_vr.commit == self.git.head() else self.validate("final")
@@ -563,13 +665,17 @@ class Factory:
             self.state["validated_evidence"] = sorted(k for k, r in vr.results.items() if r["passed"])
             if not self.state["revision"]:
                 self.state["status"] = "validated"
+        self.state["proof_commit"] = self.git.head()
         self.save()
+        return vr, proof_md
+
+    def phase_publish(self) -> str:
+        vr, proof_md = self.prove()
         if not (self.state["options"]["publish"] and get(self.cfg, "publish.enabled", True)):
             log(f"not publishing: the result is on branch {self.state['branch']} in {self.worktree}")
-            return "wrapup"
+            return NEXT
         self.push_and_pr(vr.passed, proof_md)
-        watching = self.state["options"]["watch"] and get(self.cfg, "watch.enabled", True) and self.state.get("pr")
-        return "watch" if watching else "wrapup"
+        return NEXT
 
     def push_and_pr(self, passed: bool, proof_md: str) -> None:
         gh = self.gh()
@@ -631,10 +737,6 @@ class Factory:
                  f"`python {d.relpath(vf.REPRODUCE)}`",
                  "4. Comment on this PR to request changes: the factory re-plans, re-verifies and replies.", ""]
         task = read_text(self.run_dir / "task.md", "") or ""
-        review = self.state.get("review") or {}
-        extra = []
-        if review.get("suggestions"):
-            extra += ["### Reviewer notes", ""] + [f"- {s}" for s in review["suggestions"]] + [""]
         proof = proof_md.split("\n", 1)[1] if proof_md.startswith("# ") else proof_md
         proof_section = ["## Verification proof", proof]
 
@@ -644,7 +746,7 @@ class Factory:
                 text = text[:limit] + "\n\n…(truncated; see the file in this PR)"
             return [f"<details><summary>{title}</summary>", "", text, "", "</details>", ""]
 
-        fixed = len("\n".join(head + extra)) + 600
+        fixed = len("\n".join(head)) + 600
         proof_budget = min(len(proof), max(8000, BODY_LIMIT // 2))
         if len(proof) > proof_budget:
             proof_section = ["## Verification proof", proof[:proof_budget] + "\n\n…(truncated; see proof.md)"]
@@ -653,27 +755,39 @@ class Factory:
                     + details("📐 Design", read_text(d.path(vf.DESIGN_MD), "") or "", remaining * 5 // 12)
                     + details("🧪 Verification plan (frozen before implementation)",
                               read_text(d.path(vf.PLAN_MD), "") or "", remaining * 5 // 12))
-        body = "\n".join(head + sections + extra + proof_section)
+        body = "\n".join(head + sections + proof_section)
         return body[:BODY_LIMIT]
 
     # ================================================================== knowledge + skills
+    def maintenance_error(self, what: str, error: BaseException | str) -> None:
+        """Memory/knowledge/skill upkeep never stops a run, but its failures stay visible in the run state."""
+        msg = f"{what}: {error if isinstance(error, str) else f'{type(error).__name__}: {error}'}"[:500]
+        log(f"WARNING {msg}")
+        self.state.setdefault("maintenance_errors", []).append({"ts": now_iso(), "error": msg})
+        self.event("maintenance_error", error=msg)
+        self.save()
+
     def phase_wrapup(self) -> str:
+        if read_json(self.docs.path(vf.LOCK_FILE)) and self.state.get("proof_commit") != self.git.head():
+            self.prove()  # pipelines without publish still end with a proof report
         memory.ensure_index(self.vault)
         if get(self.cfg, "knowledge.run_librarian", True):
             try:
                 self.librarian()
             except Exception as exc:
-                log(f"librarian failed: {exc}")
+                self.maintenance_error("librarian", exc)
         try:
             self.skills_maintenance()
         except Exception as exc:
-            log(f"skills maintenance failed: {exc}")
+            self.maintenance_error("skills maintenance", exc)
         if self.state["status"] == "running":
             self.state["status"] = "done"
         self.state["finished"] = now_iso()
         memory.write_run_note(self.vault, self.state)
-        log(f"run {self.run_id} finished: {self.state['status']}")
-        return "done"
+        errors = self.state.get("maintenance_errors") or []
+        log(f"run {self.run_id} finished: {self.state['status']}"
+            + (f" ({len(errors)} memory/skills error(s); see `sf status {self.run_id}`)" if errors else ""))
+        return NEXT
 
     def librarian(self) -> None:
         inputs = memory.librarian_inputs(self.home / "memory", self.run_id, self.run_dir)
@@ -684,10 +798,13 @@ class Factory:
         brief = self.brief("librarian", "librarian.md", inputs=inputs, catalog=listing,
                            run_summary=json.dumps(summary, indent=2, default=str)[:6000],
                            memory_dir=self.memory_dir)
-        res = self.agent("librarian", brief=brief, attempt=f"r{self.state['revision']}", cwd=self.home)
+        res = self.agent("librarian", brief=brief, attempt=f"r{self.state['revision']}", cwd=self.home, retro=False)
         self.ledger.record_outcome(res.session_id, self.run_id, "librarian", f"r{self.state['revision']}", res.ok,
                                    "librarian finished" if res.ok else "librarian failed")
         skills.ensure_meta(skills.catalog(self.home))
+        if not res.ok:
+            raise FactoryError(f"the librarian agent exited with code {res.exit_code}"
+                               f"{' (timed out)' if res.timed_out else ''}")
 
     def skills_maintenance(self) -> None:
         scfg = get(self.cfg, "skills", {}) or {}
@@ -722,6 +839,8 @@ class Factory:
 def summarize(state: dict) -> str:
     v = state.get("validation") or {}
     pr = state.get("pr") or {}
+    errors = len(state.get("maintenance_errors") or [])
     return (f"{state['run_id']}  stage={state['stage']}  status={state['status']}  rev={state['revision']}  "
             f"replans={state.get('replans_total', 0)}  validation="
-            f"{(str(v.get('passed_count')) + '/' + str(v.get('total'))) if v else '-'}  pr={pr.get('url') or '-'}")
+            f"{(str(v.get('passed_count')) + '/' + str(v.get('total'))) if v else '-'}  pr={pr.get('url') or '-'}"
+            + (f"  maintenance_errors={errors}" if errors else ""))

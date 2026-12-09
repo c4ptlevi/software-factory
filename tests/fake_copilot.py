@@ -11,6 +11,8 @@ events. Behaviour is switched by a scenario JSON file (env FAKE_COPILOT_SCENARIO
   librarian_skill      b   the librarian creates a generated skill with evals (default true)
   skills               {role: [skill names invoked]}
   ratings              {skill: {helpful, worked, notes}} used in retrospectives
+  retro_missing        [roles] that skip the in-call retrospective (the factory then resumes the session for it)
+  custom_breaks        b   the custom-step role breaks mathx.clamp instead of writing CHANGELOG.md
   exit_codes           {role: code}
 
 State (session roles, call counters, call log) lives in env FAKE_COPILOT_STATE. When FAKE_COPILOT_SESSIONS is set,
@@ -170,6 +172,9 @@ def backticked(text: str, pattern: str) -> str | None:
     return m.group(1) if m else None
 
 
+RETRO_OUT = r"retrospective JSON `([^`]+)`"
+
+
 class Fake:
     def __init__(self, args: dict):
         self.args = args
@@ -285,10 +290,12 @@ class Fake:
         return f"implemented clamp (call {n}{', buggy' if buggy else ''})"
 
     def do_retro(self) -> str:
-        brief = brief_path(self.prompt)
-        text = brief.read_text(encoding="utf-8") if brief and brief.exists() else ""
-        out = backticked(text, r"Write \*\*only\*\* this JSON file: `([^`]+)`")
-        phase = backticked(self.prompt, r"^The (\w+) phase is finished") or "?"
+        phase = backticked(self.prompt, r"^The ([\w-]+) phase is finished") or "?"
+        self.write_retro(phase)
+        return "DONE"
+
+    def write_retro(self, phase: str) -> None:
+        out = backticked(self.prompt, RETRO_OUT)
         role_skills = self.scenario.get("skills", DEFAULT_SKILLS).get(self.sessions.get(self.session, phase), [])
         ratings = self.scenario.get("ratings", {})
         used = [{"name": s, **{"helpful": 4, "worked": True, "notes": f"{s} helped in {phase}"}, **ratings.get(s, {})}
@@ -306,7 +313,13 @@ class Fake:
         }
         if out:
             write_json(Path(out), data)
-        return "DONE"
+
+    def do_custom_step(self) -> str:
+        if self.scenario.get("custom_breaks"):
+            write(self.cwd / "mathx.py", BUGGY_IMPL)
+            return "rewrote clamp (and broke it)"
+        write(self.cwd / "CHANGELOG.md", "# Changelog\n\n- add clamp(lo, hi, x)\n")
+        return "wrote CHANGELOG.md"
 
     def do_librarian(self) -> str:
         vault = self.cwd / "vault"
@@ -391,8 +404,10 @@ class Fake:
             self.emit("session.skills_loaded", {"skills": [{"name": s} for s in skills]})
             for s in skills:
                 self.invoke(s)
-        handler = getattr(self, f"do_{role}", None)
+        handler = getattr(self, f"do_{role.replace('-', '_')}", None)
         message = handler() if handler else f"{role}: nothing to do"
+        if role != "retro" and re.search(RETRO_OUT, self.prompt) and role not in self.scenario.get("retro_missing", []):
+            self.write_retro(role)
         # Shapes the real CLI emits: streaming deltas, and custom tools whose arguments are raw text, not a dict.
         self.emit("assistant.tool_call_delta", {"toolName": "apply_patch", "inputDelta": " Patch"}, ephemeral=True)
         self.emit("tool.execution_start", {"toolName": "apply_patch", "arguments":

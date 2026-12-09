@@ -37,7 +37,8 @@ Follow only the paragraph for your mode.
 ## What to do
 
 1. Understand the task and the repository: read the relevant code, docs, build files and existing tests; run the
-   existing test suite or build if it is cheap, so your environment assumptions are grounded in facts.
+   existing test suite or build if it is cheap, so your environment assumptions are grounded in facts. Never guess a
+   version, path or command you can check.
 2. Write **two files** in `$docs_dir` (create the folder): `design.md` for humans and `design.json` for machines.
    Do **not** implement anything and do not change files outside `$docs_rel/`.
 3. Check `design.json` parses (e.g. `python -c "import json;json.load(open(r'$design_json', encoding='utf-8'))"`).
@@ -70,6 +71,7 @@ Follow only the paragraph for your mode.
 Rules (the factory checks these mechanically):
 
 - ids are unique across all three lists: `R1, R2…`, `A1, A2…`, `D1, D2…`. `priority` is `must | should | could`.
+- State every assumption the design rests on: unstated assumptions are the main cause of failed runs.
 - `category` is one of: $categories.
   - **environment** — facts about the platform, tools, versions, network, file system (e.g. "Python ≥ 3.10 is
     available", "port 8080 is free"). They should already hold *before* the change and are checked at baseline: a

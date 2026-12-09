@@ -5,7 +5,7 @@ import json
 import unittest
 from pathlib import Path
 
-from fake_copilot import DIFF_TEST, SPEC, GOOD_R2
+from fake_copilot import DIFF_TEST, GOOD_IMPL, GOOD_R2, SPEC
 from support import FactoryCase, git, needs_lean
 from factory import proofkit as pk
 from factory import skills
@@ -96,6 +96,8 @@ class PipelineTest(FactoryCase):
         for phase in ("design-r0p0", "verify-r0p0", "code-r0p0i1"):
             retro = read_json(mem / f"{phase}.json")
             self.assertTrue(retro["captured"], phase)
+            self.assertEqual(retro["via"], "in-call", phase)
+        self.assertNotIn("retro", [c["role"] for c in self.calls()], "retrospectives cost no extra Copilot call")
         self.assertEqual([s["name"] for s in read_json(mem / "verify-r0p0.json")["skills_used"]],
                          ["lean-design-spec", "verification-evidence-plan"])
         vault = f.home / "vault"
@@ -165,6 +167,33 @@ class PipelineTest(FactoryCase):
         check = (f.run_dir / "reports" / "plan-check-r0p0-0.md").read_text(encoding="utf-8")
         self.assertIn("uses sorry", check)
         self.assertTrue(any(f.run_dir.glob("reports/design-check-r0p0-1.md")))
+
+    def test_custom_stage_changes_are_kept_only_while_validation_passes(self):
+        brief = write_text(self.tmp / "changelog-brief.md", "# Stage $stage of run $run_id\nWrite CHANGELOG.md.\n")
+        over = dict(pipeline=["design", "verify", "code", "changelog", "wrapup"],
+                    phases={"changelog": {"agent": "custom-step", "brief": str(brief)}},
+                    skills={"auto_eval": "none"}, knowledge={"run_librarian": False})
+        self.scenario(retro_missing=["custom-step"])
+        f = self.factory(**over)
+        state = f.run()
+        self.assertEqual(state["status"], "validated", state.get("failure_reason"))
+        self.assertTrue((f.worktree / "CHANGELOG.md").exists())
+        self.assertEqual(state["validation"]["tag"], "changelog-r0p0", "the custom stage's changes were re-validated")
+        self.assertEqual(read_json(f.docs.path(vf.PROOF_JSON))["verdict"], "pass", "wrapup proves without publish")
+        self.assertIn(f"# Stage changelog of run {f.run_id}",
+                      (f.run_dir / "briefs" / "changelog-r0p0.md").read_text(encoding="utf-8"))
+        retro = read_json(f.home / "memory" / f.run_id / "changelog-r0p0.json")
+        self.assertEqual((retro["via"], retro["captured"]), ("resume", True), "missing in-call retro -> resume")
+
+        self.scenario(custom_breaks=True)
+        g = self.factory(**over)
+        state = g.run()
+        self.assertEqual(state["status"], "validated", state.get("failure_reason"))
+        self.assertEqual((g.worktree / "mathx.py").read_text(encoding="utf-8"), GOOD_IMPL, "broken change reverted")
+        self.assertEqual(state["validation"]["tag"], "code-r0p0i1")
+        step = next(a for a in state["attempts"] if a["phase"] == "changelog")
+        self.assertFalse(step["success"])
+        self.assertIn("changes reverted", step["detail"])
 
 
 @needs_lean

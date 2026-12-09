@@ -73,8 +73,8 @@ Each skill is a folder `$skills_home/<kebab-name>/` with:
               "judge": "rubric for an LLM judge scoring 1-5 (optional)"}]}
   ```
 
-  The factory runs each case with and without the skill and grades the skill from the difference, from agents'
-  ratings and from phase outcomes.
+  The factory runs each case (optionally also without the skill, to measure lift) and grades the skill on its eval
+  pass rate and on whether the phases that used it succeeded.
 
 New skills start with status `candidate` (the factory writes `meta.json`; do not create it).
 

@@ -2,10 +2,12 @@
 
 Evidence (all stored in a SQLite ledger under FACTORY_HOME):
   * usage      - skill.invoked events from every Copilot session (factory runs + a scan of all sessions)
-  * feedback   - what agents said in their retrospectives: helpful 0-5, worked yes/no, notes
+  * outcomes   - whether each factory phase achieved its goal (checked by the factory, not the agent)
   * evals      - each skill's evals.json cases run with the skill (optionally also without it, for A/B)
-  * outcomes   - whether each phase succeeded (kept for reference; not part of the score)
-Score = mean(agent rating, eval pass rate) -> keep / promote / update / discard / observe.
+  * feedback   - what agents said in their retrospectives (helpful 0-5, worked, notes): shown to the curator,
+                 NOT scored, because self-ratings cluster around 4/5 whatever happened
+Score = mean(eval pass rate, success rate of the phases that used the skill)
+     -> keep / promote / update / discard / observe.
 Merges are proposed by the curator agent, which reads the catalog.
 """
 from __future__ import annotations
@@ -233,10 +235,11 @@ class Grade:
     uses: int
     available_sessions: int
     last_used: str | None
-    rating: float | None      # agents: mean of (helpful/5 + worked) / 2
-    eval_pass: float | None   # latest eval batch, with the skill
-    evidence: int             # feedback entries + eval cases
-    score: float | None       # mean of rating and eval_pass
+    rating: float | None         # agents' self-rating, mean of (helpful/5 + worked) / 2; informational only
+    phase_success: float | None  # share of factory phases that used the skill and achieved their goal
+    eval_pass: float | None      # latest eval batch, with the skill
+    evidence: int                # phase outcomes + eval cases
+    score: float | None          # mean of phase_success and eval_pass
     recommendation: str
     reasons: list[str] = field(default_factory=list)
     merge_with: str | None = None
@@ -262,6 +265,7 @@ def grade_all(ledger: Ledger, cat: dict[str, SkillInfo], scfg: dict) -> list[Gra
     for r in ledger.q("SELECT skills FROM skills_loaded"):
         for s in json.loads(r["skills"] or "[]"):
             available[s] = available.get(s, 0) + 1
+    outcomes = {r["session_id"]: r["success"] for r in ledger.q("SELECT session_id, success FROM phase_outcomes")}
     feedback: dict[str, list[sqlite3.Row]] = {}
     for r in ledger.q("SELECT * FROM skill_feedback"):
         feedback.setdefault(r["skill"], []).append(r)
@@ -285,8 +289,10 @@ def grade_all(ledger: Ledger, cat: dict[str, SkillInfo], scfg: dict) -> list[Gra
         baseline = _mean([r["passed"] for r in ev_without])
         if eval_pass is not None and baseline is not None and eval_pass <= baseline:
             reasons.append(f"no eval lift: {eval_pass:.0%} with the skill vs {baseline:.0%} without")
-        score = _mean([x for x in (rating, eval_pass) if x is not None])
-        evidence = len(fb) + len(ev_with)
+        phases = [outcomes[s] for s in usage.get(name, ()) if s in outcomes]
+        phase_success = _mean(phases)
+        score = _mean([x for x in (phase_success, eval_pass) if x is not None])
+        evidence = len(phases) + len(ev_with)
         status = info.meta.get("status", "active") if info.managed else "external"
 
         if score is None or evidence < min_ev:
@@ -302,7 +308,8 @@ def grade_all(ledger: Ledger, cat: dict[str, SkillInfo], scfg: dict) -> list[Gra
             reasons.append(f"score {score:.2f} below update threshold {upd_t}")
         rnd = lambda x: None if x is None else round(x, 3)  # noqa: E731
         grades.append(Grade(name, info.origin, info.managed, status, len(usage.get(name, ())), available.get(name, 0),
-                            last_used.get(name), rnd(rating), rnd(eval_pass), evidence, rnd(score), rec, reasons,
+                            last_used.get(name), rnd(rating), rnd(phase_success), rnd(eval_pass), evidence, rnd(score),
+                            rec, reasons,
                             None, notes[:20]))
     return grades
 
@@ -314,19 +321,20 @@ def _pct(x: float | None, none: str = "—") -> str:
 
 
 def write_skill_notes(vault: Path, grades: list[Grade]) -> Path:
-    rows = ["| Skill | Origin | Status | Uses | Agent rating | Evals passed | Score | Recommendation |",
-            "|---|---|---|---|---|---|---|---|"]
+    rows = ["| Skill | Origin | Status | Uses | Phases succeeded | Evals passed | Score | Self-rating | Recommendation |",
+            "|---|---|---|---|---|---|---|---|---|"]
     for g in sorted(grades, key=lambda g: (g.recommendation, -(g.score or 0))):
-        rows.append(f"| [[Skills/{g.skill}|{g.skill}]] | {g.origin} | {g.status} | {g.uses} | {_pct(g.rating)} | "
-                    f"{_pct(g.eval_pass)} | {'—' if g.score is None else f'{g.score:.2f}'} | **{g.recommendation}**"
-                    f"{f' → {g.merge_with}' if g.merge_with else ''} |")
+        rows.append(f"| [[Skills/{g.skill}|{g.skill}]] | {g.origin} | {g.status} | {g.uses} | {_pct(g.phase_success)} | "
+                    f"{_pct(g.eval_pass)} | {'—' if g.score is None else f'{g.score:.2f}'} | {_pct(g.rating)} | "
+                    f"**{g.recommendation}**{f' → {g.merge_with}' if g.merge_with else ''} |")
         note = [
             _fm({"type": "skill", "skill": g.skill, "origin": g.origin, "status": g.status, "score": g.score,
                  "recommendation": g.recommendation, "updated": now_iso(), "tags": ["factory/skill", f"rec/{g.recommendation}"]}),
             f"# Skill: {g.skill}", "", f"- origin: {g.origin} · status: {g.status} · uses: {g.uses} sessions "
             f"(available in {g.available_sessions}) · last used: {g.last_used or '—'}",
-            f"- score: {g.score} = mean(agent rating {_pct(g.rating)}, evals passed {_pct(g.eval_pass)}) "
+            f"- score: {g.score} = mean(phases succeeded {_pct(g.phase_success)}, evals passed {_pct(g.eval_pass)}) "
             f"· evidence: {g.evidence}",
+            f"- agents' self-rating (not scored): {_pct(g.rating)}",
             f"- recommendation: **{g.recommendation}**" + (f" into [[Skills/{g.merge_with}|{g.merge_with}]]" if g.merge_with else ""),
             "", "## Reasons", *([f"- {r}" for r in g.reasons] or ["- —"]),
             "", "## Negative feedback / failed evals", *([f"- {n}" for n in g.notes] or ["- —"]), "",
@@ -338,12 +346,12 @@ def write_skill_notes(vault: Path, grades: list[Grade]) -> Path:
 
 
 def print_grades(grades: list[Grade]) -> None:
-    print(f"{'skill':32} {'origin':10} {'uses':>4} {'rating':>6} {'evals':>6} {'score':>6}  recommendation")
+    print(f"{'skill':32} {'origin':10} {'uses':>4} {'phases':>6} {'evals':>6} {'score':>6} {'self':>5}  recommendation")
     for g in sorted(grades, key=lambda g: (g.recommendation, g.skill)):
         score = "-" if g.score is None else f"{g.score:.2f}"
         extra = f" -> {g.merge_with}" if g.merge_with else ""
-        print(f"{g.skill[:32]:32} {g.origin:10} {g.uses:>4} {_pct(g.rating, '-'):>6} {_pct(g.eval_pass, '-'):>6} "
-              f"{score:>6}  {g.recommendation}{extra}")
+        print(f"{g.skill[:32]:32} {g.origin:10} {g.uses:>4} {_pct(g.phase_success, '-'):>6} {_pct(g.eval_pass, '-'):>6} "
+              f"{score:>6} {_pct(g.rating, '-'):>5}  {g.recommendation}{extra}")
 
 
 # ====================================================================== evals
@@ -503,6 +511,48 @@ def eval_variants(cfg: dict, ab: bool = False) -> tuple[str, ...]:
     return ("with", "without") if ab or get(cfg, "skills.eval_ab", False) else ("with",)
 
 
+PROPOSAL_FILE = "PROPOSAL.json"
+
+
+def proposals_dir(home: Path) -> Path:
+    return home / "curation" / "proposals"
+
+
+def pending_proposals(home: Path) -> dict[str, dict]:
+    base = proposals_dir(home)
+    found = {p.parent.name: read_json(p) for p in base.glob(f"*/{PROPOSAL_FILE}")} if base.exists() else {}
+    return {k: v for k, v in found.items() if isinstance(v, dict)}
+
+
+def _proposal_workspace(home: Path, seed: SkillInfo) -> Path:
+    """Seed skills belong to the factory checkout: the curator edits a copy that a human applies (`sf skills apply`).
+    An existing proposal is extended rather than restarted."""
+    dest = proposals_dir(home) / seed.name
+    if not dest.exists():
+        shutil.copytree(seed.dir, dest, ignore=shutil.ignore_patterns("meta.json"))
+    return dest
+
+
+def apply_proposal(home: Path, cat: dict[str, SkillInfo], name: str) -> dict:
+    """Copy a curator proposal over its seed skill and retire the generated skills it absorbed."""
+    prop = proposals_dir(home) / name
+    rec = read_json(prop / PROPOSAL_FILE)
+    info = cat.get(name)
+    if not isinstance(rec, dict) or not info or not info.dir:
+        raise ValueError(f"no pending proposal for skill '{name}'")
+    archived = _snapshot(info, home, "before-proposal")
+    shutil.rmtree(info.dir)
+    shutil.copytree(prop, info.dir, ignore=shutil.ignore_patterns(PROPOSAL_FILE, "meta.json"))
+    for src in rec.get("absorbs", []):
+        s = cat.get(src)
+        if s and s.origin == "generated" and s.dir and s.dir.exists():
+            _snapshot(s, home, "merged")
+            shutil.rmtree(s.dir)
+    _bump(info, "update", "applied curator proposal: " + "; ".join(c.get("action", "") for c in rec.get("changes", [])))
+    shutil.rmtree(prop)
+    return {**rec, "applied_to": str(info.dir), "previous_version": str(archived)}
+
+
 def curate(runner: Any, ledger: Ledger, cat: dict[str, SkillInfo], grades: list[Grade], home: Path, cfg: dict,
            apply: bool, work_dir: Path) -> list[dict]:
     by_name = {g.skill: g for g in grades}
@@ -510,14 +560,17 @@ def curate(runner: Any, ledger: Ledger, cat: dict[str, SkillInfo], grades: list[
         g = by_name[src]
         g.recommendation, g.merge_with = "merge", dst
         g.reasons.append(f"curator: overlaps with {dst}" + (f" ({reason})" if reason else ""))
+    protect_seed = get(cfg, "skills.protect_seed", True)
+    pending = pending_proposals(home)
+    absorbed = {s for rec in pending.values() for s in rec.get("absorbs", [])}
     actions: list[dict] = []
     for g in grades:
         info = cat.get(g.skill)
         if not g.managed or not info or not info.dir:
             continue
-        if g.recommendation in ("keep", "observe"):
+        if g.recommendation in ("keep", "observe") or g.skill in absorbed:
             continue
-        if info.origin == "seed" and g.recommendation in ("discard", "merge") and get(cfg, "skills.protect_seed", True):
+        if info.origin == "seed" and g.recommendation in ("discard", "merge") and protect_seed:
             # Seed skills ship with the factory: rewrite them instead of deleting them automatically.
             g.reasons.append(f"seed skill protected from automatic {g.recommendation}; updating instead")
             if g.merge_with:
@@ -537,21 +590,36 @@ def curate(runner: Any, ledger: Ledger, cat: dict[str, SkillInfo], grades: list[
             target = cat.get(g.merge_with) if g.recommendation == "merge" else info
             if g.recommendation == "merge" and (not target or not target.dir):
                 continue
-            _snapshot(info, home, g.recommendation)
-            if target is not info:
-                _snapshot(target, home, "merge-target")
+            proposal = protect_seed and target.origin == "seed"
+            if proposal:
+                edit_dir = _proposal_workspace(home, target)
+            else:
+                edit_dir = target.dir
+                _snapshot(info, home, g.recommendation)
+                if target is not info:
+                    _snapshot(target, home, "merge-target")
             brief = work_dir / f"curate-{g.skill}.md"
             write_text(brief, render(
-                "curate.md", action=g.recommendation, skill=g.skill, skill_dir=info.dir,
-                target=target.name, target_dir=target.dir, grade=json.dumps(asdict(g), indent=2),
-                notes="\n".join(f"- {n}" for n in g.notes) or "- (none)"))
+                "curate.md", action=g.recommendation, skill=g.skill,
+                skill_dir=edit_dir if target is info else info.dir, target=target.name, target_dir=edit_dir,
+                grade=json.dumps(asdict(g), indent=2), notes="\n".join(f"- {n}" for n in g.notes) or "- (none)"))
             res = runner.run(f"Read the skill curation brief at {brief} and carry it out.", cwd=work_dir,
                              log_path=work_dir / "logs" / f"curate-{g.skill}.jsonl",
                              agent=get(cfg, "phases.curate.agent"), model=get(cfg, "phases.curate.model"),
                              label=f"curate {g.recommendation} {g.skill}")
             action["session_id"] = res.session_id
             action["ok"] = res.ok
-            if g.recommendation == "merge" and res.ok:
+            if proposal and res.ok:
+                rec = read_json(edit_dir / PROPOSAL_FILE) or {"skill": target.name, "absorbs": [], "changes": []}
+                if target is not info:
+                    rec["absorbs"] = sorted(set(rec["absorbs"]) | {g.skill})
+                rec["changes"].append({"ts": now_iso(), "action": g.recommendation, "skill": g.skill,
+                                       "reasons": g.reasons, "session_id": res.session_id})
+                write_json(edit_dir / PROPOSAL_FILE, rec)
+                action["proposal"] = str(edit_dir)
+                log(f"skills: proposed {g.recommendation} of seed skill {target.name} in {edit_dir} "
+                    f"(review, then `sf skills apply {target.name}`)")
+            elif g.recommendation == "merge" and res.ok:
                 shutil.rmtree(info.dir, ignore_errors=True)
                 _bump(target, "merge", f"absorbed {g.skill}")
             elif res.ok:

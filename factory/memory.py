@@ -43,23 +43,48 @@ def normalize_retro(data: Any, *, run_id: str, phase: str, attempt: str, session
     return out
 
 
+IN_CALL_CONTEXT = ("Do this as the **last step** of your phase, after the work in your main brief is complete. The factory "
+                   "checks the outcome independently, so report what actually happened, including what did not work.")
+
+
+def retro_paths(run_dir: Path, memory_dir: Path, phase: str, attempt: str) -> tuple[Path, Path]:
+    return run_dir / "briefs" / f"retro-{phase}-{attempt}.md", memory_dir / f"{phase}-{attempt}.json"
+
+
+def retro_request(*, run_id: str, phase: str, attempt: str, run_dir: Path, memory_dir: Path, fresh: bool) -> str:
+    """Render the retrospective brief and return the line appended to the phase prompt (no extra Copilot call)."""
+    brief, out = retro_paths(run_dir, memory_dir, phase, attempt)
+    if fresh:
+        out.unlink(missing_ok=True)
+    write_text(brief, render("retro.md", phase=phase, attempt=attempt, run_id=run_id, out_json=out,
+                             context=IN_CALL_CONTEXT))
+    return (f"Last step, after the work above is complete: read the retrospective brief at {brief} and write the "
+            f"retrospective JSON `{out}` it describes.")
+
+
 def run_retro(runner: Any, *, run_id: str, phase: str, attempt: str, session_id: str, cwd: Path,
               run_dir: Path, memory_dir: Path, vault: Path, agent_result: Any, outcome: str = "") -> dict:
-    """Resume the phase's own Copilot session and ask it what it learned (it still has full context)."""
-    out_json = memory_dir / f"{phase}-{attempt}.json"
-    brief_path = run_dir / "briefs" / f"retro-{phase}-{attempt}.md"
-    write_text(brief_path, render(
-        "retro.md", phase=phase, attempt=attempt, run_id=run_id, out_json=out_json,
-        skills_loaded=", ".join(agent_result.skills_loaded) or "(none reported)",
-        skills_invoked=", ".join(agent_result.skill_names) or "(none)",
-        outcome=outcome or "(not recorded)",
-    ))
-    prompt = (f"The {phase} phase is finished. Outcome: {outcome or 'n/a'}. Read the retrospective brief at "
-              f"{brief_path} and write the JSON file it asks for. Reply DONE when the file is written.")
-    res = runner.run(prompt, cwd=cwd, log_path=run_dir / "logs" / f"retro-{phase}-{attempt}.jsonl",
-                     session_id=session_id, resume=True, label=f"retro {phase}-{attempt}", timeout_min=15)
-    data = read_json(out_json) or extract_json(res.final_message)
+    """Collect the phase's retrospective. Normally the phase wrote it in its own call; if not, resume the session
+    (it still has full context) and ask for it."""
+    brief_path, out_json = retro_paths(run_dir, memory_dir, phase, attempt)
+    data = read_json(out_json)
+    via = "in-call"
+    if not isinstance(data, dict):
+        via = "resume"
+        context = (f"Your phase is finished. Outcome recorded by the factory: **{outcome or '(not recorded)'}**\n\n"
+                   f"Skills the runtime saw in this session — loaded: "
+                   f"{', '.join(agent_result.skills_loaded) or '(none reported)'} · invoked: "
+                   f"{', '.join(agent_result.skill_names) or '(none)'}")
+        write_text(brief_path, render("retro.md", phase=phase, attempt=attempt, run_id=run_id, out_json=out_json,
+                                      context=context))
+        prompt = (f"The {phase} phase is finished. Outcome: {outcome or 'n/a'}. Read the retrospective brief at "
+                  f"{brief_path} and write the retrospective JSON `{out_json}` it describes. Reply DONE when the file "
+                  f"is written.")
+        res = runner.run(prompt, cwd=cwd, log_path=run_dir / "logs" / f"retro-{phase}-{attempt}.jsonl",
+                         session_id=session_id, resume=True, label=f"retro {phase}-{attempt}", timeout_min=15)
+        data = read_json(out_json) or extract_json(res.final_message)
     retro = normalize_retro(data, run_id=run_id, phase=phase, attempt=attempt, session_id=session_id)
+    retro["via"], retro["outcome"] = via, outcome
     # Objective usage is merged in so a skill that was loaded but not rated still shows up.
     rated = {s["name"] for s in retro["skills_used"]}
     retro["skills_invoked_observed"] = agent_result.skill_names

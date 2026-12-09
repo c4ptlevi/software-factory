@@ -2,6 +2,7 @@
   "home": null,
   "env": {},
   "path_prepend": [],
+  "pipeline": ["design", "verify", "code", "publish", "watch", "wrapup"],
   "copilot": {
     "command": "copilot",
     "model": null,

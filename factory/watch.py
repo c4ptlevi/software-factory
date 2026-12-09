@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from .config import get
 from .intake import feedback_key, format_feedback, is_allowed
-from .util import extract_json, log, now_iso, parse_iso, read_json, write_text
+from .util import NEXT, extract_json, log, now_iso, parse_iso, read_json, write_text
 
 if TYPE_CHECKING:
     from .orchestrator import Factory
@@ -15,8 +15,8 @@ if TYPE_CHECKING:
 def watch(f: "Factory") -> str:
     """Poll until the PR closes, the time budget ends or max_rounds feedback rounds were handled."""
     pr = f.state.get("pr")
-    if not pr or not pr.get("number"):
-        return "wrapup"
+    if not pr or not pr.get("number") or not f.state["options"].get("watch"):
+        return NEXT
     wcfg = get(f.cfg, "watch", {}) or {}
     interval = float(wcfg.get("interval_sec", 120))
     max_rounds = int(wcfg.get("max_rounds", 10))
@@ -57,7 +57,7 @@ def watch(f: "Factory") -> str:
     log(f"stopped watching: {w['ended']}")
     f.event("watch_ended", reason=w["ended"])
     f.save()
-    return "wrapup"
+    return NEXT
 
 
 def respond(f: "Factory", items: list[dict]) -> None:

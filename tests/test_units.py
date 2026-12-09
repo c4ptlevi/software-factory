@@ -6,13 +6,14 @@ import json
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 
 from support import FactoryCase, git
 from factory import skills
 from factory import proofkit as pk
 from factory import verification as vf
 from factory.copilot import CopilotRunner, _echo_event, _is_delta, parse_events
-from factory.orchestrator import BODY_LIMIT, check_design
+from factory.orchestrator import BODY_LIMIT, Factory, check_design, check_pipeline
 from factory.util import write_json, write_text
 
 
@@ -150,15 +151,19 @@ class SkillsTest(FactoryCase):
                 sid = f"{name}-{i}"
                 self.ledger.record_usage(sid, name, run_id="r", phase="code")
                 self.ledger.record_outcome(sid, "r", "code", f"i{i}", ok)
+                # Self-ratings are inflated on purpose: grading must follow the phase outcomes, not the agent.
                 self.ledger.record_feedback({"run_id": "r", "phase": "code", "attempt": f"i{i}", "session_id": sid,
-                                             "skills_used": [{"name": name, "helpful": 5 if ok else 0, "worked": ok,
-                                                              "notes": "" if ok else "instructions were wrong"}]})
+                                             "skills_used": [{"name": name, "helpful": 5 if ok or i else 1,
+                                                              "worked": ok or bool(i),
+                                                              "notes": "" if ok or i else "instructions were wrong"}]})
         cat = skills.catalog(self.home)
         skills.ensure_meta(cat)
         grades = {g.skill: g for g in skills.grade_all(self.ledger, cat, self.config["skills"])}
         self.assertEqual(grades["good-skill"].recommendation, "promote")
-        self.assertEqual(grades["good-skill"].rating, 1.0)
+        self.assertEqual(grades["good-skill"].phase_success, 1.0)
         self.assertEqual(grades["weak-skill"].recommendation, "discard")
+        self.assertEqual(grades["weak-skill"].phase_success, 0.0)
+        self.assertGreater(grades["weak-skill"].rating, 0.6, "the agents liked it, but its phases all failed")
         self.assertEqual(grades["good-skill-copy"].recommendation, "observe")
         self.assertTrue(any("instructions were wrong" in n for n in grades["weak-skill"].notes))
 
@@ -187,6 +192,34 @@ class SkillsTest(FactoryCase):
                                                    self.tmp / "curation"), [])
         self.assertEqual(overlap_reviews(), before + 1, "an unchanged catalog is not reviewed again")
 
+    def test_seed_skills_change_only_through_an_applied_proposal(self):
+        root = self.tmp / "factory-root"
+        desc = "Write a Lean spec for a design. Use when requirements need proofs."
+        seed = make_skill(root / ".github" / "skills", "design-lean", desc, "# Seed\n")
+        make_skill(self.home / "skills", "lean-design-notes", desc, "# Generated\n")
+        cat = skills.catalog(self.home, root)
+        skills.ensure_meta(cat)
+        grades = skills.grade_all(self.ledger, cat, self.config["skills"])
+        actions = skills.curate(CopilotRunner(self.config, self.home), self.ledger, cat, grades, self.home,
+                                self.config, True, self.tmp / "curation")
+        proposal = skills.proposals_dir(self.home) / "design-lean"
+        self.assertEqual([(a["skill"], a["action"], a.get("proposal")) for a in actions],
+                         [("lean-design-notes", "merge", str(proposal))])
+        self.assertEqual((seed / "SKILL.md").read_text(encoding="utf-8").split("---\n")[-1], "# Seed\n\n",
+                         "the factory checkout is untouched")
+        brief = (self.tmp / "curation" / "curate-lean-design-notes.md").read_text(encoding="utf-8")
+        self.assertIn(str(proposal), brief, "the curator edits the proposal copy")
+        self.assertEqual(skills.pending_proposals(self.home)["design-lean"]["absorbs"], ["lean-design-notes"])
+        self.assertTrue((self.home / "skills" / "lean-design-notes").exists(), "kept until the proposal is applied")
+
+        write_text(proposal / "SKILL.md", f"---\nname: design-lean\ndescription: {desc}\n---\n# Seed + notes\n")
+        skills.apply_proposal(self.home, cat, "design-lean")
+        self.assertIn("# Seed + notes", (seed / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertFalse((seed / skills.PROPOSAL_FILE).exists())
+        self.assertFalse(proposal.exists())
+        self.assertFalse((self.home / "skills" / "lean-design-notes").exists())
+        self.assertEqual(skills.catalog(self.home, root)["design-lean"].meta["version"], 2)
+
     def test_evals_ab_compares_with_and_without_the_skill(self):
         make_skill(self.home / "skills", "result-writer", "Write out/result.txt. Use when asked for a result file.",
                    "# Result writer\n", {"cases": [{
@@ -208,6 +241,33 @@ class SkillsTest(FactoryCase):
         g = {g.skill: g for g in skills.grade_all(self.ledger, cat, self.config["skills"])}["result-writer"]
         self.assertEqual(g.eval_pass, 1.0)
         self.assertFalse(any("no eval lift" in r for r in g.reasons))
+
+
+class ReadJsonTest(FactoryCase):
+    def test_json_written_by_windows_powershell_is_readable(self):
+        from factory.util import read_json
+        path = self.tmp / "bom.json"
+        path.write_bytes(b'\xef\xbb\xbf{"id": "R1"}')
+        self.assertEqual((read_json(path), pk.read_json(path)), ({"id": "R1"}, {"id": "R1"}))
+
+
+class PipelineConfigTest(unittest.TestCase):
+
+    def test_rejects_misplaced_or_unconfigured_stages(self):
+        def errors(pipe: list, **phases) -> str:
+            return " | ".join(check_pipeline({"pipeline": pipe, "phases": phases}))
+        core = ["design", "verify", "code"]
+        self.assertEqual(errors(core + ["docs", "publish", "wrapup"], docs={"brief": "docs.md"}), "")
+        self.assertIn("must start with design, verify, code", errors(["verify", "design", "code"]))
+        self.assertIn("needs phases.docs.brief", errors(core + ["docs"]))
+        self.assertIn("between code and", errors(core + ["publish", "docs"], docs={"brief": "docs.md"}))
+        self.assertIn("watch needs publish", errors(core + ["watch", "wrapup"]))
+        self.assertIn("'respond' cannot be a stage name", errors(core + ["respond"], respond={"brief": "x.md"}))
+
+    def test_jumps_to_left_out_stages_land_on_the_next_one_present(self):
+        no_publish = SimpleNamespace(pipeline=["design", "verify", "code", "docs", "wrapup"])
+        self.assertEqual(Factory.resolve(no_publish, "publish"), "wrapup", "a failed run still wraps up")
+        self.assertEqual(Factory.resolve(SimpleNamespace(pipeline=["design", "verify", "code"]), "wrapup"), "done")
 
 
 class PrBodyTest(FactoryCase):
