@@ -342,7 +342,7 @@ class ForwardingTest(unittest.TestCase):
             run_dir=RUN, worktree=WT, home=Path(r"E:\factory home"), run_id="example",
             runner=SimpleNamespace(run=Mock(return_value=result)),
             ledger=SimpleNamespace(record_agent_result=Mock()), state={"attempts": []},
-            cfg={"phases": {"verify": {}}}, save=Mock())
+            cfg={"phases": {"verify": {}}}, save=Mock(), progress_label=Mock(return_value="revision=0 replan=0"))
         vault = Path(r"E:\elsewhere\vault")
         self.assertIs(Factory.call(factory, "verify", "r0p0i0", "prompt", cwd=vault), result)
         kwargs = factory.runner.run.call_args.kwargs
