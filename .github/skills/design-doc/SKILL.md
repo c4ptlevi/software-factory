@@ -8,6 +8,62 @@ description: Write a canonical design.json contract with requirements, assumptio
 
 Design or revise a change before implementation. Author only design.json; human reviews are generated from it.
 Do not author a Markdown mirror or put a second engineering document inside a JSON string.
+## Steps
+
+1. Read the task fully, then the relevant code, docs, tests and build files. Before proposing changes, investigate
+   existing behavior when warranted by uncertainty and risk. Use judgment, not a mandatory checklist or `kind` gate:
+   bugs, ambiguous behavior, integration, concurrency and performance often need runtime evidence beyond reading.
+   Reuse existing repros/environments; choose reproduction, focused existing tests, runtime probes, logs, and current
+   issue discussions/docs for status and known solutions. Straightforward changes can skip unnecessary setup and
+   research; live services/network access are not required. Ground environment assumptions in actual checks.
+   Use bounded, non-destructive checks; do not mutate shared/live state or modify implementation during design.
+   Record blocked attempts and actual reasons; never claim reproduction succeeded when blocked.
+2. Write requirements as **observable behaviour** with an acceptance example. `must` = will get a Lean theorem, so
+   phrase it as an invariant over a tiny model (bound, ordering, round-trip, idempotence, uniqueness, no lost update,
+   permission rule, state-machine safety). UI/IO behaviour that cannot be modelled → `should`, tested e2e/api/browser.
+3. Run the assumption checklist below; write each hit as an assumption with how to check it and what breaks if false.
+4. One decision per real choice: choice, alternatives actually considered, rationale, `depends_on` (A ids),
+   `satisfies` (R ids). If you could not name an alternative, it is not a decision.
+5. Pin `interfaces` (exact module/function signatures, endpoints, CLI flags) so tests can be written before code.
+6. Write design.md (below), then validate design.json parses.
+
+## design.md: the engineering doc
+
+Sections and length follow the kind and size of the work; drop a section that would say nothing.
+
+| Work | Sections |
+|---|---|
+| small fix (≤ 25 lines) | Problem (symptom, root cause, where) · Fix · Alternatives considered · Testing |
+| feature / refactor in one function or module (≤ 40) | Context · Design · Alternatives considered · Testing |
+| feature / refactor across modules (≤ 80) | Context · Goals / Non-goals · Design (API, behaviour, edge cases, errors) · Alternatives considered · Compatibility and risks · Testing |
+| perf | + Measurements (method, baseline, target) |
+| large (≤ 150) | + Mermaid diagram of the new flow · Rollout / migration · Open questions |
+| docs / chore (≤ 15) | What and why |
+
+### Visual explanations
+
+Choose useful visuals at any work size, not only for large changes:
+- Use Mermaid flowcharts for structure or flow, sequence diagrams for interactions, and state diagrams for lifecycles.
+- Use Markdown tables for comparisons or edge cases, and short code or before/after examples for concrete behaviour.
+- Replace repetitive prose rather than duplicate it. Simple fixes and docs-only changes can remain prose-only.
+- Use real component, file or function names; keep each diagram to at most 10 nodes or participants.
+- Explain each diagram nearby in plain language so the source remains useful without rendering.
+- Visual markup counts toward the existing line budgets; keep the sections and limits above.
+
+Copy this small example and adapt it to the change:
+```mermaid
+flowchart LR
+  Architect --> Design["design.md"] --> Verifier
+```
+The architect writes the engineering design in design.md, which the verifier reads before preparing checks.
+
+- Real names (files, functions, flags) and short snippets; each alternative with the reason it lost.
+- The edge cases a reviewer would ask about; exhaustive corners (Unicode classes, type quirks) stay in design.json.
+- Testing = the strategy in plain words (which behaviours, which level); the verifier turns it into checks.
+- Good: "`rle_decode([5])` raises `TypeError` because items are unpacked in the loop header, before validation."
+  Bad: "D1 normalizes unpacking (A4); R1 is proved over the item model."
+
+## Optional investigation reporting
 
 ## Steps
 

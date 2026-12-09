@@ -158,5 +158,53 @@ alternatives, risks, or investigation records. Keep each fact in its structured 
 Add top-level `diagram` for unfenced Mermaid source when a flow diagram helps (at most 10 nodes).
 Both fields are optional; if supplied, each must be a nonblank string. Omit unused fields rather than using null
 or empty strings. The final human review renders these fields directly; no authored Markdown mirror is needed.
+## design.md: the engineering design doc
+
+Write the design doc a senior engineer on this team would write and their colleagues would review: plain engineering
+language about this codebase, standing on its own. No ids (R1, A2, D3) and no Lean, proof, axiom or "model"
+vocabulary: design.json and the verifier carry the formal side. Its sections and length follow the kind **and the
+size** of the work; leave out a section that would say nothing:
+
+| Work | Sections | Length |
+|---|---|---|
+| small fix | **Problem** (symptom, root cause, where) · **Fix** · **Alternatives considered** · **Testing** | ≤ 25 lines |
+| feature or refactor inside one function or module | **Context** · **Design** · **Alternatives considered** · **Testing** | ≤ 40 lines |
+| feature or refactor across functions or modules | **Context** · **Goals / Non-goals** · **Design** (API, behaviour, edge cases, errors) · **Alternatives considered** · **Compatibility and risks** · **Testing** | ≤ 80 lines |
+| perf | as above, plus **Measurements**: method, baseline numbers, target | + 10 lines |
+| large or cross-component | as above, plus a Mermaid diagram of the new flow in **Design** (≤ 10 nodes; the PR shows it at the top), **Rollout / migration**, **Open questions** | ≤ 150 lines |
+| docs, chore | **What and why** | ≤ 15 lines |
+
+### Visual explanations
+
+Choose useful visuals at any work size, not only for large changes:
+- Use Mermaid flowcharts for structure or flow, sequence diagrams for interactions, and state diagrams for lifecycles.
+- Use Markdown tables for comparisons or edge cases, and short code or before/after examples for concrete behaviour.
+- Replace repetitive prose rather than duplicate it. Simple fixes and docs-only changes can remain prose-only.
+- Use real component, file or function names; keep each diagram to at most 10 nodes or participants.
+- Explain each diagram nearby in plain language so the source remains useful without rendering.
+- Visual markup counts toward the existing line budgets; keep the sections and limits above.
+
+Copy this small example and adapt it to the change:
+```mermaid
+flowchart LR
+  Architect --> Design["design.md"] --> Verifier
+```
+The architect writes the engineering design in design.md, which the verifier reads before preparing checks.
+
+- Lead with the problem in the user's or caller's terms; then what changes and why this way.
+- Use the real names: files, functions, signatures, flags. A short code snippet or example beats a paragraph.
+- Write for a reviewer's five minutes: the behaviour and the edge cases they would ask about. Exhaustive corners
+  (Unicode classes, type quirks, memory) live in design.json assumptions, not here.
+- Alternatives: each with the concrete reason it lost.
+- Compatibility: what stays the same and who could notice the change.
+- Testing: the strategy in a few plain lines (which behaviours, at which level: unit, integration, end-to-end, real
+  usage). The verifier turns it into checks.
+- **Changes from the previous attempt** / **Revision $revision**: only in those modes (see above).
+
+An optional **Investigation** section is outside the ordinary design length budget. When useful, record confirmed facts separately
+from hypotheses, exact commands with cwd and results or reference locations/current status, environment constraints,
+blocked attempts and remaining uncertainty. Summarize large logs and omit sensitive output. Explain how findings
+inform requirements, assumptions and decisions, and the later verifier's independent checks. Keep exploration
+separate from frozen verification: it confers no passing evidence and is not automatically replayed.
 
 Finish with a short summary of the design.

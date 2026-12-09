@@ -356,7 +356,8 @@ def run_evals(runner: Any, ledger: Ledger, cat: dict[str, SkillInfo], home: Path
             results.append({"skill": info.name, "case": case["id"], "passed": not failed, "invoked": invoked,
                             "failed": failed})
             log(f"eval {info.name}/{case['id']}: {'PASS' if not failed else 'FAIL'}"
-                f"{' (skill loaded)' if invoked else ''} {'; '.join(failed)}")
+                f"{' (skill loaded)' if invoked else ''} {'; '.join(failed)}",
+                level="error" if failed else "success")
     return results
 
 

@@ -5,6 +5,8 @@ import copy
 import io
 import itertools
 import json
+import random
+import re
 import tempfile
 import unittest
 from copy import deepcopy
@@ -13,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from support import FactoryCase, git
-from factory import config, control
+from factory import config, control, memory
 from factory import proofkit as pk
 from factory import skills
 from factory import verification as vf
@@ -508,6 +510,84 @@ class PrBodyTest(FactoryCase):
         self.assertEqual(git(self.repo, "branch", "--show-current"), "main", "the user's checkout is untouched")
 
 
+class VisualDesignGuidanceTest(unittest.TestCase):
+    def guides(self):
+        root = Path(__file__).resolve().parents[1]
+        return {
+            "template": (root / "factory" / "templates" / "design.md").read_text(encoding="utf-8"),
+            "skill": (root / ".github" / "skills" / "design-doc" / "SKILL.md").read_text(encoding="utf-8"),
+            "rendered": memory.render("design.md", run_id="visual-check", revision=3, mode="new"),
+        }
+
+    def test_choose_visuals_for_the_explanation_at_any_size(self):
+        policy = (
+            r"(?:any|all|every) (?:work )?size",
+            r"flowcharts?.{0,100}(?:structure|flow)",
+            r"sequence(?: diagrams?)?.{0,100}interact",
+            r"state(?: diagrams?)?.{0,100}(?:lifecycle|life cycle|transition)",
+            r"tables?.{0,100}comparisons?",
+            r"tables?.{0,100}edge cases?",
+            r"(?:short|small|concrete).{0,60}(?:code|examples?)",
+            r"before.{0,10}after",
+            r"(?:prose.only|(?:simple|small|typo).{0,100}(?:need not|no diagram|without|optional))",
+        )
+        for name, text in self.guides().items():
+            with self.subTest(guide=name):
+                normalized = " ".join(text.lower().split())
+                for pattern in policy:
+                    self.assertIsNotNone(re.search(pattern, normalized), f"{name}: missing guidance {pattern!r}")
+
+    def test_compact_mermaid_example_and_readability_rules(self):
+        for name, text in self.guides().items():
+            with self.subTest(guide=name):
+                normalized = " ".join(text.lower().split())
+                for pattern in (
+                    r"(?:at most|up to|no more than|<=|≤)\s*(?:10|ten)\s+(?:\w+\s+){0,3}nodes",
+                    r"participants",
+                    r"(?:explain|explanation|describe).{0,100}plain.language",
+                    r"real.{0,30}(?:component|file|function|name)",
+                    r"(?:replace|instead of|rather than).{0,100}(?:prose|paragraph|text)",
+                    r"(?:duplicat|redundan|repetit)",
+                    r"(?:visual|diagram|mermaid|markup).{0,100}(?:count|includ).{0,100}(?:budget|limit)",
+                ):
+                    self.assertIsNotNone(re.search(pattern, normalized), f"{name}: missing guidance {pattern!r}")
+                examples = re.findall(r"^```mermaid[ \t]*\n(.*?)^```[ \t]*$", text, re.M | re.S)
+                self.assertTrue(examples, f"{name}: include a complete copyable Mermaid fence")
+                example = examples[0]
+                self.assertRegex(example, r"^(?:flowchart|graph) (?:LR|TD|TB)\b")
+                self.assertGreaterEqual(example.count("-->"), 2)
+                self.assertRegex(example.lower(), r"architect|verifier|factory|design\.md|design\.json|copilot|brief|task")
+
+    def test_readme_describes_native_visuals(self):
+        text = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        paragraphs = re.split(r"\n\s*\n", text.lower())
+        self.assertTrue(any("mermaid" in p and "table" in p and
+                            ("example" in p or "snippet" in p) and "design" in p for p in paragraphs),
+                        "README should describe native design visuals together, not a new artifact pipeline")
+
+    def test_existing_design_contract_and_template_substitution(self):
+        guides = self.guides()
+        for name, text in guides.items():
+            with self.subTest(guide=name):
+                for label, budget in (("small fix", 25), ("one function or module", 40),
+                                      ("across", 80), ("large", 150), ("docs", 15)):
+                    rows = [line for line in text.splitlines() if line.startswith("|") and label in line]
+                    self.assertTrue(any(str(budget) in row for row in rows), (name, label, budget))
+                for retained in ("design.md", "design.json", "Alternatives considered", "Testing", "Measurements",
+                                 "Rollout / migration", "Open questions", "Investigation", "blocked", "historical"):
+                    self.assertIn(retained, text)
+                normalized = " ".join(text.lower().split())
+                self.assertRegex(normalized, r"no.{0,50}(?:ids|formal.methods)")
+                self.assertRegex(normalized, r"(?:not|no) passing(?: \w+){0,3} evidence")
+        rendered = guides["rendered"]
+        for value in ("Run `visual-check`", "**Revision 3**", "design (new)"):
+            self.assertIn(value, rendered)
+        for placeholder in ("$run_id", "$revision", "$mode"):
+            self.assertNotIn(placeholder, rendered)
+        self.assertEqual(re.findall(r"^```mermaid\n.*?^```", guides["template"], re.M | re.S),
+                         re.findall(r"^```mermaid\n.*?^```", rendered, re.M | re.S))
+
+
 class ReviewTest(FactoryCase):
     """The PR description follows the kind of work and the size of the diff."""
 
@@ -548,6 +628,284 @@ class ReviewTest(FactoryCase):
                        "2. **Tests**, written before the code · `tests/t.py` +40 −0", "3. Other · `lib/m0.py` +30 −5",
                        "+16 more"):
             self.assertIn(needle, text)
+
+    def test_native_markdown_publication_matches_model_at_every_size(self):
+        diffs = {
+            "small": [("guide.md", 20, 0)],
+            "medium": [("guide.md", 151, 0)],
+            "large": [("guide.md", 601, 0)],
+        }
+        # Initialize the existing real Docs/review fixture, not a mocked renderer.
+        self.visible("docs", [], diffs["small"])
+        docs = vf.Docs(self.tmp, "r")
+        design = read_json(docs.path(pk.DESIGN_FILE))
+        plan = read_json(docs.path(pk.PLAN_FILE))
+        results = {"E1": {"passed": True}, "E2": {"passed": True}}
+        status = pk.evaluate(design, plan, {}, results, True)
+        count = 0
+        for n in range(201):
+            diagrams = [
+                f"```mermaid\nflowchart LR\n  Architect --> Verifier{n}\n```",
+                f"```mermaid\nsequenceDiagram\n  Verifier{n}->>Coder: frozen tests\n```",
+            ][:n % 3]
+            table = "| Case | Result |\n|---|---|\n| typo | prose only |\n| interaction | sequence |"
+            example = f"```python\nrender('design.md', run_id='visual-{n}')\n```"
+            markdown = "\n\n".join([f"# Design {n}", *diagrams, table, example, "Keep native Markdown intact."])
+            if n >= 199:
+                target = 14999 if n == 199 else 15000
+                markdown += "\n\n" + "x" * (target - len(markdown) - 2)
+            self.assertLessEqual(len(markdown), 15000)
+            source = "\n\n" + markdown + "\n" if n % 2 else markdown
+            write_text(docs.path(vf.DESIGN_MD), source)
+            for size, diff in diffs.items():
+                with self.subTest(case=n, size=size):
+                    body = vf.review(docs, {"lean": {"ok": True}}, status, results, diff=diff)
+                    visible = body.split("<details>", 1)[0]
+                    folded = body.split("Design</summary>\n\n", 1)[1].split("\n\n</details>", 1)[0]
+                    # Spec.publish uses the existing outer-whitespace-normalized source.
+                    expected = (markdown, diagrams[0] if size == "large" and diagrams else None)
+                    shown = re.findall(r"```mermaid\n.*?```", visible, re.S)
+                    self.assertLessEqual(len(shown), 1)
+                    self.assertEqual((folded, shown[0] if shown else None), expected)
+                    self.assertLess(len(body), BODY_LIMIT)
+                    count += 1
+        print(f"native Markdown publication and model agree on {count} cases")
+
+
+class ReferencePolicyTest(unittest.TestCase):
+    LOCAL = [".factory/design.md", r".FACTORY\spec\Spec.lean", ".factory", "docs/.factory/proof.md",
+             r"C:\Tools\Python\python.exe", "c:/Tools/python.exe", r"\\host\share\report.md",
+             "//host/share/report.md", "/tmp/report.md", "~/report.md", r"~\report.md",
+             "file:///tmp/report.md", "FILE:///C:/report.md", "../report.md", r"..\report.md",
+             "docs/../report.md", r"run:\reports\baseline.md", "WT:/proof.md"]
+    PUBLIC = ["README.md", "factory/verification.py", "tests/check.py", "docs/design.md", "design.md",
+              "proof.md", "verification-plan.md", r"docs\guide.md", "./README.md", "factory.json",
+              "docs/.factory-notes.md", "https://example.com/docs", "http://example.com/.factory/a",
+              "https://example.com/a/../b?path=/tmp/a", "a / b", "ordinary text", ""]
+    MARKER = "[local file omitted]"
+
+    @staticmethod
+    def model_local(candidate):
+        candidate = candidate.strip().strip("`'\"<>").replace("\\", "/")
+        lower = candidate.lower()
+        if lower.startswith(("https://", "http://")):
+            return False
+        parts = lower.split("/")
+        return (lower.startswith(("/", "~/", "file:", "wt:", "run:"))
+                or (len(lower) >= 2 and lower[0].isalpha() and lower[1] == ":")
+                or ".." in parts or ".factory" in parts)
+
+    def test_explicit_path_policy_and_public_markdown_names(self):
+        for path in self.LOCAL + self.PUBLIC:
+            with self.subTest(path=path):
+                self.assertEqual(vf.local_reference(path), path in self.LOCAL)
+        for path in self.LOCAL:
+            for delimiter in ("`", "'", '"'):
+                self.assertTrue(vf.local_reference(delimiter + path + delimiter))
+
+    def test_reference_contexts_spaces_labels_and_source(self):
+        m = self.MARKER
+        cases = [
+            ("See .factory/design.md", f"See {m}"),
+            ("`See .factory/design.md`", f"`See {m}`"),
+            (r"'C:\Program Files\Python\python.exe'", f"'{m}'"),
+            ('"~/my reports/proof.md"', f'"{m}"'),
+            ("[report](.factory/design.md)", "report"),
+            (r"![proof](C:\reports\proof.png)", "proof"),
+            ("[`.factory/design.md`](../report.md)", f"`{m}`"),
+            ('[report](<C:/my reports/proof.md>)', "report"),
+            ('<a href="file:///tmp/report.md">report</a>', f'<a href="{m}">report</a>'),
+            ('<img src="/tmp/report.png" alt="proof">', f'<img src="{m}" alt="proof">'),
+            ("```python\n# See /tmp/report.md\nx = '.factory/proof.md'\n```",
+             f"```python\n# See {m}\nx = '{m}'\n```"),
+            ("README.md and .factory/design.md and docs/design.md",
+             f"README.md and {m} and docs/design.md"),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(vf.reviewer_text(source), expected)
+                self.assertEqual(vf.reviewer_text(expected), expected)
+        for source in self.PUBLIC + [m, "[guide](https://example.com/.factory/design.md)",
+                                      "![image](https://example.com/image.png)", "x = a / b\n"]:
+            self.assertEqual(vf.reviewer_text(source), source)
+        for source in ("<file:///tmp/report.md>", "<C:/reports/proof.md>"):
+            cleaned = vf.reviewer_text(source)
+            self.assertNotIn(source[1:-1], cleaned)
+            self.assertIn(m, cleaned)
+            self.assertEqual(vf.reviewer_text(cleaned), cleaned)
+
+    def test_generated_projection_agrees_with_reference_model(self):
+        rng = random.Random(20261209)
+        paths = self.LOCAL + self.PUBLIC[:10]
+        paths += [p.replace("/", "\\") for p in paths if not p.startswith(("http", "file:"))]
+        paths += [r"C:\my reports\proof.md", ".factory/my reports.md", "docs/my guide.md"]
+        count = 0
+        for _ in range(2200):
+            source, expected = [], []
+            for _ in range(rng.randint(1, 6)):
+                path = rng.choice(paths)
+                local = self.model_local(path)
+                self.assertEqual(vf.local_reference(path), local, path)
+                form = rng.choice(("code", "quote", "link", "image"))
+                label = rng.choice(("report", "README.md", "`docs/design.md`"))
+                if form in ("code", "quote"):
+                    delimiter = "`" if form == "code" else '"'
+                    source.append(delimiter + path + delimiter)
+                    expected.append(delimiter + (self.MARKER if local else path) + delimiter)
+                else:
+                    prefix = "!" if form == "image" else ""
+                    source.append(f"{prefix}[{label}]({path})")
+                    expected.append(label if local else source[-1])
+            # Port of Spec.project: ordered flatMap, local paths omitted, local links keep labels.
+            raw, want = " then ".join(source), " then ".join(expected)
+            got = vf.reviewer_text(raw)
+            self.assertEqual(got, want, raw)
+            self.assertEqual(vf.reviewer_text(got), got, raw)
+            count += 1
+        print(f"reference projection agree on {count} cases")
+
+
+class ReviewLocalReferencesTest(FactoryCase):
+    def fixture(self, docs=None):
+        docs = docs or vf.Docs(self.tmp, "reference-review")
+        design = {
+            "kind": "fix", "summary": "Keep README.md; omit `.factory/summary.md`.",
+            "examples": [{"case": "See `.factory/example.md`", "before": "old", "after": "README.md"}],
+            "requirements": [{"id": "R1", "title": "Keep README.md", "text": "See `/tmp/requirement.md`",
+                              "priority": "must"}],
+            "assumptions": [{"id": "A1", "title": "Check `~/assumption.md`", "statement": "See `../ledger.md`",
+                             "category": "implementation"}],
+            "decisions": [{"id": "D1", "title": "Use `.factory/choice.md`", "choice": "Keep README.md",
+                           "rationale": "See `run:/decision.md`", "alternatives": ["See `wt:/alternative.md`"]}],
+            "components": [{"name": "Private", "files": [".factory/design.md"], "responsibility": "local"},
+                           {"name": "Public", "files": ["README.md", ".factory/design.md", "README.md"],
+                            "responsibility": "read first"}]}
+        late = "python tests/check.py " + ("--verbose " * 20)
+        plan = {"spec": {"dir": "spec", "main": "Spec.lean"}, "evidence": [
+            {"id": "E1", "kind": "unit", "title": "first", "validates": ["R1", "D1"],
+             "command": late + r"C:\Tools\Python\python.exe",
+             "files": [".factory/checks/check.py", "tests/check.py"]},
+            {"id": "E2", "kind": "integration", "title": "second", "validates": ["A1"],
+             "command": ["python", "tests/check.py"] + ["--verbose"] * 20 + [r"C:\my reports\check.py"],
+             "files": [r".factory\private.py"]}]}
+        write_json(docs.path(pk.DESIGN_FILE), design)
+        write_json(docs.path(pk.PLAN_FILE), plan)
+        write_text(docs.path(vf.DESIGN_MD),
+                   "# Inline design\nSee `.factory/design.md`; keep README.md.\n"
+                   "```mermaid\nflowchart LR\n A[\"/tmp/diagram.md\"] --> B[\"README.md\"]\n```\n")
+        write_text(docs.path("spec/Spec.lean"), "-- source: file:///tmp/source.lean\nnamespace Spec\nend Spec\n")
+        return docs, design, plan
+
+    def test_planned_evaluated_and_all_layouts_preserve_results_and_inline_detail(self):
+        docs, design, plan = self.fixture()
+        results, before = {"E1": {"passed": True}, "E2": {"passed": False}}, {"E1": "fails", "E2": "holds"}
+        check = {"lean": {"ok": False, "errors": ["See `../gap.md`"]}}
+        raw = {p: p.read_bytes() for p in docs.dir.rglob("*") if p.is_file()}
+        for diff in (None, [("README.md", 2, 1)],
+                     [("README.md", 200, 1), ("tests/check.py", 20, 0), ("/tmp/fallback.md", 3, 0)],
+                     [("README.md", 2, 1), ("tests/check.py", 20, 0), ("/tmp/fallback.md", 700, 0)]):
+            for evaluated in (False, True):
+                with self.subTest(diff=diff, evaluated=evaluated):
+                    rs = results if evaluated else None
+                    status = pk.evaluate(design, plan, {}, rs, False)
+                    snapshot = deepcopy((check, status, results, before, diff))
+                    text = vf.review(docs, check, status, rs, before, diff=diff)
+                    self.assertNotIn(".factory/", text)
+                    self.assertNotIn(".factory\\", text)
+                    for absent in ("/tmp/", "~/assumption.md", "../ledger.md", "../gap.md",
+                                   "run:/decision.md", "wt:/alternative.md", "C:\\", "**Private**"):
+                        self.assertNotIn(absent, text)
+                    for kept in ("README.md", "Inline design", "namespace Spec", "Design</summary>", "**E1**", "**E2**"):
+                        self.assertIn(kept, text)
+                    self.assertEqual(text.count("factory-only check (not in this PR)"), 2)
+                    if evaluated:
+                        self.assertIn("1/2 checks pass", text)
+                        rows = [line for line in text.splitlines() if line.startswith("| **E")]
+                        self.assertIn(f"{vf.ICON['bad']} → {vf.ICON['ok']}", rows[0])
+                        self.assertIn(f"{vf.ICON['ok']} → {vf.ICON['bad']}", rows[1])
+                    else:
+                        self.assertIn("2 checks written and frozen", text)
+                    if diff is None or sum(a + d for _, a, d in diff) > 150:
+                        self.assertIn("1. **Public**", text)
+                        self.assertIn("2. **Tests**", text)
+                    if diff:
+                        totals = (f"{len(diff)} file{'s' if len(diff) > 1 else ''}, "
+                                  f"+{sum(a for _, a, _ in diff)} −{sum(d for _, _, d in diff)}")
+                        self.assertIn(totals, text)
+                    visible = text.split("<details>")[0]
+                    large = diff is None or sum(a + d for _, a, d in diff) > 600
+                    self.assertEqual("```mermaid" in visible, large)
+                    self.assertEqual((check, status, results, before, diff), snapshot)
+        self.assertEqual({p: p.read_bytes() for p in raw}, raw)
+
+    def test_reading_order_filters_before_numbering_and_more_count(self):
+        docs, design, plan = self.fixture()
+        public = [f"docs/guide{i}.md" for i in range(6)]
+        design["components"] = [{"name": "Guides", "files": [".factory/a.md", *public, public[0]],
+                                 "responsibility": "read"}]
+        write_json(docs.path(pk.DESIGN_FILE), design)
+        status = pk.evaluate(design, plan, {}, None, True)
+        for diff in (None, [(p, 1, 0) for p in [".factory/a.md", *public, "extra.md", "/tmp/other.md"]]):
+            lines = vf.Review(docs, {"lean": {"ok": True}}, status, diff=diff).files()
+            text = "\n".join(lines)
+            self.assertNotIn(".factory", text)
+            self.assertNotIn("/tmp/", text)
+            self.assertIn("+2 more", text)
+            self.assertNotIn("+3 more", text)
+            self.assertEqual([line.split(". ", 1)[0] for line in lines if line[:1].isdigit()], ["1", "2"])
+
+    def test_public_commands_remain_runnable_and_local_commands_are_classified_in_full(self):
+        docs, design, plan = self.fixture()
+        for command in (["python", "tests/check.py"], "python tests/check.py",
+                        "python tests/check.py https://example.com/.factory/report.md"):
+            plan["evidence"] = [dict(plan["evidence"][0], command=command)]
+            write_json(docs.path(pk.PLAN_FILE), plan)
+            status = pk.evaluate(design, plan, {}, None, True)
+            rows = "\n".join(vf.Review(docs, {"lean": {"ok": True}}, status).checks())
+            shown = command if isinstance(command, str) else " ".join(command)
+            self.assertIn(f"`{shown}`", rows)
+            self.assertNotIn("factory-only check", rows)
+
+    def test_plan_and_proof_markdown_writers_use_clean_review_output(self):
+        f = self.factory()
+        docs, design, plan = self.fixture(f.docs)
+        for evidence in plan["evidence"]:
+            evidence["expect_baseline"] = "pass"
+        write_json(docs.path(pk.PLAN_FILE), plan)
+        results = {"E1": {"passed": True}, "E2": {"passed": True}}
+        pc = {"ok": True, "lean": {"ok": True, "version": "fixture"}, "analysis": {}}
+        lock = {"files": {}, "lock_digest": "fixture", "lean_version": "fixture"}
+        with mock.patch.object(vf, "freeze", return_value=lock), \
+                mock.patch.object(vf, "run_evidence", return_value=results):
+            errors, falsified, _ = f.freeze_and_baseline(pc)
+        self.assertEqual((errors, falsified), ([], []))
+        f.last_vr = {**pc, "passed": True, "restored": [], "plan_errors": [], "results": results,
+                     "status": pk.evaluate(design, plan, {}, results, True), "commit": f.git.head()}
+        f.prove()
+        for name in (vf.PLAN_MD, vf.PROOF_MD):
+            text = docs.path(name).read_text(encoding="utf-8")
+            for absent in (".factory/", "/tmp/", "C:\\", "run:/"):
+                self.assertNotIn(absent, text)
+            for kept in ("Inline design", "README.md", "namespace Spec"):
+                self.assertIn(kept, text)
+
+
+class PrLocalReferencesTest(FactoryCase):
+    def test_failure_and_supplied_review_are_cleaned_before_body_clipping(self):
+        f = self.factory()
+        f.state["failure_reason"] = r"See C:\private\failure.md and ../failure.md"
+        # A long private destination must disappear before it consumes the review budget.
+        review = ("# Review\n[report](C:/" + "x" * BODY_LIMIT + "/proof.md)\n"
+                  "TAIL README.md and https://example.com/docs\n`See .factory/design.md`\n")
+        for passed in (False, True):
+            body = f.pr_body(passed, review)
+            self.assertLessEqual(len(body), BODY_LIMIT)
+            for kept in ("<!-- software-factory -->", "# Review", "report", "TAIL README.md",
+                         "https://example.com/docs", "Comment to request changes"):
+                self.assertIn(kept, body)
+            for absent in ("C:/", "C:\\", "../failure.md", ".factory/design.md"):
+                self.assertNotIn(absent, body)
+            self.assertEqual("Not verified" in body, not passed)
 
 
 if __name__ == "__main__":

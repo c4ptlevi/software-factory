@@ -45,6 +45,11 @@ specification; feedback triage reads the design, plan and proof JSON. Optional d
 context and `diagram` holds Mermaid source. The PR description and local `proof.md` are generated human outputs.
 Fresh runs create no intermediate Markdown mirrors; historical mirrors and frozen lock entries remain untouched
 but are not authoritative inputs.
+Designs can use native Mermaid flowcharts, sequence and state diagrams, Markdown tables, and short code or
+before/after examples to replace lengthy prose at any size. Visuals count toward the existing design.md line
+budgets; simple fixes and docs-only changes can stay prose-only. No extra artifacts or rendering tools are needed:
+the folded Design section retains this Markdown within existing size limits, and only large PR summaries promote
+the first Mermaid diagram.
 
 ## What "proved" means
 
@@ -124,7 +129,8 @@ sf run "..." --no-publish --no-watch # local only: result stays on the run's bra
 Each run works in its own detached git worktree (`<home>/worktrees/<run>`); your checkout is not touched. The
 factory's artifacts (design, spec, plan, lock, proof) are committed under `.factory/` in the worktree's own history,
 which the freeze, tamper-restore and re-plan steps use. At publish the factory writes branch `factory/<run>` with two
-clean commits, tests then code, and no `.factory/` files; reviewers get the design and proof in the PR description.
+clean commits, tests then code, and no `.factory/` files. Review detail, including folded design and proof, is inline
+in the PR description, with inaccessible local references omitted; original artifacts remain in local worktree history.
 Run records: `<home>/runs/<run>/` (state.json, events.jsonl, history.md, briefs, agent logs, reports).
 Compact labels such as `r0p0i0` use zero-based counters: `r` is the revision, `p` is the replan, and `i` is the
 stage-local retry. Human logs also show `revision=0 replan=0 attempt=1`, with a one-based attempt for design,
@@ -134,7 +140,8 @@ wrapup, and done have no agent-attempt counter. Compact identifiers in stored re
 
 Failures in the bookkeeping steps (retrospectives, librarian, skills maintenance) do not stop a run, but they are
 recorded in `state.json` → `maintenance_errors` and printed by `sf status <run>`. A run ends `verified` or `failed`;
-a failed run still publishes an honest proof report (draft PR) so the attempt can be reviewed.
+a failed run still publishes an honest inline proof report (draft PR), with local references omitted, so the attempt
+can be reviewed without local files. Original artifacts remain in local worktree history.
 
 ### Console previews and agent logs
 
@@ -147,6 +154,17 @@ lines, followed by `[factory display abbreviated]` and the agent-log location. B
 lossless instead. Redirected output has no width-based wrapping or display abbreviation. Patch-file lists are
 explicitly labeled as an argument summary with a log reference. Preview control characters such as newlines and
 tabs are shown as `\n` and `\t`; strict column bounds assume single-column characters, not every Unicode glyph.
+
+Lifecycle lines carry ASCII severity labels: `[INFO]` (blue), `[STAGE]` (bold cyan), `[OK]` (green),
+`[WARN]` (yellow), and `[FAIL]` (bold red). Agent tool previews are magenta, assistant previews cyan,
+loaded skills green, and omission notices yellow; references and roots are dim. Human status summaries
+and diagnostics use the same semantic palette. Labels and existing preview prefixes remain readable
+without color; output is append-only, with no animations or cursor movement.
+
+Color is automatic on supported terminals, including Windows consoles with virtual-terminal processing.
+Redirected output, unsupported consoles, and `TERM=dumb` (case-insensitive) stay plain. Set a nonempty
+`NO_COLOR` value (including `0`) to disable color; an empty value does not disable it. `FORCE_COLOR` is
+ignored. JSON serialization, saved records, reports, and captured child output are not decorated.
 
 Agent logs are `<home>\runs\<run>\logs\<call>-<phase>-<attempt>.jsonl`, distinct from the run-level `events.jsonl`.
 They retain complete received non-delta events, including tool arguments, available result fields, and shell
