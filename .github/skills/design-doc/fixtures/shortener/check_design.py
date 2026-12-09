@@ -1,4 +1,4 @@
-"""Eval helper: mechanically checks docs/design.json + docs/design.md (exit 0 = all rules hold)."""
+"""Eval helper: mechanically checks canonical docs/design.json (exit 0 = all rules hold)."""
 import json
 import re
 import sys
@@ -12,12 +12,15 @@ def main():
     errors = []
     try:
         d = json.loads(Path("docs/design.json").read_text(encoding="utf-8"))
-    except Exception as e:  # noqa: BLE001
+    except (OSError, ValueError) as e:
         print(f"docs/design.json unreadable: {e}")
         return 1
-    md = Path("docs/design.md").read_text(encoding="utf-8") if Path("docs/design.md").is_file() else ""
-    if not md:
-        errors.append("docs/design.md missing or empty")
+    if not isinstance(d, dict):
+        print("ERROR docs/design.json must be an object")
+        return 1
+    for key in ("notes", "diagram"):
+        if key in d and (not isinstance(d[key], str) or not d[key].strip()):
+            errors.append(f"{key} must be a nonblank string")
     for key in ("title", "summary"):
         if not d.get(key):
             errors.append(f"missing {key}")
@@ -62,12 +65,6 @@ def main():
         errors.append("no interfaces pinned")
     if not str(d.get("model") or "").strip():
         errors.append("no model sketch for the verifier")
-    errors += [f"design.md uses id {i} (ids belong in design.json)" for i in ids
-               if md and re.search(rf"\b{re.escape(i)}\b", md)]
-    errors += [f"design.md uses formal vocabulary {w!r}" for w in ("Lean", "theorem", "axiom")
-               if re.search(rf"\b{w}\b", md, re.I)]
-    errors += [f"design.md has no '{h}' heading" for h in ("Alternatives", "Test")
-               if md and not re.search(rf"^#+ .*{h}", md, re.M | re.I)]
     for e in errors:
         print("ERROR", e)
     if not errors:

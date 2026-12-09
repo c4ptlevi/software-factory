@@ -90,10 +90,16 @@ class PipelineTest(FactoryCase):
         self.assertEqual(proof["status"]["decisions"]["D1"]["status"], "tested")
         self.assertEqual(proof["baseline"], {"E1": "fails", "E2": "fails", "E3": "holds"})
         tracked = git(f.worktree, "ls-files").splitlines()
-        for name in (vf.DESIGN_MD, pk.DESIGN_FILE, pk.PLAN_FILE, vf.PLAN_MD, pk.LOCK_FILE, vf.BASELINE_FILE,
+        for name in (pk.DESIGN_FILE, pk.PLAN_FILE, pk.LOCK_FILE, vf.BASELINE_FILE,
                      pk.PROOF_JSON, vf.PROOF_MD, "spec/Spec.lean"):
             self.assertIn(d.relpath(name), tracked)
-        self.assertIn("factory: freeze design + verification plan", git(f.worktree, "log", "--format=%s"))
+        for name in ("design.md", "verification-plan.md"):
+            self.assertFalse(d.path(name).exists(), "fresh runs do not create intermediate mirrors")
+        lock = read_json(d.path(pk.LOCK_FILE))
+        self.assertEqual(lock["freeze_commit"], state["freeze_commit"])
+        for path in lock["files"]:
+            self.assertEqual(git(f.worktree, "rev-parse", f"{lock['freeze_commit']}:{path}"),
+                             git(f.worktree, "hash-object", path), "the freeze commit holds the locked sources")
         self.assertEqual(git(self.repo, "log", "--format=%s"), "initial", "the user's branch is untouched")
         branch, title = state["branch"], state["task"]["title"]
         self.assertEqual(git(self.repo, "diff", "--name-only", "main", branch).splitlines(),
@@ -101,8 +107,8 @@ class PipelineTest(FactoryCase):
         self.assertEqual(git(self.repo, "log", "--format=%s", f"main..{branch}").splitlines(), [title, f"{title}: tests"])
         self.assertEqual(git(self.repo, "diff", "--name-only", f"{branch}~2", f"{branch}~1").splitlines(),
                          ["tests/diff_clamp.py", "tests/test_clamp.py"], "the tests are committed before the code")
-        plan_md = d.path(vf.PLAN_MD).read_text(encoding="utf-8")
-        self.assertIn("result stays in range", plan_md, "the review lists requirements by their short titles")
+        review = d.path(vf.PROOF_MD).read_text(encoding="utf-8")
+        self.assertIn("result stays in range", review, "the review lists requirements by their short titles")
 
         code_call = next(c for c in self.calls() if c["role"] == "code")
         self.assertIn(f"write({d.rel}/**)", code_call["deny"])

@@ -32,7 +32,8 @@ Bots, CI summaries and the factory's own comments: no reply.
 ## Replies
 
 - `comment_id` = the number in the feedback header `[kind #ID]`; one reply per comment that deserves one.
-- Short, factual, cite ids: "R2 is proved by `Spec.R2_window_reset` (proof.md) and tested by E3."
+- Read canonical `design.json`, `verification-plan.json` and `proof.json`, not generated human presentations.
+- Short, factual, cite ids: "R2 is proved by `Spec.R2_window_reset` (`proof.json`) and tested by E3."
 - Never claim a change is done: the factory appends "Addressed in <sha>" only after validation passes.
 - Uncertain? Say what will be checked rather than guessing.
 

@@ -32,9 +32,9 @@ holds only the change: a tests commit, then the code commit.
 
 ## What the phases guarantee
 
-1. **design** writes design.md, a plain engineering design doc sized to the work (problem or context, design,
-   alternatives, risks, testing; no ids or formal vocabulary), and design.json: requirements R*, assumptions A*
+1. **design** writes only canonical design.json: requirements R*, assumptions A*
    (environment/domain/implementation), decisions D* (choice, alternatives, rationale) and a `model` sketch for Lean.
+   Optional `notes` hold unique context, not repeated structured facts; `diagram` holds unfenced Mermaid source.
 2. **verify** writes a Lean 4 spec (decisions = defs, code = opaque, assumptions = axioms, requirements = theorems)
    and an evidence plan (unit, property, differential, integration, e2e, api, browser, usage, …) with tests written
    *before* the code. The plan is kernel-checked, traced to every id, hash-locked and run once on the old code
@@ -43,7 +43,9 @@ holds only the change: a tests commit, then the code commit.
    A falsified environment/domain assumption re-plans immediately.
 4. **publish** opens a PR with only code + tests. Its description is sized to the work: a kind badge (feature, fix,
    refactor, …) with examples or before/after cases, the verdict, decisions and what needs judgement; bigger diffs
-   add guarantees, a reading order and the design diagram. Checks, design.md and the Lean spec are folded.
+   add guarantees, a reading order and the design diagram. Checks, JSON-derived design details and the Lean spec are folded.
+   Agents consume JSON design/plan/proof artifacts; the PR description and local proof.md are generated human outputs,
+   not extra agent inputs. Fresh runs create no intermediate Markdown mirrors; historical mirrors remain untouched.
 5. Each phase agent also writes a retrospective in the same call (≤2 lessons, skills used, skills wished for)
    → `<home>/memory/<id>/`.
 6. **wrapup**: the librarian distills `<home>/vault/Lessons.md` (≤2,500 characters, only what the code does not

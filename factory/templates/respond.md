@@ -3,7 +3,7 @@
 Run `$run_id`. The factory published a pull request ($pr_url) with a design, a Lean-checked verification plan and a
 proof. New review feedback arrived: `$feedback` — read it completely.
 
-Context: task `$task_md` · design `$design_md` · verification plan `$plan_md` · proof `$docs_dir/proof.md` ·
+Context: task `$task_md` · design `$design_json` · verification plan `$plan_json` · proof `$proof_json` ·
 repository `$worktree` (inspect code with git / file reads).
 
 **Do not modify any file** except the JSON below: if a change is needed the factory runs a full revision round

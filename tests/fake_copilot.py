@@ -250,13 +250,10 @@ class Fake:
         }
         if self.scenario.get("design_invalid_first") and n == 1:
             design["assumptions"] = []
+        if n > 1:
+            design["notes"] = f"Revision {n}: retain the clamp interface."
         d = self.docs()
         write_json(d / "design.json", design)
-        write(d / "design.md", "# Clamp helper for mathx\n\n## Context\n\nCallers hand-roll `max(lo, min(hi, x))`.\n\n"
-              "## Design\n\n`clamp(lo, hi, x)`: below `lo` gives `lo`, above `hi` gives `hi`, else `x`.\n\n"
-              "## Alternatives considered\n\n- `max(lo, min(hi, x))`: order of bounds is implicit.\n\n"
-              "## Testing\n\nUnit tests for each branch, compared against the reference definition.\n"
-              + (f"\n## Revision note\n\n{self.counters.get('design:' + self.run_id)}\n" if n > 1 else ""))
         return "design written: R1, R2, A1, A2, D1"
 
     def do_verify(self) -> str:
