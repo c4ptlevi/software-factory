@@ -483,7 +483,8 @@ class Factory:
 
     def pr_body(self, passed: bool, review: str) -> str:
         failed = [] if passed else [f"> ❌ **Not verified:** {self.state['failure_reason'] or 'see below'}", ""]
-        return "\n".join([MARKER, *failed, vf.clip(review.strip(), BODY_LIMIT - 1000), "",
+        body = vf.reviewer_text("\n".join([MARKER, *failed, review.strip()]))
+        return "\n".join([vf.clip(body, BODY_LIMIT - 1000), "",
                           "_Comment to request changes: the factory updates the design, re-verifies and replies here._"])
 
     # ================================================================== watch the PR

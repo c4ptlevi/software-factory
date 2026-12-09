@@ -246,6 +246,66 @@ def norm(path) -> str:
     return str(path).replace("\\", "/").removeprefix("./")
 
 
+def local_reference(path: str) -> bool:
+    """Classify explicit inaccessible references without consulting the filesystem."""
+    value = path.strip().strip("`'\"<>").replace("\\", "/").lower()
+    if value.startswith(("https://", "http://")):
+        return False
+    return (value.startswith(("/", "~/", "file:", "wt:", "run:"))
+            or bool(re.match(r"^[a-z]:", value))
+            or any(part in ("..", ".factory") for part in value.split("/")))
+
+
+_REVIEW_REFERENCE = re.compile(
+    r"""(?P<link>!?\[(?P<label>(?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]
+         \((?P<destination>(?:[^()\n]|\([^()\n]*\))*)\))
+    |(?P<url>https?://[^\s<>'"`\[\]()]+)
+    |(?P<code>(?<!`)(?P<ticks>`{1,2})(?!`)(?P<code_text>[^`\n]*)(?P=ticks)(?!`))
+    |(?P<quote>(?P<delimiter>['"])(?P<quote_text>[^\n]*?)(?P=delimiter))
+    |(?P<angle><(?P<angle_text>[^<>\n]+)>)
+    |(?P<bare>[^\s`'"<>\[\](){}=,;|]+)""",
+    re.VERBOSE | re.IGNORECASE,
+)
+_REVIEW_ATTRIBUTE = re.compile(r"""(=\s*)("[^"]*"|'[^']*'|[^\s>]+)""")
+_LOCAL_OMITTED = "[local file omitted]"
+
+
+def reviewer_text(text: str) -> str:
+    """Project explicit local references out of reviewer-facing Markdown and source."""
+    def replace(match: re.Match) -> str:
+        original = match.group()
+        if match.group("link") is not None:
+            destination = match.group("destination").strip()
+            if local_reference(destination):
+                return reviewer_text(match.group("label"))
+            return original.replace(match.group("label"), reviewer_text(match.group("label")), 1)
+        if match.group("url") is not None:
+            return original
+        for kind, delimiter in (("code", match.group("ticks")), ("quote", match.group("delimiter"))):
+            if match.group(kind) is not None:
+                content = match.group(f"{kind}_text")
+                head = content.split(maxsplit=1)[0] if content.strip() else ""
+                path = local_reference(content) and (local_reference(head) or "/" in head or "\\" in head)
+                clean = _LOCAL_OMITTED if path else reviewer_text(content)
+                return delimiter + clean + delimiter
+        if match.group("angle") is not None:
+            content = match.group("angle_text")
+            if re.match(r"^/?[a-z][\w-]*(?::[a-z][\w-]*)?(?:\s|/?$)", content, re.IGNORECASE):
+                # Keep tag syntax (especially closing slashes) out of the path lexer.
+                return _REVIEW_ATTRIBUTE.sub(lambda a: a[1] + reviewer_text(a[2]), original)
+            if local_reference(content):
+                return "<" + _LOCAL_OMITTED + ">"
+            return original
+        candidate = original.rstrip(":!?")
+        if not candidate.endswith(".."):
+            candidate = candidate.rstrip(".")
+        if candidate not in ("/", "\\", "/\\", "\\/", "/-", "/--", "/*", "/**", "//") and local_reference(candidate):
+            return _LOCAL_OMITTED + original[len(candidate):]
+        return original
+
+    return _REVIEW_REFERENCE.sub(replace, text)
+
+
 class Review:
     """The reviewer's page. results=None renders the frozen plan (the coder's view); diff=None shows every section.
     `diff` is [(path, added, deleted)] of the published change: its volume picks the layout."""
@@ -315,11 +375,13 @@ class Review:
 
     def files(self) -> list[str]:
         """Where to look, in reading order: the design's components, then the tests, then anything else changed."""
-        stat = {p: f"`{p}` +{a} −{d}" for p, a, d in self.diff or []}
-        groups = [(f"**{c['name']}** — {short(c.get('responsibility'), 80)}", [norm(f) for f in c.get("files") or []])
+        stat = {norm(p): f"`{p}` +{a} −{d}" for p, a, d in self.diff or [] if not local_reference(p)}
+        groups = [(f"**{c['name']}** — {short(c.get('responsibility'), 80)}",
+                   [norm(f) for f in c.get("files") or [] if not local_reference(f)])
                   for c in self.design.get("components") or []]
         groups += [("**Tests**, written before the code", sorted({norm(f) for e in self.plan["evidence"]
-                                                                   for f in e.get("files") or []}))]
+                                                                   for f in e.get("files") or []
+                                                                   if not local_reference(f)}))]
         picked, seen = [], set()
         for label, files in groups:
             fs = [f for f in dict.fromkeys(files) if f not in seen and (f in stat or self.diff is None)]
@@ -346,9 +408,12 @@ class Review:
         icon = lambda bad: ICON["bad" if bad else "ok"]  # noqa: E731
         rows = []
         for e in self.plan["evidence"]:
+            command = e["command"]
+            private = (reviewer_text(command) != command if isinstance(command, str)
+                       else any(local_reference(p) or reviewer_text(p) != p for p in command))
             cmd = " ".join((e["command"] if isinstance(e["command"], str) else subprocess.list2cmdline(e["command"]))
                            .replace("`", "").replace("|", "\\|").split())
-            run = "factory-only check (not in this PR)" if DIR in cmd else f"`{cmd[:89] + '…' * (len(cmd) > 89)}`"
+            run = "factory-only check (not in this PR)" if private else f"`{cmd[:89] + '…' * (len(cmd) > 89)}`"
             old = self.before.get(e["id"])
             new = (self.results or {}).get(e["id"])
             rows.append(f"| **{e['id']}** {short(e.get('title'), 70)} ({e['kind']})<br>{run} "
@@ -370,7 +435,7 @@ class Review:
                       + ["", "**Requirements, assumptions and decisions**", "", *self.ledger()])
         out += folded("📐 Design", [clip(self.design_md.strip(), 15000)])
         out += folded("∎ Lean proof", ["```lean", clip(self.spec.strip(), 8000), "```"])
-        return "\n".join(out) + "\n"
+        return reviewer_text("\n".join(out) + "\n")
 
 
 def review(docs: Docs, check: dict, status: dict, results: dict | None = None, before: dict | None = None, *,
