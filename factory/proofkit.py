@@ -266,6 +266,50 @@ def design_errors(design) -> list[str]:
     errors += [] if design.get("kind") in WORK_KINDS else [f"design.json needs `kind`, one of {', '.join(WORK_KINDS)}"]
     errors += [f"examples[{i}] needs `case` and `after`" for i, e in enumerate(design.get("examples") or [])
                if not (isinstance(e, dict) and e.get("case") and e.get("after"))]
+    if "investigation" not in design:
+        return errors
+    investigation = design["investigation"]
+    if not isinstance(investigation, dict):
+        return errors + ["investigation must be an object"]
+
+    def nonblank(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    status = investigation.get("status")
+    if not isinstance(status, str) or status not in ("performed", "blocked", "not_needed"):
+        errors.append("investigation.status must be performed, blocked or not_needed")
+    if not nonblank(investigation.get("rationale")):
+        errors.append("investigation.rationale must be a nonblank string")
+    for key in ("constraints", "uncertainty"):
+        values = investigation.get(key)
+        if not isinstance(values, list):
+            errors.append(f"investigation.{key} must be a list of nonblank strings")
+        else:
+            for i, value in enumerate(values):
+                if not nonblank(value):
+                    errors.append(f"investigation.{key}[{i}] must be a nonblank string")
+    observations = investigation.get("observations")
+    if not isinstance(observations, list):
+        errors.append("investigation.observations must be a list of objects")
+    else:
+        kinds = set()
+        for i, observation in enumerate(observations):
+            label = f"investigation.observations[{i}]"
+            if not isinstance(observation, dict):
+                errors.append(f"{label} must be an object")
+                continue
+            kind = observation.get("kind")
+            if not isinstance(kind, str) or kind not in ("confirmed", "hypothesis", "blocked"):
+                errors.append(f"{label}.kind must be confirmed, hypothesis or blocked")
+            else:
+                kinds.add(kind)
+            for key in ("action", "result"):
+                if not nonblank(observation.get(key)):
+                    errors.append(f"{label}.{key} must be a nonblank string")
+        if status == "performed" and "confirmed" not in kinds:
+            errors.append("investigation.observations must include a confirmed observation for performed status")
+        if status == "blocked" and "blocked" not in kinds:
+            errors.append("investigation.observations must include a blocked observation for blocked status")
     return errors
 
 

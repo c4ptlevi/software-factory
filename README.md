@@ -121,6 +121,12 @@ factory's artifacts (design, spec, plan, lock, proof) are committed under `.fact
 which the freeze, tamper-restore and re-plan steps use. At publish the factory writes branch `factory/<run>` with two
 clean commits, tests then code, and no `.factory/` files; reviewers get the design and proof in the PR description.
 Run records: `<home>/runs/<run>/` (state.json, events.jsonl, history.md, briefs, agent logs, reports).
+Compact labels such as `r0p0i0` use zero-based counters: `r` is the revision, `p` is the replan, and `i` is the
+stage-local retry. Human logs also show `revision=0 replan=0 attempt=1`, with a one-based attempt for design,
+verify, and code only. Retries reset to zero after a successful agent stage, a replan, or a new revision, so
+`r0p0i0` can intentionally repeat across successive stages; it is not a global step number. Publish, watch,
+wrapup, and done have no agent-attempt counter. Compact identifiers in stored records and artifact paths stay unchanged.
+
 Failures in the bookkeeping steps (retrospectives, librarian, skills maintenance) do not stop a run, but they are
 recorded in `state.json` → `maintenance_errors` and printed by `sf status <run>`. A run ends `verified` or `failed`;
 a failed run still publishes an honest proof report (draft PR) so the attempt can be reviewed.

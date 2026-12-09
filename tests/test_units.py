@@ -1,18 +1,24 @@
 """Fast tests (no Lean): event parsing, design rules, skills ledger/scan/grade/curate/evals, PR body budget."""
 from __future__ import annotations
 
+import copy
 import io
+import itertools
 import json
+import tempfile
 import unittest
+from copy import deepcopy
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from support import FactoryCase, git
+from factory import config, control
 from factory import proofkit as pk
 from factory import skills
 from factory import verification as vf
-from factory.copilot import CopilotRunner, _echo_event, _is_delta, parse_events
-from factory.orchestrator import BODY_LIMIT
+from factory.copilot import AgentResult, CopilotRunner, _echo_event, _is_delta, parse_events
+from factory.orchestrator import BODY_LIMIT, NEW_STATE, Factory
 from factory.util import read_json, write_json, write_text
 
 
@@ -56,6 +62,165 @@ class ParseEventsTest(unittest.TestCase):
         self.assertFalse(_is_delta('{"type":"assistant.message","data":{}}'))
 
 
+class ProgressLabelsTest(unittest.TestCase):
+    """Exercise real formatting and logging without Git worktrees or external agents."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="sf-progress-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        state = {**copy.deepcopy(NEW_STATE), "run_id": "progress", "worktree": str(root),
+                 "round_base": "base"}
+        ledger = mock.patch("factory.orchestrator.skills.Ledger")
+        ledger.start()
+        self.addCleanup(ledger.stop)
+        self.f = Factory(config.load_config(), root / "home", state)
+        self.f.runner = mock.Mock()
+        self.f.runner.run.side_effect = self.result
+        retro = mock.patch("factory.orchestrator.memory.collect_retro", return_value={})
+        self.retro = retro.start()
+        self.addCleanup(retro.stop)
+
+    def result(self, _prompt, **kwargs):
+        write_text(kwargs["log_path"], '{"type":"result","exitCode":7}\n')
+        return AgentResult(kwargs["session"] or "session-progress", 7, "finished", kwargs["log_path"],
+                           duration=12.4)
+
+    def test_projection_matches_model_and_does_not_mutate(self):
+        f, count = self.f, 0
+        stages = ("design", "verify", "code", "publish", "watch", "wrapup", "done")
+        counters = list(itertools.product(range(6), repeat=3)) + [(10**30, 10**20, 10**10)]
+        for stage, (rev, replans, retry) in itertools.product(stages, counters):
+            f.state["ctl"] = dict(stage=stage, rev=rev, replans=replans, iter=retry, verified=False)
+            before = copy.deepcopy(f.state)
+            # Port of Spec.display; deliberately do not use control.NEXT as the oracle.
+            fields = (rev, replans, retry + 1 if stage in ("design", "verify", "code") else None)
+            expected = f"revision={fields[0]} replan={fields[1]}"
+            if fields[2] is not None:
+                expected += f" attempt={fields[2]}"
+            self.assertEqual((f.progress_label(), f.progress_label()), (expected, expected))
+            self.assertEqual(f.label(), f"r{rev}p{replans}i{retry}")
+            self.assertEqual(f.state, before)
+            count += 1
+        f.state["ctl"] = dict(stage="code", rev=2, replans=3, iter=4, verified=True)
+        self.assertEqual(f.progress_label(), "revision=2 replan=3 attempt=5")
+        for stage in stages[3:]:
+            f.ctl["stage"] = stage
+            self.assertEqual(f.progress_label(), "revision=2 replan=3")
+        print(f"progress implementation and model agree on {count} cases")
+
+    def test_controller_trace_resets_stage_local_attempts(self):
+        f = self.f
+        lim = {"tries": dict.fromkeys(control.NEXT, 2), "max_replans": 1, "max_rounds": 2}
+        trace = [
+            ("design", "revision=0 replan=0 attempt=1", "fail"),
+            ("design", "revision=0 replan=0 attempt=2", "ok"),
+            ("verify", "revision=0 replan=0 attempt=1", "fail"),
+            ("verify", "revision=0 replan=0 attempt=2", "fail"),
+            ("design", "revision=0 replan=1 attempt=1", "ok"),
+            ("verify", "revision=0 replan=1 attempt=1", "ok"),
+            ("code", "revision=0 replan=1 attempt=1", "fail"),
+            ("code", "revision=0 replan=1 attempt=2", "ok"),
+            ("publish", "revision=0 replan=1", "ok"),
+            ("watch", "revision=0 replan=1", "feedback"),
+            ("design", "revision=1 replan=0 attempt=1", "ok"),
+        ]
+        for stage, label, outcome in trace:
+            self.assertEqual(f.ctl["stage"], stage)
+            self.assertEqual(f.progress_label(), label)
+            before = copy.deepcopy(f.ctl)
+            new, _ = control.step(lim, f.ctl, outcome)
+            self.assertEqual(f.ctl, before)
+            self.assertTrue(all(type(new[k]) is int and new[k] >= 0 for k in ("rev", "replans", "iter")))
+            f.state["ctl"] = new
+
+    def test_run_banners_include_all_contract_examples(self):
+        f, out = self.f, io.StringIO()
+        f.state["watch_pr"] = True
+        f.cfg["watch"]["max_rounds"] = 1
+        f.cfg["loop"]["tries"]["code"] = 2
+        code = iter(("fail", "ok"))
+        f.agent_stage = lambda: next(code) if f.ctl["stage"] == "code" else "ok"
+        f.publish = f.watch = f.wrapup = lambda: "ok"
+        with redirect_stdout(out):
+            state = f.run()
+        self.assertEqual(state["ctl"]["stage"], "done")
+        banners = [line[line.index("====="):] for line in out.getvalue().splitlines() if "=====" in line]
+        self.assertEqual(banners, [
+            "===== design [r0p0i0; revision=0 replan=0 attempt=1] =====",
+            "===== verify [r0p0i0; revision=0 replan=0 attempt=1] =====",
+            "===== code [r0p0i0; revision=0 replan=0 attempt=1] =====",
+            "===== code [r0p0i1; revision=0 replan=0 attempt=2] =====",
+            "===== publish [r0p0i0; revision=0 replan=0] =====",
+            "===== watch [r0p0i0; revision=0 replan=0] =====",
+            "===== wrapup [r0p0i0; revision=0 replan=0] =====",
+        ])
+
+    def test_call_and_outcome_context_for_new_resumed_and_maintenance_agents(self):
+        f = self.f
+        for stage, phase, att, retry, session in (
+            ("design", "design", "r0p0i0", 0, None),
+            ("design", "design", "r0p0i1", 1, "session-progress"),
+            ("watch", "respond", "w3", 9, None),
+            ("wrapup", "librarian", "r0", 9, "session-progress"),
+        ):
+            with self.subTest(stage=stage, retry=retry):
+                f.ctl.update(stage=stage, iter=retry)
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    res = f.call(phase, att, "prompt", session=session, deny=["write(secret)"], cwd=f.home)
+                    self.assertEqual(f.done(res, "fail", "validation failed", "report.md"), "fail")
+                progress = "revision=0 replan=0" + (f" attempt={retry + 1}" if stage == "design" else "")
+                context = f"{phase} [{att}; {progress}]"
+                args, kwargs = f.runner.run.call_args
+                self.assertEqual(args, ("prompt",))
+                self.assertEqual(kwargs["label"], context)
+                self.assertEqual((kwargs["session"], kwargs["deny"], kwargs["cwd"]),
+                                 (session, ["write(secret)"], f.home))
+                self.assertIn(f"{context}: copilot exited with 7 after 12s", out.getvalue())
+                self.assertIn(f"{context}: fail: validation failed", out.getvalue())
+                self.assertEqual((f.state["reason"], f.state["report"]), ("validation failed", "report.md"))
+                self.assertEqual(self.retro.call_args.kwargs["attempt"], att)
+        f.ctl.update(stage="code", iter=4, rev=2, replans=3)
+        with redirect_stdout(io.StringIO()):
+            res = f.call("code", "r2p3i4", "prompt")
+            self.assertEqual(f.done(res, "ok", "validated"), "ok")
+        self.assertEqual(f.runner.run.call_args.kwargs["label"],
+                         "code [r2p3i4; revision=2 replan=3 attempt=5]")
+        self.assertTrue(f.state["attempts"][-1]["success"])
+
+    def test_compact_artifacts_and_attempt_records_remain_compatible(self):
+        f = self.f
+        with redirect_stdout(io.StringIO()):
+            for retry in (0, 1):
+                f.ctl["iter"] = retry
+                att = f"r0p0i{retry}"
+                before = copy.deepcopy(f.ctl)
+                f.event("identity", attempt=att)
+                report = f.report("failure", "failed check")
+                f.check_design = mock.Mock(return_value=("fail", "failed check", report))
+                self.assertEqual(f.agent_stage(), "fail")
+                self.assertEqual(f.ctl, before)
+                self.assertEqual(f.label(), att)
+                self.assertEqual(Path(report), f.run_dir / "reports" / f"failure-{att}.md")
+                self.assertEqual(Path(report).read_text(encoding="utf-8"), "failed check")
+                log_path = f.run_dir / "logs" / f"{retry + 1:02d}-design-{att}.jsonl"
+                self.assertTrue(log_path.is_file())
+                self.assertTrue((f.run_dir / "briefs" / f"retro-design-{att}.md").is_file())
+                self.assertTrue((f.run_dir / "briefs" / "design-r0p0.md").is_file())
+                self.assertEqual(f.runner.run.call_args.kwargs["session"], "session-progress" if retry else None)
+                self.assertEqual(f.state["session"], "session-progress")
+                self.assertIn(str(f.memory_dir / f"design-{att}.json"), f.runner.run.call_args.args[0])
+                a = read_json(f.run_dir / "state.json")["attempts"][-1]
+                self.assertEqual((a["phase"], a["attempt"], a["resumed"], a["log"], a["exit_code"], a["duration"]),
+                                 ("design", att, bool(retry), str(log_path), 7, 12.4))
+                self.assertEqual(self.retro.call_args.kwargs["attempt"], att)
+                self.assertEqual(f.ledger.record_outcome.call_args.args[2:5], ("design", att, False))
+        events = [json.loads(line) for line in (f.run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([e["label"] for e in events], ["r0p0i0", "r0p0i1"])
+        self.assertEqual([e["attempt"] for e in events], ["r0p0i0", "r0p0i1"])
+
+
 class RepairGitEnvTest(unittest.TestCase):
     def test_pairs_without_value_are_dropped_and_renumbered(self):
         env = {"GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_VALUE_0": "1",
@@ -66,6 +231,112 @@ class RepairGitEnvTest(unittest.TestCase):
 
 
 class DesignErrorsTest(unittest.TestCase):
+    @staticmethod
+    def valid_design():
+        return {
+            "kind": "feature",
+            "requirements": [{"id": "R1", "text": "preserve behavior", "priority": "must"}],
+            "assumptions": [{"id": "A1", "statement": "conforms", "category": "implementation"}],
+            "decisions": [{"id": "D1", "choice": "extend validation", "rationale": "compatible"}],
+        }
+
+    @staticmethod
+    def investigation(status="performed"):
+        kind = "blocked" if status == "blocked" else "confirmed"
+        return {
+            "status": status,
+            "rationale": "Check the reported failure",
+            "observations": [] if status == "not_needed" else [{
+                "kind": kind,
+                "action": "python repro.py (cwd: repository root)",
+                "result": "Service unavailable" if status == "blocked" else "Exit 1: duplicate key",
+            }],
+            "constraints": ["Service unavailable"] if status == "blocked" else [],
+            "uncertainty": [],
+        }
+
+    def test_investigation_accepts_reproduction_blocked_skip_and_mixed_findings(self):
+        performed = self.investigation()
+        blocked = self.investigation("blocked")
+        skipped = self.investigation("not_needed")
+        mixed = deepcopy(performed)
+        mixed["observations"] += blocked["observations"] + [{
+            "kind": "hypothesis", "action": "Inspect logs at logs/app.log",
+            "result": "A race may explain the duplicate; not reproduced concurrently",
+        }]
+        extra = deepcopy(performed)
+        extra["future_field"] = {"unrecognized": True}
+        extra["observations"][0]["reference"] = "issue discussion"
+        for report in (performed, blocked, skipped, mixed, extra):
+            with self.subTest(report=report):
+                design = {**self.valid_design(), "investigation": report}
+                before = deepcopy(design)
+                self.assertEqual(pk.design_errors(design), [])
+                self.assertEqual(design, before)
+
+    def test_investigation_rejects_malformed_fields_with_paths(self):
+        bad = [(value, "investigation") for value in (None, False, [], {}, "", 0)]
+        for key in ("status", "rationale", "observations", "constraints", "uncertainty"):
+            report = self.investigation()
+            del report[key]
+            bad.append((report, key))
+        invalid_fields = {
+            "status": [None, False, [], {}, "unknown", " performed "],
+            "rationale": [None, False, 7, [], {}, "", " \t\r\n", "\u2003"],
+            "observations": [None, False, {}, "", 3, [None], [False], [[]], [{}]],
+            "constraints": [None, False, {}, "", [None], [True], [4], [[]], [""], [" \t"]],
+            "uncertainty": [None, False, {}, "", [None], [True], [4], [[]], [""], ["\u2003"]],
+        }
+        for key, values in invalid_fields.items():
+            bad.extend(({**self.investigation(), key: value}, key) for value in values)
+        for key in ("kind", "action", "result"):
+            observation = self.investigation()["observations"][0]
+            missing = {k: v for k, v in observation.items() if k != key}
+            values = [None, False, [], {}, 0, "", " \t", "\u2003"]
+            if key == "kind":
+                values += ["unknown", "Confirmed"]
+            for entry in [missing] + [{**observation, key: value} for value in values]:
+                report = self.investigation()
+                report["observations"] = [entry]
+                bad.append((report, f"observations.{key}"))
+        for status, observations in (("performed", []), ("blocked", []),
+                                     ("blocked", self.investigation()["observations"]),
+                                     ("performed", self.investigation("blocked")["observations"])):
+            bad.append(({**self.investigation(status), "observations": observations}, "observations"))
+        for report, field in bad:
+            with self.subTest(report=report, field=field):
+                design = {**self.valid_design(), "investigation": report}
+                before = deepcopy(design)
+                errors = pk.design_errors(design)
+                self.assertTrue(errors, f"accepted malformed investigation: {report!r}")
+                text = "\n".join(errors).lower()
+                self.assertIn("investigation", text)
+                for part in field.split("."):
+                    self.assertIn(part, text)
+                self.assertEqual(design, before)
+
+    def test_investigation_preserves_legacy_diagnostics_and_input(self):
+        valid = self.valid_design()
+        self.assertEqual(pk.design_errors(valid), [])
+        self.assertEqual(pk.design_errors(None), ["design.json is missing or not valid JSON"])
+        invalid = deepcopy(valid)
+        invalid["requirements"][0]["priority"] = "urgent"
+        legacy = ["R1: requirement needs `text` and priority in ['could', 'must', 'should']"]
+        self.assertEqual(pk.design_errors(invalid), legacy)
+        for original in (valid, invalid):
+            for report in (self.investigation(), None, {}, False):
+                with self.subTest(original=original, report=report):
+                    design = {**deepcopy(original), "investigation": report}
+                    before = deepcopy(design)
+                    errors = pk.design_errors(design)
+                    expected = [] if original == valid else legacy
+                    self.assertEqual(errors[:len(expected)], expected)
+                    self.assertEqual(design, before)
+                    if report is not None and isinstance(report, dict) and report:
+                        self.assertEqual(errors, expected)
+                    else:
+                        self.assertGreater(len(errors), len(expected))
+
     def test_reports_every_structural_problem(self):
         text = "\n".join(pk.design_errors({
             "requirements": [{"id": "R1", "text": "x", "priority": "urgent"}, {"id": "R2"}],

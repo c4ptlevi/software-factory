@@ -146,6 +146,13 @@ class Factory:
     def label(self) -> str:
         return "r{rev}p{replans}i{iter}".format(**self.ctl)
 
+    def progress_label(self) -> str:
+        c = self.ctl
+        progress = f"revision={c['rev']} replan={c['replans']}"
+        if c["stage"] in control.NEXT:
+            progress += f" attempt={c['iter'] + 1}"
+        return progress
+
     def save(self) -> None:
         self.state["updated"] = now_iso()
         write_json(self.run_dir / "state.json", self.state)
@@ -171,7 +178,7 @@ class Factory:
         try:
             while self.ctl["stage"] != "done":
                 stage = self.ctl["stage"]
-                log(f"===== {stage} [{self.label()}] =====")
+                log(f"===== {stage} [{self.label()}; {self.progress_label()}] =====")
                 outcome = handlers[stage]()
                 new, effect = control.step(self.limits(), self.ctl, outcome)
                 self.event("step", stage=stage, outcome=outcome, effect=effect, to=new["stage"])
@@ -239,15 +246,16 @@ class Factory:
     def call(self, phase: str, att: str, prompt: str, *, session: str | None = None, deny: list[str] | tuple = (),
              cwd: Path | None = None) -> AgentResult:
         log_path = self.run_dir / "logs" / f"{len(self.state['attempts']) + 1:02d}-{phase}-{att}.jsonl"
+        context = f"{phase} [{att}; {self.progress_label()}]"
         res = self.runner.run(prompt, cwd=cwd or self.worktree, log_path=log_path, session=session, deny=deny,
                               env_extra={"FACTORY_HOME": str(self.home), "FACTORY_RUN_ID": self.run_id},
-                              label=f"{phase} {att}", **self.cfg["phases"][phase])
+                              label=context, **self.cfg["phases"][phase])
         self.ledger.record_agent_result(res, self.run_id, phase)
         self.state["attempts"].append({
             "phase": phase, "attempt": att, "session_id": res.session_id, "resumed": bool(session),
             "exit_code": res.exit_code, "timed_out": res.timed_out, "duration": round(res.duration, 1),
             "skills": res.skill_names, "success": None, "log": str(log_path), "ts": now_iso()})
-        log(f"{phase} {att}: copilot exited with {res.exit_code} after {res.duration:.0f}s")
+        log(f"{context}: copilot exited with {res.exit_code} after {res.duration:.0f}s")
         self.save()
         return res
 
@@ -292,7 +300,7 @@ class Factory:
                 result=res, outcome=f"{outcome.upper()}: {reason[:500]}"))
         except Exception as exc:  # memory upkeep never breaks the loop, but stays visible
             self.maintenance_error(f"retrospective {a['phase']} {a['attempt']}", exc)
-        log(f"{a['phase']} {a['attempt']}: {outcome}: {reason[:300]}")
+        log(f"{a['phase']} [{a['attempt']}; {self.progress_label()}]: {outcome}: {reason[:300]}")
         self.save()
         return outcome
 

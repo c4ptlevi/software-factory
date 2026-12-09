@@ -40,9 +40,15 @@ Follow only the paragraph for your mode.
 
 ## What to do
 
-1. Understand the task and the repository: read the relevant code, docs, build files and existing tests; run the
-   existing test suite or build if it is cheap, so your environment assumptions are grounded in facts. Never guess a
-   version, path or command you can check.
+1. Understand the task and the repository: read the relevant code, docs, build files and existing tests.
+   Before proposing changes, investigate existing behavior when warranted by uncertainty and risk; use judgment,
+   not a mandatory checklist or a gate based on `kind`. Bugs, ambiguous behavior, integration, concurrency and
+   performance often need evidence beyond code reading. Reuse existing repros and environments; choose relevant
+   reproduction, focused existing tests/builds, runtime probes, logs, and current issue discussions/docs for status
+   and known solutions. Straightforward changes can skip unnecessary setup and research; no live service or
+   network access is mandatory. Ground environment assumptions in actual checks, not guessed versions or paths.
+   Use bounded, non-destructive checks; do not mutate shared/live state or modify implementation during design.
+   If reproduction is blocked, record the attempted action and actual reason; never claim success.
 2. Write **two files** in `$docs_dir` (create the folder): `design.md`, the engineering design doc for people, and
    `design.json`, the precise contract the verifier and the factory check. Do **not** implement anything and do not
    change files outside `$docs_rel/`.
@@ -113,6 +119,35 @@ Rules (the factory checks these mechanically):
   properties the `must` requirements become. This (with the ids) is where formal vocabulary belongs, not design.md.
 - `components` are listed in the order a reviewer should read them; the PR's "Where to look" follows that order.
 
+### Optional investigation object
+
+When useful, add top-level `investigation` to design.json; omission is valid, including for straightforward work.
+If present, all five fields below are required. This is historical descriptive context, not executable evidence:
+
+```json
+{
+  "status": "performed",
+  "rationale": "Confirm the reported failure",
+  "observations": [
+    {"kind": "confirmed", "action": "python repro.py (cwd: repository root)", "result": "Exit 1: duplicate key"}
+  ],
+  "constraints": [],
+  "uncertainty": ["Only the single-process case was exercised"]
+}
+```
+
+- `status`: `performed | blocked | not_needed`; `rationale`: a nonblank string.
+- `observations`: a list of objects with `kind` in `confirmed | hypothesis | blocked` and nonblank string `action`
+  and `result`. Record exact commands and working directories (cwd) or reference locations and current status.
+  A confirmed observation reports the actual outcome, not necessarily a passing check.
+- `constraints` and `uncertainty`: lists of nonblank strings, possibly empty.
+- `performed` requires a confirmed observation; mixed findings may also include blocked attempts and hypotheses.
+  Completely blocked investigation uses `blocked` and requires a blocked observation describing the attempt and
+  actual blocker (for example, the service was unavailable), without claiming successful reproduction.
+  `not_needed` may have empty lists and explain the deliberate skip; it is never required.
+- Explicit null, false, empty containers and malformed nested fields are invalid reports. Extra keys are allowed.
+  Validation checks shape only, not factual truth, and never executes recorded commands or references.
+
 ## design.md: the engineering design doc
 
 Write the design doc a senior engineer on this team would write and their colleagues would review: plain engineering
@@ -138,5 +173,11 @@ size** of the work; leave out a section that would say nothing:
 - Testing: the strategy in a few plain lines (which behaviours, at which level: unit, integration, end-to-end, real
   usage). The verifier turns it into checks.
 - **Changes from the previous attempt** / **Revision $revision**: only in those modes (see above).
+
+An optional **Investigation** section is outside the ordinary design length budget. When useful, record confirmed facts separately
+from hypotheses, exact commands with cwd and results or reference locations/current status, environment constraints,
+blocked attempts and remaining uncertainty. Summarize large logs and omit sensitive output. Explain how findings
+inform requirements, assumptions and decisions, and the later verifier's independent checks. Keep exploration
+separate from frozen verification: it confers no passing evidence and is not automatically replayed.
 
 Finish with a short summary of the design.
