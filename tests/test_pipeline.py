@@ -183,6 +183,30 @@ class PipelineTest(FactoryCase):
         self.assertTrue((f.run_dir / "reports" / "design-check-r0p0i0.md").exists())
 
 
+class ReviewPublishTest(FactoryCase):
+    def test_fake_github_creation_and_update_receive_clean_inline_reviews(self):
+        origin = self.tmp / "origin.git"
+        git(self.tmp, "init", "-q", "--bare", str(origin))
+        git(self.repo, "remote", "add", "origin", str(origin))
+        git(self.repo, "push", "-q", "origin", "main")
+        f = self.factory(publish=True)
+        git(f.worktree, "branch", f.state["branch"])
+        f.open_pr(True, "# Inline design\n`See .factory/design.md`\nREADME.md\n")
+        created = self.gh()["pulls"]["1"]["body"]
+        f.state["failure_reason"] = "See file:///tmp/failure.md"
+        f.update_pr(False, "# Updated design\n[proof](../proof.md)\nREADME.md\n")
+        updated = self.gh()["pulls"]["1"]["body"]
+        self.assertIn("# Inline design", created)
+        self.assertIn("# Updated design", updated)
+        self.assertIn("Not verified", updated)
+        self.assertIn(["PATCH", "repos/acme/widgets/pulls/1"], self.gh()["calls"])
+        for body in (created, updated):
+            self.assertIn("README.md", body)
+            self.assertIn("[local file omitted]", body)
+            for absent in (".factory/design.md", "../proof.md", "file:///tmp/failure.md"):
+                self.assertNotIn(absent, body)
+
+
 @needs_lean
 class PublishWatchTest(FactoryCase):
     def published_factory(self, **overrides):
