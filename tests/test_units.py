@@ -5,6 +5,7 @@ import copy
 import io
 import itertools
 import json
+import re
 import tempfile
 import unittest
 from copy import deepcopy
@@ -13,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from support import FactoryCase, git
-from factory import config, control
+from factory import config, control, memory
 from factory import proofkit as pk
 from factory import skills
 from factory import verification as vf
@@ -508,6 +509,84 @@ class PrBodyTest(FactoryCase):
         self.assertEqual(git(self.repo, "branch", "--show-current"), "main", "the user's checkout is untouched")
 
 
+class VisualDesignGuidanceTest(unittest.TestCase):
+    def guides(self):
+        root = Path(__file__).resolve().parents[1]
+        return {
+            "template": (root / "factory" / "templates" / "design.md").read_text(encoding="utf-8"),
+            "skill": (root / ".github" / "skills" / "design-doc" / "SKILL.md").read_text(encoding="utf-8"),
+            "rendered": memory.render("design.md", run_id="visual-check", revision=3, mode="new"),
+        }
+
+    def test_choose_visuals_for_the_explanation_at_any_size(self):
+        policy = (
+            r"(?:any|all|every) (?:work )?size",
+            r"flowcharts?.{0,100}(?:structure|flow)",
+            r"sequence(?: diagrams?)?.{0,100}interact",
+            r"state(?: diagrams?)?.{0,100}(?:lifecycle|life cycle|transition)",
+            r"tables?.{0,100}comparisons?",
+            r"tables?.{0,100}edge cases?",
+            r"(?:short|small|concrete).{0,60}(?:code|examples?)",
+            r"before.{0,10}after",
+            r"(?:prose.only|(?:simple|small|typo).{0,100}(?:need not|no diagram|without|optional))",
+        )
+        for name, text in self.guides().items():
+            with self.subTest(guide=name):
+                normalized = " ".join(text.lower().split())
+                for pattern in policy:
+                    self.assertIsNotNone(re.search(pattern, normalized), f"{name}: missing guidance {pattern!r}")
+
+    def test_compact_mermaid_example_and_readability_rules(self):
+        for name, text in self.guides().items():
+            with self.subTest(guide=name):
+                normalized = " ".join(text.lower().split())
+                for pattern in (
+                    r"(?:at most|up to|no more than|<=|≤)\s*(?:10|ten)\s+(?:\w+\s+){0,3}nodes",
+                    r"participants",
+                    r"(?:explain|explanation|describe).{0,100}plain.language",
+                    r"real.{0,30}(?:component|file|function|name)",
+                    r"(?:replace|instead of|rather than).{0,100}(?:prose|paragraph|text)",
+                    r"(?:duplicat|redundan|repetit)",
+                    r"(?:visual|diagram|mermaid|markup).{0,100}(?:count|includ).{0,100}(?:budget|limit)",
+                ):
+                    self.assertIsNotNone(re.search(pattern, normalized), f"{name}: missing guidance {pattern!r}")
+                examples = re.findall(r"^```mermaid[ \t]*\n(.*?)^```[ \t]*$", text, re.M | re.S)
+                self.assertTrue(examples, f"{name}: include a complete copyable Mermaid fence")
+                example = examples[0]
+                self.assertRegex(example, r"^(?:flowchart|graph) (?:LR|TD|TB)\b")
+                self.assertGreaterEqual(example.count("-->"), 2)
+                self.assertRegex(example.lower(), r"architect|verifier|factory|design\.md|design\.json|copilot|brief|task")
+
+    def test_readme_describes_native_visuals(self):
+        text = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        paragraphs = re.split(r"\n\s*\n", text.lower())
+        self.assertTrue(any("mermaid" in p and "table" in p and
+                            ("example" in p or "snippet" in p) and "design" in p for p in paragraphs),
+                        "README should describe native design visuals together, not a new artifact pipeline")
+
+    def test_existing_design_contract_and_template_substitution(self):
+        guides = self.guides()
+        for name, text in guides.items():
+            with self.subTest(guide=name):
+                for label, budget in (("small fix", 25), ("one function or module", 40),
+                                      ("across", 80), ("large", 150), ("docs", 15)):
+                    rows = [line for line in text.splitlines() if line.startswith("|") and label in line]
+                    self.assertTrue(any(str(budget) in row for row in rows), (name, label, budget))
+                for retained in ("design.md", "design.json", "Alternatives considered", "Testing", "Measurements",
+                                 "Rollout / migration", "Open questions", "Investigation", "blocked", "historical"):
+                    self.assertIn(retained, text)
+                normalized = " ".join(text.lower().split())
+                self.assertRegex(normalized, r"no.{0,50}(?:ids|formal.methods)")
+                self.assertRegex(normalized, r"(?:not|no) passing(?: \w+){0,3} evidence")
+        rendered = guides["rendered"]
+        for value in ("Run `visual-check`", "**Revision 3**", "design (new)"):
+            self.assertIn(value, rendered)
+        for placeholder in ("$run_id", "$revision", "$mode"):
+            self.assertNotIn(placeholder, rendered)
+        self.assertEqual(re.findall(r"^```mermaid\n.*?^```", guides["template"], re.M | re.S),
+                         re.findall(r"^```mermaid\n.*?^```", rendered, re.M | re.S))
+
+
 class ReviewTest(FactoryCase):
     """The PR description follows the kind of work and the size of the diff."""
 
@@ -548,6 +627,48 @@ class ReviewTest(FactoryCase):
                        "2. **Tests**, written before the code · `tests/t.py` +40 −0", "3. Other · `lib/m0.py` +30 −5",
                        "+16 more"):
             self.assertIn(needle, text)
+
+    def test_native_markdown_publication_matches_model_at_every_size(self):
+        diffs = {
+            "small": [("guide.md", 20, 0)],
+            "medium": [("guide.md", 151, 0)],
+            "large": [("guide.md", 601, 0)],
+        }
+        # Initialize the existing real Docs/review fixture, not a mocked renderer.
+        self.visible("docs", [], diffs["small"])
+        docs = vf.Docs(self.tmp, "r")
+        design = read_json(docs.path(pk.DESIGN_FILE))
+        plan = read_json(docs.path(pk.PLAN_FILE))
+        results = {"E1": {"passed": True}, "E2": {"passed": True}}
+        status = pk.evaluate(design, plan, {}, results, True)
+        count = 0
+        for n in range(201):
+            diagrams = [
+                f"```mermaid\nflowchart LR\n  Architect --> Verifier{n}\n```",
+                f"```mermaid\nsequenceDiagram\n  Verifier{n}->>Coder: frozen tests\n```",
+            ][:n % 3]
+            table = "| Case | Result |\n|---|---|\n| typo | prose only |\n| interaction | sequence |"
+            example = f"```python\nrender('design.md', run_id='visual-{n}')\n```"
+            markdown = "\n\n".join([f"# Design {n}", *diagrams, table, example, "Keep native Markdown intact."])
+            if n >= 199:
+                target = 14999 if n == 199 else 15000
+                markdown += "\n\n" + "x" * (target - len(markdown) - 2)
+            self.assertLessEqual(len(markdown), 15000)
+            source = "\n\n" + markdown + "\n" if n % 2 else markdown
+            write_text(docs.path(vf.DESIGN_MD), source)
+            for size, diff in diffs.items():
+                with self.subTest(case=n, size=size):
+                    body = vf.review(docs, {"lean": {"ok": True}}, status, results, diff=diff)
+                    visible = body.split("<details>", 1)[0]
+                    folded = body.split("Design</summary>\n\n", 1)[1].split("\n\n</details>", 1)[0]
+                    # Spec.publish uses the existing outer-whitespace-normalized source.
+                    expected = (markdown, diagrams[0] if size == "large" and diagrams else None)
+                    shown = re.findall(r"```mermaid\n.*?```", visible, re.S)
+                    self.assertLessEqual(len(shown), 1)
+                    self.assertEqual((folded, shown[0] if shown else None), expected)
+                    self.assertLess(len(body), BODY_LIMIT)
+                    count += 1
+        print(f"native Markdown publication and model agree on {count} cases")
 
 
 if __name__ == "__main__":
