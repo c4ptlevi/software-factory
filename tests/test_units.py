@@ -18,6 +18,7 @@ from factory import proofkit as pk
 from factory import skills
 from factory import verification as vf
 from factory.copilot import AgentResult, CopilotRunner, _echo_event, _is_delta, parse_events
+from factory.git import GitError
 from factory.orchestrator import BODY_LIMIT, NEW_STATE, Factory
 from factory.util import read_json, write_json, write_text
 
@@ -69,7 +70,7 @@ class ProgressLabelsTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="sf-progress-")
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        state = {**copy.deepcopy(NEW_STATE), "run_id": "progress", "worktree": str(root),
+        state = {**copy.deepcopy(NEW_STATE), "run_id": "progress", "worktree": str(root), "repo": str(root),
                  "round_base": "base"}
         ledger = mock.patch("factory.orchestrator.skills.Ledger")
         ledger.start()
@@ -77,6 +78,7 @@ class ProgressLabelsTest(unittest.TestCase):
         self.f = Factory(config.load_config(), root / "home", state)
         self.f.runner = mock.Mock()
         self.f.runner.run.side_effect = self.result
+        self.f.git = mock.Mock()
         retro = mock.patch("factory.orchestrator.memory.collect_retro", return_value={})
         self.retro = retro.start()
         self.addCleanup(retro.stop)
@@ -219,6 +221,38 @@ class ProgressLabelsTest(unittest.TestCase):
         events = [json.loads(line) for line in (f.run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual([e["label"] for e in events], ["r0p0i0", "r0p0i1"])
         self.assertEqual([e["attempt"] for e in events], ["r0p0i0", "r0p0i1"])
+
+    def test_resume_continues_the_interrupted_agent_session(self):
+        f, ok = self.f, mock.Mock(return_value=("ok", "fine", None))
+        f.check_design = ok
+        f.runner.run.side_effect = KeyboardInterrupt  # the user stops the factory mid-call
+        with redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            f.agent_stage()
+        started = f.runner.run.call_args.kwargs["new_session"]
+        self.assertEqual(read_json(f.run_dir / "state.json")["attempts"][-1]["session_id"], started)
+        f.runner.run.side_effect = self.result
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(f.agent_stage(), "ok")
+        args, kwargs = f.runner.run.call_args
+        self.assertEqual(kwargs["session"], started)
+        self.assertTrue(args[0].startswith("The factory stopped before it checked your work"))
+        self.assertEqual(Path(kwargs["log_path"]).name, "02-design-r0p0i0.jsonl")
+        self.assertEqual([a["success"] for a in f.state["attempts"]], [None, True])
+        with redirect_stdout(io.StringIO()):  # once checked, the next attempt starts fresh again
+            f.agent_stage()
+        self.assertIsNone(f.runner.run.call_args.kwargs["session"])
+
+    def test_uncommittable_worktree_fails_the_attempt_instead_of_the_run(self):
+        f = self.f
+        f.check_design = mock.Mock()
+        f.git.commit_all.side_effect = GitError("error: open(\".factory/investigation/python/bin/2to3\"): Invalid argument")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(f.agent_stage(), "fail")
+        f.check_design.assert_not_called()
+        report = Path(f.state["report"]).read_text(encoding="utf-8")
+        self.assertIn("2to3", report)
+        self.assertIn(str(f.scratch), report)
+        self.assertIn(str(f.scratch), (f.run_dir / "briefs" / "design-r0p0.md").read_text(encoding="utf-8"))
 
 
 class RepairGitEnvTest(unittest.TestCase):

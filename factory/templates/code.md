@@ -31,7 +31,8 @@ reverted by the factory before validation and wastes an attempt.
 - Do not weaken, skip or special-case tests; do not detect the test environment. If a frozen test looks wrong, still
   make it pass if the design supports it; if it is impossible, explain precisely why in your final message (the
   factory will re-plan).
-- Do not commit, push or switch branches: the factory commits your working tree after you finish.
+- Do not commit, push or switch branches: the factory commits your working tree after you finish. Experiments,
+  downloads and environments go in `$scratch` (outside the repository, kept for later runs).
 - Environment: $os_info
 
 ## Check your work

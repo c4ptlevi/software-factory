@@ -18,6 +18,8 @@ edit them. At the end every requirement gets a mechanically derived status (prov
 
 Inputs: task `$task_md` · attempt history `$history` · environment: $os_info
 Repository (cwd): `$worktree` · artifacts folder: `$docs_dir`
+Scratch: `$scratch` (outside the repository, kept for later runs). Experiments and downloads go there; the factory
+commits everything in the worktree.
 
 Lessons from earlier runs:
 

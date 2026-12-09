@@ -11,6 +11,8 @@ can answer questions: decide, and record the decision.
 - Repository (git worktree, your cwd): `$worktree` — base commit `$base_sha`
 - Attempt history (failed rounds, if any): `$history`
 - Environment: $os_info
+- Scratch: `$scratch`, outside the repository and kept for later runs on it. Repro scripts, downloads and
+  environments go there, never in the worktree: the factory commits everything in it.
 
 ## Lessons from earlier runs
 
@@ -43,7 +45,7 @@ Follow only the paragraph for your mode.
 1. Understand the task and the repository: read the relevant code, docs, build files and existing tests.
    Before proposing changes, investigate existing behavior when warranted by uncertainty and risk; use judgment,
    not a mandatory checklist or a gate based on `kind`. Bugs, ambiguous behavior, integration, concurrency and
-   performance often need evidence beyond code reading. Reuse existing repros and environments; choose relevant
+   performance often need evidence beyond code reading. Reuse existing repros and environments (look in `$scratch` first); choose relevant
    reproduction, focused existing tests/builds, runtime probes, logs, and current issue discussions/docs for status
    and known solutions. Straightforward changes can skip unnecessary setup and research; no live service or
    network access is mandatory. Ground environment assumptions in actual checks, not guessed versions or paths.
@@ -51,7 +53,7 @@ Follow only the paragraph for your mode.
    If reproduction is blocked, record the attempted action and actual reason; never claim success.
 2. Write **two files** in `$docs_dir` (create the folder): `design.md`, the engineering design doc for people, and
    `design.json`, the precise contract the verifier and the factory check. Do **not** implement anything and do not
-   change files outside `$docs_rel/`.
+      change repository files outside `$docs_rel/`.
 3. Check `design.json` parses (e.g. `python -c "import json;json.load(open(r'$design_json', encoding='utf-8'))"`).
 
 ## design.json (exact schema)

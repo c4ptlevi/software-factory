@@ -148,6 +148,7 @@ class CopilotRunner:
         cwd: Path,
         log_path: Path,
         session: str | None = None,
+        new_session: str | None = None,
         add_dirs: Iterable[str] | None = None,
         deny: Iterable[str] = (),
         skill_dirs: list[str] | None = None,
@@ -160,8 +161,8 @@ class CopilotRunner:
         worktree: Path | None = None,
         run_dir: Path | None = None,
     ) -> AgentResult:
-        """One Copilot call; with `session` it resumes that session, otherwise it starts a new one."""
-        session_id = session or str(uuid.uuid4())
+        """One Copilot call; with `session` it resumes that session, otherwise it starts one (id `new_session`)."""
+        session_id = session or new_session or str(uuid.uuid4())
         log_path.parent.mkdir(parents=True, exist_ok=True)
         usage_path = log_path.with_suffix(".usage.json")
         argv = self.build_argv(

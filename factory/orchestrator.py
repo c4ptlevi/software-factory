@@ -19,6 +19,7 @@ import json
 import platform
 import shutil
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,11 @@ BRIEF = ("You are the {phase} agent of the software factory (run {run_id}). Read
 FIX = ("Attempt {n} of {tries}: the factory checked your work and it does not pass yet. Read the report at {report} "
        "and fix the problems; your brief at {brief} still applies (frozen files are read-only and are restored if "
        "touched). Re-run the checks from your brief, then reply with a short summary.")
+RESUME = ("The factory stopped before it checked your work, and may have changed since. Re-read your brief at {brief}, "
+          "finish whatever is not done or not as it now asks, then reply with a short summary.")
+UNCOMMITTABLE = ("# The factory could not commit the worktree\n\n```\n{error}\n```\n\nThe factory commits everything in "
+                 "the worktree. Move repro scripts, downloads and environments to {scratch} (outside the repository) "
+                 "and update any references to them.\n")
 VAULT_FIX = "The factory rejected the vault: {errors} Your brief at {brief} still applies; reply with a short summary."
 NEW_STATE: dict[str, Any] = {
     "status": "running", "ctl": control.start(), "replans_total": 0, "attempts": [], "session": None, "reason": "",
@@ -80,6 +86,7 @@ class Factory:
         self.ledger = skills.Ledger(home / "skills.db")
         self.vault = home / "vault"
         self.memory_dir = home / "memory" / self.run_id
+        self.scratch = home / "scratch" / Path(state["repo"]).name
         self.last_vr: dict | None = None
         self.sleep = time.sleep
 
@@ -237,7 +244,7 @@ class Factory:
             require_theorem_for=", ".join(cfg["validation"]["require_theorem_for"]),
             allow_trusted=cfg["validation"]["allow_trusted_assumptions"],
             guards=", ".join(s["validated_evidence"]) or "(none)", change_request=s["change_request"],
-            base_sha=s["round_base"], vault=self.vault, skills_home=self.home / "skills",
+            base_sha=s["round_base"], vault=self.vault, skills_home=self.home / "skills", scratch=self.scratch,
             lessons=memory.lessons(self.vault), lessons_limit=memory.LESSONS_LIMIT, **extra)
 
     def brief(self, name: str, template: str, **extra: Any) -> Path:
@@ -247,15 +254,19 @@ class Factory:
              cwd: Path | None = None) -> AgentResult:
         log_path = self.run_dir / "logs" / f"{len(self.state['attempts']) + 1:02d}-{phase}-{att}.jsonl"
         context = f"{phase} [{att}; {self.progress_label()}]"
+        # Recorded before the call: a run stopped mid-call resumes this session (see agent_stage).
+        a = {"phase": phase, "attempt": att, "session_id": session or str(uuid.uuid4()), "resumed": bool(session),
+             "exit_code": None, "timed_out": False, "duration": 0, "skills": [], "success": None,
+             "log": str(log_path), "ts": now_iso()}
+        self.state["attempts"].append(a)
+        self.save()
         res = self.runner.run(prompt, cwd=cwd or self.worktree, log_path=log_path, session=session, deny=deny,
-                              worktree=self.worktree, run_dir=self.run_dir,
+                              new_session=a["session_id"], worktree=self.worktree, run_dir=self.run_dir,
                               env_extra={"FACTORY_HOME": str(self.home), "FACTORY_RUN_ID": self.run_id},
                               label=context, **self.cfg["phases"][phase])
         self.ledger.record_agent_result(res, self.run_id, phase)
-        self.state["attempts"].append({
-            "phase": phase, "attempt": att, "session_id": res.session_id, "resumed": bool(session),
-            "exit_code": res.exit_code, "timed_out": res.timed_out, "duration": round(res.duration, 1),
-            "skills": res.skill_names, "success": None, "log": str(log_path), "ts": now_iso()})
+        a.update(exit_code=res.exit_code, timed_out=res.timed_out, duration=round(res.duration, 1),
+                 skills=res.skill_names)
         log(f"{context}: copilot exited with {res.exit_code} after {res.duration:.0f}s")
         self.save()
         return res
@@ -271,14 +282,23 @@ class Factory:
         """design / verify / code: brief -> agent -> factory check (`check_<stage>`)."""
         c, stage, att = self.ctl, self.ctl["stage"], self.label()
         brief = self.run_dir / "briefs" / f"{stage}-r{c['rev']}p{c['replans']}.md"
-        if c["iter"]:  # the check failed: the same session continues with the factory's report
+        last = (self.state["attempts"] or [{}])[-1]
+        interrupted = last.get("success", False) is None and (last["phase"], last["attempt"]) == (stage, att)
+        if c["iter"] and not interrupted:  # the check failed: the same session continues with the factory's report
             session, prompt = self.state["session"], FIX.format(
                 n=c["iter"] + 1, tries=self.cfg["loop"]["tries"][stage], report=self.state["report"], brief=brief)
         else:
+            self.scratch.mkdir(parents=True, exist_ok=True)
             write_text(brief, memory.render(f"{stage}.md", **self.vars()))
-            session, prompt = None, BRIEF.format(phase=stage, run_id=self.run_id, brief=brief)
+            session, prompt = ((last["session_id"], RESUME.format(brief=brief)) if interrupted else
+                               (None, BRIEF.format(phase=stage, run_id=self.run_id, brief=brief)))
         res = self.agent(stage, att, prompt, session=session, deny=[f"write({p})" for p in self.read_only(stage)])
         self.state["session"] = res.session_id
+        try:
+            self.git.commit_all(f"factory: {stage} ({att})")
+        except GitError as exc:  # e.g. a venv left in the worktree: the agent's to fix, not a crash
+            return self.done(res, "fail", "git could not commit the worktree", self.report(
+                "commit", UNCOMMITTABLE.format(error=tail(str(exc), 2000), scratch=self.scratch)))
         return self.done(res, *getattr(self, f"check_{stage}")())
 
     def read_only(self, stage: str) -> list[str]:
@@ -320,7 +340,6 @@ class Factory:
         if errors:
             return "fail", "design check: " + "; ".join(errors[:5]), self.report(
                 "design-check", "# Design check failed\n\n" + "\n".join(f"- {e}" for e in errors) + "\n")
-        self.git.commit_all(f"factory: design ({self.label()})\n\n{design.get('title', '')}")
         return "ok", f"design written: {({k: len(pk.ids(design, k)) for k in KINDS})}", None
 
     def check_verify(self) -> tuple[str, str, str | None]:
@@ -341,7 +360,6 @@ class Factory:
         return "ok", f"plan frozen at {self.state['freeze_commit'][:10]}; baseline behaved as planned", None
 
     def check_code(self) -> tuple[str, str, str | None]:
-        self.git.commit_all(f"factory: implementation ({self.label()})")
         vr = self.validate(f"code-{self.label()}")
         ok, total = vf.counts(vr)
         if vr["passed"]:
