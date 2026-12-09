@@ -124,6 +124,29 @@ Failures in the bookkeeping steps (retrospectives, librarian, skills maintenance
 recorded in `state.json` → `maintenance_errors` and printed by `sf status <run>`. A run ends `verified` or `failed`;
 a failed run still publishes an honest proof report (draft PR) so the attempt can be reviewed.
 
+### Console previews and agent logs
+
+Each echo-enabled agent call prints its received-event log path and display roots. `wt:` denotes the worktree
+and `run:` the run directory, so `wt:\factory\copilot.py` retains the useful relative filename. These are display
+aliases, not executable paths; actual tool arguments and subprocess working directories are unchanged.
+
+On a terminal, previews wrap to the current width. Long previews keep both ends around `...` within four content
+lines, followed by `[factory display abbreviated]` and the agent-log location. Below 20 columns, wrapping is
+lossless instead. Redirected output has no width-based wrapping or display abbreviation. Patch-file lists are
+explicitly labeled as an argument summary with a log reference. Preview control characters such as newlines and
+tabs are shown as `\n` and `\t`; strict column bounds assume single-column characters, not every Unicode glyph.
+
+Agent logs are `<home>\runs\<run>\logs\<call>-<phase>-<attempt>.jsonl`, distinct from the run-level `events.jsonl`.
+They retain complete received non-delta events, including tool arguments, available result fields, and shell
+chunks, before console rendering. Existing streaming token-delta events remain excluded. Echo off, display
+abbreviation, or a caught renderer error does not shorten those saved events. Ordinary completion bodies and
+shell chunks stay off the console.
+
+`[tool output truncated upstream]` means the tool itself reported a limit. The console identifies the call,
+preserves its continuation instruction or temporary-file reference, and points to the received-event log.
+Only received content was saved: missing upstream output cannot be recovered from that log. The factory does
+not copy upstream temporary files or guarantee their durability; absence of a notice does not prove completeness.
+
 ## Control loop (proved in Lean)
 
 `verification/spec/Factory.lean` is the controller: a pure `step : limits → state → outcome → state × effect`.
