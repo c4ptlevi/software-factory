@@ -1,19 +1,24 @@
 """Fast tests (no Lean): event parsing, design rules, skills ledger/scan/grade/curate/evals, PR body budget."""
 from __future__ import annotations
 
+import copy
 import io
+import itertools
 import json
+import tempfile
 import unittest
 from copy import deepcopy
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from support import FactoryCase, git
+from factory import config, control
 from factory import proofkit as pk
 from factory import skills
 from factory import verification as vf
-from factory.copilot import CopilotRunner, _echo_event, _is_delta, parse_events
-from factory.orchestrator import BODY_LIMIT
+from factory.copilot import AgentResult, CopilotRunner, _echo_event, _is_delta, parse_events
+from factory.orchestrator import BODY_LIMIT, NEW_STATE, Factory
 from factory.util import read_json, write_json, write_text
 
 
@@ -55,6 +60,165 @@ class ParseEventsTest(unittest.TestCase):
                          ["tools"], {"apply_patch": 1, "skill": 1})
         self.assertTrue(_is_delta('{"type":"assistant.tool_call_delta","data":{}}'))
         self.assertFalse(_is_delta('{"type":"assistant.message","data":{}}'))
+
+
+class ProgressLabelsTest(unittest.TestCase):
+    """Exercise real formatting and logging without Git worktrees or external agents."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="sf-progress-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        state = {**copy.deepcopy(NEW_STATE), "run_id": "progress", "worktree": str(root),
+                 "round_base": "base"}
+        ledger = mock.patch("factory.orchestrator.skills.Ledger")
+        ledger.start()
+        self.addCleanup(ledger.stop)
+        self.f = Factory(config.load_config(), root / "home", state)
+        self.f.runner = mock.Mock()
+        self.f.runner.run.side_effect = self.result
+        retro = mock.patch("factory.orchestrator.memory.collect_retro", return_value={})
+        self.retro = retro.start()
+        self.addCleanup(retro.stop)
+
+    def result(self, _prompt, **kwargs):
+        write_text(kwargs["log_path"], '{"type":"result","exitCode":7}\n')
+        return AgentResult(kwargs["session"] or "session-progress", 7, "finished", kwargs["log_path"],
+                           duration=12.4)
+
+    def test_projection_matches_model_and_does_not_mutate(self):
+        f, count = self.f, 0
+        stages = ("design", "verify", "code", "publish", "watch", "wrapup", "done")
+        counters = list(itertools.product(range(6), repeat=3)) + [(10**30, 10**20, 10**10)]
+        for stage, (rev, replans, retry) in itertools.product(stages, counters):
+            f.state["ctl"] = dict(stage=stage, rev=rev, replans=replans, iter=retry, verified=False)
+            before = copy.deepcopy(f.state)
+            # Port of Spec.display; deliberately do not use control.NEXT as the oracle.
+            fields = (rev, replans, retry + 1 if stage in ("design", "verify", "code") else None)
+            expected = f"revision={fields[0]} replan={fields[1]}"
+            if fields[2] is not None:
+                expected += f" attempt={fields[2]}"
+            self.assertEqual((f.progress_label(), f.progress_label()), (expected, expected))
+            self.assertEqual(f.label(), f"r{rev}p{replans}i{retry}")
+            self.assertEqual(f.state, before)
+            count += 1
+        f.state["ctl"] = dict(stage="code", rev=2, replans=3, iter=4, verified=True)
+        self.assertEqual(f.progress_label(), "revision=2 replan=3 attempt=5")
+        for stage in stages[3:]:
+            f.ctl["stage"] = stage
+            self.assertEqual(f.progress_label(), "revision=2 replan=3")
+        print(f"progress implementation and model agree on {count} cases")
+
+    def test_controller_trace_resets_stage_local_attempts(self):
+        f = self.f
+        lim = {"tries": dict.fromkeys(control.NEXT, 2), "max_replans": 1, "max_rounds": 2}
+        trace = [
+            ("design", "revision=0 replan=0 attempt=1", "fail"),
+            ("design", "revision=0 replan=0 attempt=2", "ok"),
+            ("verify", "revision=0 replan=0 attempt=1", "fail"),
+            ("verify", "revision=0 replan=0 attempt=2", "fail"),
+            ("design", "revision=0 replan=1 attempt=1", "ok"),
+            ("verify", "revision=0 replan=1 attempt=1", "ok"),
+            ("code", "revision=0 replan=1 attempt=1", "fail"),
+            ("code", "revision=0 replan=1 attempt=2", "ok"),
+            ("publish", "revision=0 replan=1", "ok"),
+            ("watch", "revision=0 replan=1", "feedback"),
+            ("design", "revision=1 replan=0 attempt=1", "ok"),
+        ]
+        for stage, label, outcome in trace:
+            self.assertEqual(f.ctl["stage"], stage)
+            self.assertEqual(f.progress_label(), label)
+            before = copy.deepcopy(f.ctl)
+            new, _ = control.step(lim, f.ctl, outcome)
+            self.assertEqual(f.ctl, before)
+            self.assertTrue(all(type(new[k]) is int and new[k] >= 0 for k in ("rev", "replans", "iter")))
+            f.state["ctl"] = new
+
+    def test_run_banners_include_all_contract_examples(self):
+        f, out = self.f, io.StringIO()
+        f.state["watch_pr"] = True
+        f.cfg["watch"]["max_rounds"] = 1
+        f.cfg["loop"]["tries"]["code"] = 2
+        code = iter(("fail", "ok"))
+        f.agent_stage = lambda: next(code) if f.ctl["stage"] == "code" else "ok"
+        f.publish = f.watch = f.wrapup = lambda: "ok"
+        with redirect_stdout(out):
+            state = f.run()
+        self.assertEqual(state["ctl"]["stage"], "done")
+        banners = [line[line.index("====="):] for line in out.getvalue().splitlines() if "=====" in line]
+        self.assertEqual(banners, [
+            "===== design [r0p0i0; revision=0 replan=0 attempt=1] =====",
+            "===== verify [r0p0i0; revision=0 replan=0 attempt=1] =====",
+            "===== code [r0p0i0; revision=0 replan=0 attempt=1] =====",
+            "===== code [r0p0i1; revision=0 replan=0 attempt=2] =====",
+            "===== publish [r0p0i0; revision=0 replan=0] =====",
+            "===== watch [r0p0i0; revision=0 replan=0] =====",
+            "===== wrapup [r0p0i0; revision=0 replan=0] =====",
+        ])
+
+    def test_call_and_outcome_context_for_new_resumed_and_maintenance_agents(self):
+        f = self.f
+        for stage, phase, att, retry, session in (
+            ("design", "design", "r0p0i0", 0, None),
+            ("design", "design", "r0p0i1", 1, "session-progress"),
+            ("watch", "respond", "w3", 9, None),
+            ("wrapup", "librarian", "r0", 9, "session-progress"),
+        ):
+            with self.subTest(stage=stage, retry=retry):
+                f.ctl.update(stage=stage, iter=retry)
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    res = f.call(phase, att, "prompt", session=session, deny=["write(secret)"], cwd=f.home)
+                    self.assertEqual(f.done(res, "fail", "validation failed", "report.md"), "fail")
+                progress = "revision=0 replan=0" + (f" attempt={retry + 1}" if stage == "design" else "")
+                context = f"{phase} [{att}; {progress}]"
+                args, kwargs = f.runner.run.call_args
+                self.assertEqual(args, ("prompt",))
+                self.assertEqual(kwargs["label"], context)
+                self.assertEqual((kwargs["session"], kwargs["deny"], kwargs["cwd"]),
+                                 (session, ["write(secret)"], f.home))
+                self.assertIn(f"{context}: copilot exited with 7 after 12s", out.getvalue())
+                self.assertIn(f"{context}: fail: validation failed", out.getvalue())
+                self.assertEqual((f.state["reason"], f.state["report"]), ("validation failed", "report.md"))
+                self.assertEqual(self.retro.call_args.kwargs["attempt"], att)
+        f.ctl.update(stage="code", iter=4, rev=2, replans=3)
+        with redirect_stdout(io.StringIO()):
+            res = f.call("code", "r2p3i4", "prompt")
+            self.assertEqual(f.done(res, "ok", "validated"), "ok")
+        self.assertEqual(f.runner.run.call_args.kwargs["label"],
+                         "code [r2p3i4; revision=2 replan=3 attempt=5]")
+        self.assertTrue(f.state["attempts"][-1]["success"])
+
+    def test_compact_artifacts_and_attempt_records_remain_compatible(self):
+        f = self.f
+        with redirect_stdout(io.StringIO()):
+            for retry in (0, 1):
+                f.ctl["iter"] = retry
+                att = f"r0p0i{retry}"
+                before = copy.deepcopy(f.ctl)
+                f.event("identity", attempt=att)
+                report = f.report("failure", "failed check")
+                f.check_design = mock.Mock(return_value=("fail", "failed check", report))
+                self.assertEqual(f.agent_stage(), "fail")
+                self.assertEqual(f.ctl, before)
+                self.assertEqual(f.label(), att)
+                self.assertEqual(Path(report), f.run_dir / "reports" / f"failure-{att}.md")
+                self.assertEqual(Path(report).read_text(encoding="utf-8"), "failed check")
+                log_path = f.run_dir / "logs" / f"{retry + 1:02d}-design-{att}.jsonl"
+                self.assertTrue(log_path.is_file())
+                self.assertTrue((f.run_dir / "briefs" / f"retro-design-{att}.md").is_file())
+                self.assertTrue((f.run_dir / "briefs" / "design-r0p0.md").is_file())
+                self.assertEqual(f.runner.run.call_args.kwargs["session"], "session-progress" if retry else None)
+                self.assertEqual(f.state["session"], "session-progress")
+                self.assertIn(str(f.memory_dir / f"design-{att}.json"), f.runner.run.call_args.args[0])
+                a = read_json(f.run_dir / "state.json")["attempts"][-1]
+                self.assertEqual((a["phase"], a["attempt"], a["resumed"], a["log"], a["exit_code"], a["duration"]),
+                                 ("design", att, bool(retry), str(log_path), 7, 12.4))
+                self.assertEqual(self.retro.call_args.kwargs["attempt"], att)
+                self.assertEqual(f.ledger.record_outcome.call_args.args[2:5], ("design", att, False))
+        events = [json.loads(line) for line in (f.run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([e["label"] for e in events], ["r0p0i0", "r0p0i1"])
+        self.assertEqual([e["attempt"] for e in events], ["r0p0i0", "r0p0i1"])
 
 
 class RepairGitEnvTest(unittest.TestCase):
