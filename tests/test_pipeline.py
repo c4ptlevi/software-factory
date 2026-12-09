@@ -113,7 +113,7 @@ class PipelineTest(FactoryCase):
         self.assertTrue(led.q("SELECT 1 FROM phase_outcomes WHERE phase='code' AND success=1"))
         evals = {r["variant"]: r["passed"] for r in
                  led.q("SELECT variant, passed FROM skill_evals WHERE skill='model-differential-check'")}
-        self.assertEqual(evals, {"with": 1, "without": 0}, "the librarian's new skill was A/B evaluated")
+        self.assertEqual(evals, {"with": 1}, "the librarian's new skill was evaluated (with the skill; A/B is opt-in)")
         self.assertTrue((f.home / "skills" / "model-differential-check" / "meta.json").exists())
 
     def test_tampered_tests_are_restored_and_bug_is_fixed_in_next_iteration(self):

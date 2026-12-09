@@ -220,7 +220,7 @@ def cmd_skills(args, cfg, home) -> int:
             skills.print_grades(grades)
             print(f"\nreport: {skills.write_skill_notes(home / 'vault', grades)}")
         elif args.action == "eval":
-            variants = tuple(v.strip() for v in args.variants.split(","))
+            variants = skills.eval_variants(cfg, args.ab)
             results = skills.run_evals(CopilotRunner(cfg, home), ledger, cat, home, args.names or None, variants, cfg)
             print(json.dumps(results, indent=2))
         elif args.action == "curate":
@@ -356,7 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("action", choices=["list", "scan", "grade", "eval", "curate"])
     sp.add_argument("names", nargs="*", help="skills to evaluate (eval)")
     sp.add_argument("--full", action="store_true", help="rescan every session (scan)")
-    sp.add_argument("--variants", default="with,without", help="eval variants (eval)")
+    sp.add_argument("--ab", action="store_true", help="eval: also run each case without the skill (A/B baseline)")
     sp.add_argument("--apply", action="store_true", help="apply curation actions (curate)")
     sp.set_defaults(func=cmd_skills)
 

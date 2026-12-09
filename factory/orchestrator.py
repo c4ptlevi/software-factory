@@ -315,9 +315,7 @@ class Factory:
         else:
             mode = "new"
         previous = sorted((self.run_dir / "replans").glob("*/docs"), key=lambda p: p.stat().st_mtime)
-        brief = self.brief(f"design-{att}", "design.md", mode=mode,
-                           mode_instructions=memory.render(f"design-{mode}.md", **self.vars(
-                               previous=previous[-1] if previous else "(none)")))
+        brief = self.brief(f"design-{att}", "design.md", mode=mode, previous=previous[-1] if previous else "(none)")
         res = self.agent("design", brief=brief, attempt=att)
         errors = check_design(self.docs)
         fixes = 0
@@ -455,12 +453,6 @@ class Factory:
             self.state["code_iter"] = i
             ok, total = vr.counts()
             if vr.passed:
-                review = self.review(att, i, max_iter)
-                if review:
-                    report = str(review)
-                    self.state["last_failure_report"] = report
-                    self.outcome("code", att, res, False, "validation passed but the reviewer requested changes")
-                    continue
                 self.state["last_failure_report"] = None
                 self.outcome("code", att, res, True, f"validation passed: Lean ok, {ok}/{total} evidence checks")
                 return "publish"
@@ -502,22 +494,6 @@ class Factory:
         log(f"validation {'PASSED' if vr.passed else 'FAILED'}: Lean {'ok' if vr.lean.get('ok') else 'FAILED'}, "
             f"{ok}/{total} evidence, verdict {vr.status.get('verdict')}")
         return vr
-
-    def review(self, att: str, iteration: int, max_iter: int) -> Path | None:
-        if not get(self.cfg, "phases.review.enabled", False):
-            return None
-        out = self.run_dir / "reports" / f"review-{att}.json"
-        brief = self.brief(f"review-{att}", "review.md", review_json=out)
-        res = self.agent("review", brief=brief, attempt=att)
-        data = read_json(out) or {}
-        blocking = [str(b) for b in data.get("blocking") or []]
-        self.state["review"] = data
-        self.outcome("review", att, res, True, f"{len(blocking)} blocking issue(s)")
-        if blocking and iteration < max_iter:
-            return self.report(f"review-{att}.md", "# Reviewer requested changes\n\nValidation passed, but these "
-                               "issues must be fixed (keep all checks passing):\n\n" +
-                               "\n".join(f"- {b}" for b in blocking) + "\n")
-        return None
 
     # ================================================================== replanning
     def replan(self, reason: str, report: Path | str | None = None) -> str:
@@ -730,7 +706,8 @@ class Factory:
             pending = pending[: int(scfg.get("max_evals_per_run", 2))]
             if pending:
                 log(f"skills: running evals for {', '.join(pending)}")
-                skills.run_evals(self.runner, self.ledger, cat, self.home, pending, ("with", "without"), self.cfg)
+                skills.run_evals(self.runner, self.ledger, cat, self.home, pending, skills.eval_variants(self.cfg),
+                                 self.cfg)
         grades = skills.grade_all(self.ledger, cat, scfg)
         for g in grades:
             self.ledger.record_grade(g)

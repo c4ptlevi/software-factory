@@ -12,7 +12,27 @@ can answer questions: decide, and record the decision.
 - Attempt history (failed rounds, if any): `$history`
 - Environment: $os_info
 
-$mode_instructions
+## Mode: $mode
+
+Follow only the paragraph for your mode.
+
+- **new** — the first design for this task. Start from the task and the repository as they are.
+- **replan** (attempt $replan of $max_replans) — a previous design **failed** and the repository was reset to
+  `$base_sha`. First read the attempt history (why each round failed, its failure/baseline report, archived design,
+  plan and code diff) and the latest archived design and verification plan in `$previous` (with `attempt.patch` next
+  to it). Diagnose the root cause: a **falsified** environment/domain assumption (change the design; do not restate
+  the assumption), a requirement impossible to prove or test as stated (restate it precisely), code that could not
+  conform to the model (simplify the model or pick another decision), or flaky/environment-dependent evidence (design
+  for determinism). Then write a new design: keep ids for what was sound, and add a section **Changes from the
+  previous attempt** to `design.md` (what failed, root cause, what changed, why it now works).
+- **revise** (revision $revision, PR review feedback) — the change is already a pull request and reviewers asked for
+  changes. Read the change request `$change_request` completely, then **update the existing design in place** (the
+  verified `design.md`, `design.json`, `spec/`, `verification-plan.json` and `proof.md` are in `$docs_dir`): keep ids
+  stable, add new ids for new items, change or remove items only where the feedback requires it (the reviewer wins
+  over an earlier requirement), and add a section **Revision $revision** at the top of `design.md` listing what was
+  asked and which ids are new/changed/removed. If this revision already failed before (see the history), learn from
+  that first. Previously validated evidence ($guards) stays as regression guards unless you intentionally change that
+  behaviour; say so explicitly in the Revision section.
 
 ## What to do
 

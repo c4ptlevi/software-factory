@@ -26,8 +26,7 @@ import uuid
 from pathlib import Path
 
 AGENT_ROLES = {"factory-architect": "design", "factory-verifier": "verify", "factory-coder": "code",
-               "factory-reviewer": "review", "factory-responder": "respond", "factory-librarian": "librarian",
-               "factory-skill-curator": "curate"}
+               "factory-responder": "respond", "factory-librarian": "librarian", "factory-skill-curator": "curate"}
 DEFAULT_SKILLS = {"design": ["design-doc"], "verify": ["lean-design-spec", "verification-evidence-plan"],
                   "respond": ["pr-feedback-triage"], "librarian": ["obsidian-knowledge-vault", "skill-authoring"]}
 VALUE_FLAGS = {"-p", "--agent", "--session-id", "--resume", "--model", "--usage-output-file", "--output-format",
@@ -345,6 +344,23 @@ class Fake:
         if out:
             write_json(Path(out), triage)
         return f"triaged {len(items)} comment(s)"
+
+    def do_curate(self) -> str:
+        brief = brief_path(self.prompt)
+        text = brief.read_text(encoding="utf-8") if brief and brief.exists() else ""
+        out = backticked(text, r"Write \*\*only\*\* `([^`]+merges\.json)`")
+        if not out:
+            return "curated"
+        # Skills with the same description overlap: fold later ones into the first.
+        first: dict[str, str] = {}
+        merges = []
+        for name, desc in re.findall(r"^- `([^`]+)` \([^\n]*?\): (.*)$", text, re.M):
+            if desc in first:
+                merges.append({"from": name, "into": first[desc], "reason": "same description"})
+            else:
+                first[desc] = name
+        write_json(Path(out), {"merges": merges})
+        return f"proposed {len(merges)} merge(s)"
 
     def do_judge(self) -> str:
         text = brief_path(self.prompt).read_text(encoding="utf-8")

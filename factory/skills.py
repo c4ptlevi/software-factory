@@ -1,11 +1,12 @@
 """Skill tracking, grading, evals and curation.
 
-Evidence sources (all stored in a SQLite ledger under FACTORY_HOME):
+Evidence (all stored in a SQLite ledger under FACTORY_HOME):
   * usage      - skill.invoked events from every Copilot session (factory runs + a scan of all sessions)
   * feedback   - what agents said in their retrospectives: helpful 0-5, worked yes/no, notes
-  * outcomes   - did the phase that used the skill succeed (e.g. code iteration passed validation)
-  * evals      - A/B runs of each skill's evals.json cases with and without the skill available
-Grades turn into recommendations: keep / promote / update / merge / discard / observe.
+  * evals      - each skill's evals.json cases run with the skill (optionally also without it, for A/B)
+  * outcomes   - whether each phase succeeded (kept for reference; not part of the score)
+Score = mean(agent rating, eval pass rate) -> keep / promote / update / discard / observe.
+Merges are proposed by the curator agent, which reads the catalog.
 """
 from __future__ import annotations
 
@@ -15,14 +16,14 @@ import shutil
 import sqlite3
 import subprocess
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
 from .config import FACTORY_ROOT, copilot_home, get, seed_skills_dir
 from .copilot import parse_events
 from .memory import _fm, render
-from .util import log, now_iso, parse_iso, read_json, read_text, run_cmd, write_json, write_text
+from .util import extract_json, log, now_iso, read_json, read_text, run_cmd, write_json, write_text
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS skill_usage(id INTEGER PRIMARY KEY, ts TEXT, session_id TEXT, run_id TEXT, phase TEXT,
@@ -39,10 +40,6 @@ CREATE TABLE IF NOT EXISTS skill_grades(id INTEGER PRIMARY KEY, ts TEXT, skill T
 CREATE TABLE IF NOT EXISTS skill_actions(id INTEGER PRIMARY KEY, ts TEXT, skill TEXT, action TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS scan_state(path TEXT PRIMARY KEY, size INTEGER, mtime REAL);
 """
-
-STOPWORDS = set("""a an and are as at be by for from has have in into is it its of on or that the this to was were
-will with when use used using skill skills you your can should must not do does how what which who why all any each
-""".split())
 
 
 # ====================================================================== ledger
@@ -108,8 +105,8 @@ class Ledger:
         self.db.commit()
 
     def record_grade(self, g: "Grade") -> None:
-        self.db.execute("INSERT INTO skill_grades(ts, skill, score, confidence, recommendation, detail) VALUES(?,?,?,?,?,?)",
-                        (now_iso(), g.skill, g.score, g.confidence, g.recommendation, json.dumps(asdict(g))))
+        self.db.execute("INSERT INTO skill_grades(ts, skill, score, recommendation, detail) VALUES(?,?,?,?,?)",
+                        (now_iso(), g.skill, g.score, g.recommendation, json.dumps(asdict(g))))
         self.db.commit()
 
     def record_action(self, skill: str, action: str, detail: dict) -> None:
@@ -236,37 +233,24 @@ class Grade:
     uses: int
     available_sessions: int
     last_used: str | None
-    components: dict
-    evidence: int
-    score: float | None
-    confidence: float
-    trigger_rate: float | None
+    rating: float | None      # agents: mean of (helpful/5 + worked) / 2
+    eval_pass: float | None   # latest eval batch, with the skill
+    evidence: int             # feedback entries + eval cases
+    score: float | None       # mean of rating and eval_pass
     recommendation: str
     reasons: list[str] = field(default_factory=list)
     merge_with: str | None = None
     notes: list[str] = field(default_factory=list)
 
 
-def _tokens(text: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z][a-z0-9\-]{2,}", text.lower()) if w not in STOPWORDS}
-
-
-def similarity(a: SkillInfo, b: SkillInfo) -> float:
-    ta = _tokens(a.description + " " + a.body)
-    tb = _tokens(b.description + " " + b.body)
-    return len(ta & tb) / len(ta | tb) if ta and tb else 0.0
-
-
-def _clamp(x: float) -> float:
-    return max(0.0, min(1.0, x))
+def _mean(xs: list[float]) -> float | None:
+    return sum(xs) / len(xs) if xs else None
 
 
 def grade_all(ledger: Ledger, cat: dict[str, SkillInfo], scfg: dict) -> list[Grade]:
     min_ev = int(scfg.get("min_evidence", 3))
     keep_t = float(scfg.get("keep_threshold", 0.7))
     upd_t = float(scfg.get("update_threshold", 0.45))
-    stale_days = int(scfg.get("stale_days", 60))
-    weights = scfg.get("weights") or {"helpful": .25, "worked": .25, "outcome": .25, "eval": .25}
 
     usage: dict[str, set[str]] = {}
     last_used: dict[str, str] = {}
@@ -281,64 +265,31 @@ def grade_all(ledger: Ledger, cat: dict[str, SkillInfo], scfg: dict) -> list[Gra
     feedback: dict[str, list[sqlite3.Row]] = {}
     for r in ledger.q("SELECT * FROM skill_feedback"):
         feedback.setdefault(r["skill"], []).append(r)
-    outcomes = {r["session_id"]: r for r in ledger.q("SELECT * FROM phase_outcomes")}
     evals: dict[str, list[sqlite3.Row]] = {}
     for r in ledger.q("SELECT * FROM skill_evals e WHERE batch = "
                       "(SELECT MAX(batch) FROM skill_evals WHERE skill = e.skill)"):
         evals.setdefault(r["skill"], []).append(r)
 
-    names = set(cat) | set(usage) | set(feedback) | set(evals)
-    grades: dict[str, Grade] = {}
-    now = datetime.now(timezone.utc)
-    for name in sorted(names):
+    grades: list[Grade] = []
+    for name in sorted(set(cat) | set(usage) | set(feedback) | set(evals)):
         info = cat.get(name) or SkillInfo(name, None, "", "", "unknown")
-        comps: dict[str, float] = {}
         reasons: list[str] = []
-        notes: list[str] = []
         fb = feedback.get(name, [])
-        if fb:
-            comps["helpful"] = sum(r["helpful"] for r in fb) / len(fb) / 5.0
-            comps["worked"] = (sum(r["worked"] for r in fb) + 1) / (len(fb) + 2)
-            notes += [f"[{r['phase']}] {r['notes']}" for r in fb if r["notes"] and (not r["worked"] or r["helpful"] <= 2)]
-        used_sessions = usage.get(name, set())
-        with_rows = [outcomes[s] for s in used_sessions if s in outcomes]
-        if with_rows:
-            phases = {r["phase"] for r in with_rows}
-            without = [r for s, r in outcomes.items() if s not in used_sessions and r["phase"] in phases]
-            rate_with = (sum(r["success"] for r in with_rows) + 1) / (len(with_rows) + 2)
-            if without:
-                rate_wo = (sum(r["success"] for r in without) + 1) / (len(without) + 2)
-                comps["outcome"] = _clamp(0.5 + rate_with - rate_wo)
-            else:
-                comps["outcome"] = rate_with
-        ev = evals.get(name, [])
-        ev_with = [r for r in ev if r["variant"] == "with"]
-        ev_wo = [r for r in ev if r["variant"] == "without"]
-        trigger = None
-        if ev_with:
-            pw = sum(r["passed"] for r in ev_with) / len(ev_with)
-            if ev_wo:
-                po = sum(r["passed"] for r in ev_wo) / len(ev_wo)
-                comps["eval"] = 0.6 * pw + 0.4 * _clamp(0.5 + pw - po)
-                if pw <= po:
-                    reasons.append(f"no eval lift: {pw:.0%} with vs {po:.0%} without")
-            else:
-                comps["eval"] = pw
-            trigger = sum(r["invoked"] for r in ev_with) / len(ev_with)
-            notes += [f"[eval {r['case_id']}] failed: {json.loads(r['detail'] or '{}').get('failed', '')}"
-                      for r in ev_with if not r["passed"]]
-        present = {k: v for k, v in comps.items() if k in weights}
-        score = (sum(weights[k] * v for k, v in present.items()) / sum(weights[k] for k in present)) if present else None
-        evidence = len(fb) + len(with_rows) + len(ev_with)
-        confidence = min(1.0, evidence / (2 * min_ev))
+        rating = _mean([(r["helpful"] / 5.0 + r["worked"]) / 2 for r in fb])
+        notes = [f"[{r['phase']}] {r['notes']}" for r in fb if r["notes"] and (not r["worked"] or r["helpful"] <= 2)]
+        ev_with = [r for r in evals.get(name, []) if r["variant"] == "with"]
+        ev_without = [r for r in evals.get(name, []) if r["variant"] == "without"]
+        eval_pass = _mean([r["passed"] for r in ev_with])
+        notes += [f"[eval {r['case_id']}] failed: {json.loads(r['detail'] or '{}').get('failed', '')}"
+                  for r in ev_with if not r["passed"]]
+        baseline = _mean([r["passed"] for r in ev_without])
+        if eval_pass is not None and baseline is not None and eval_pass <= baseline:
+            reasons.append(f"no eval lift: {eval_pass:.0%} with the skill vs {baseline:.0%} without")
+        score = _mean([x for x in (rating, eval_pass) if x is not None])
+        evidence = len(fb) + len(ev_with)
         status = info.meta.get("status", "active") if info.managed else "external"
-        created = parse_iso(info.meta.get("created"))
-        age_days = (now - created).days if created else 0
 
-        if info.managed and status == "candidate" and not used_sessions and age_days > stale_days:
-            rec = "discard"
-            reasons.append(f"candidate never used in {age_days} days")
-        elif evidence < min_ev or score is None:
+        if score is None or evidence < min_ev:
             rec = "observe"
             reasons.append(f"insufficient evidence ({evidence}/{min_ev})")
         elif score >= keep_t:
@@ -349,58 +300,33 @@ def grade_all(ledger: Ledger, cat: dict[str, SkillInfo], scfg: dict) -> list[Gra
         else:
             rec = "discard"
             reasons.append(f"score {score:.2f} below update threshold {upd_t}")
-        if (trigger is not None and len(ev_with) >= 2 and trigger < float(scfg.get("low_trigger_rate", 0.5))
-                and rec in ("keep", "promote", "observe")):
-            rec = "update"
-            reasons.append(f"agents loaded it in only {trigger:.0%} of relevant evals: sharpen the description")
-        grades[name] = Grade(name, info.origin, info.managed, status, len(used_sessions), available.get(name, 0),
-                             last_used.get(name), {k: round(v, 3) for k, v in comps.items()}, evidence,
-                             None if score is None else round(score, 3), round(confidence, 2), trigger, rec,
-                             reasons, None, notes[:20])
-
-    _detect_merges(grades, cat, usage, scfg)
-    return list(grades.values())
-
-
-def _detect_merges(grades: dict[str, Grade], cat: dict[str, SkillInfo], usage: dict[str, set[str]], scfg: dict) -> None:
-    sim_t = float(scfg.get("merge_similarity", 0.55))
-    co_t = float(scfg.get("co_usage_ratio", 0.8))
-    min_co = int(scfg.get("min_co_uses", 3))
-    managed = sorted(n for n, g in grades.items() if g.managed and n in cat and g.recommendation != "discard")
-    taken: set[str] = set()
-    for i, a in enumerate(managed):
-        for b in managed[i + 1:]:
-            if a in taken or b in taken:
-                continue
-            sim = similarity(cat[a], cat[b])
-            sa, sb = usage.get(a, set()), usage.get(b, set())
-            co = len(sa & sb)
-            co_ratio = co / min(len(sa), len(sb)) if sa and sb else 0.0
-            if sim >= sim_t or (co >= min_co and co_ratio >= co_t):
-                ga, gb = grades[a], grades[b]
-                target, other = (ga, gb) if (ga.score or 0, ga.uses) >= (gb.score or 0, gb.uses) else (gb, ga)
-                other.recommendation = "merge"
-                other.merge_with = target.skill
-                other.reasons.append(f"overlaps with {target.skill} (text similarity {sim:.2f}, co-used {co}x)")
-                taken |= {a, b}
+        rnd = lambda x: None if x is None else round(x, 3)  # noqa: E731
+        grades.append(Grade(name, info.origin, info.managed, status, len(usage.get(name, ())), available.get(name, 0),
+                            last_used.get(name), rnd(rating), rnd(eval_pass), evidence, rnd(score), rec, reasons,
+                            None, notes[:20]))
+    return grades
 
 
 # ====================================================================== reports
 
+def _pct(x: float | None, none: str = "—") -> str:
+    return none if x is None else f"{x:.0%}"
+
+
 def write_skill_notes(vault: Path, grades: list[Grade]) -> Path:
-    rows = ["| Skill | Origin | Status | Uses | Score | Confidence | Trigger | Recommendation |",
+    rows = ["| Skill | Origin | Status | Uses | Agent rating | Evals passed | Score | Recommendation |",
             "|---|---|---|---|---|---|---|---|"]
     for g in sorted(grades, key=lambda g: (g.recommendation, -(g.score or 0))):
-        rows.append(f"| [[Skills/{g.skill}|{g.skill}]] | {g.origin} | {g.status} | {g.uses} | "
-                    f"{'—' if g.score is None else f'{g.score:.2f}'} | {g.confidence:.2f} | "
-                    f"{'—' if g.trigger_rate is None else f'{g.trigger_rate:.0%}'} | **{g.recommendation}**"
+        rows.append(f"| [[Skills/{g.skill}|{g.skill}]] | {g.origin} | {g.status} | {g.uses} | {_pct(g.rating)} | "
+                    f"{_pct(g.eval_pass)} | {'—' if g.score is None else f'{g.score:.2f}'} | **{g.recommendation}**"
                     f"{f' → {g.merge_with}' if g.merge_with else ''} |")
         note = [
             _fm({"type": "skill", "skill": g.skill, "origin": g.origin, "status": g.status, "score": g.score,
                  "recommendation": g.recommendation, "updated": now_iso(), "tags": ["factory/skill", f"rec/{g.recommendation}"]}),
             f"# Skill: {g.skill}", "", f"- origin: {g.origin} · status: {g.status} · uses: {g.uses} sessions "
             f"(available in {g.available_sessions}) · last used: {g.last_used or '—'}",
-            f"- score: {g.score} (confidence {g.confidence}) · components: {g.components}",
+            f"- score: {g.score} = mean(agent rating {_pct(g.rating)}, evals passed {_pct(g.eval_pass)}) "
+            f"· evidence: {g.evidence}",
             f"- recommendation: **{g.recommendation}**" + (f" into [[Skills/{g.merge_with}|{g.merge_with}]]" if g.merge_with else ""),
             "", "## Reasons", *([f"- {r}" for r in g.reasons] or ["- —"]),
             "", "## Negative feedback / failed evals", *([f"- {n}" for n in g.notes] or ["- —"]), "",
@@ -412,12 +338,12 @@ def write_skill_notes(vault: Path, grades: list[Grade]) -> Path:
 
 
 def print_grades(grades: list[Grade]) -> None:
-    print(f"{'skill':32} {'origin':10} {'uses':>4} {'score':>6} {'conf':>5} {'trig':>5}  recommendation")
+    print(f"{'skill':32} {'origin':10} {'uses':>4} {'rating':>6} {'evals':>6} {'score':>6}  recommendation")
     for g in sorted(grades, key=lambda g: (g.recommendation, g.skill)):
         score = "-" if g.score is None else f"{g.score:.2f}"
-        trig = "-" if g.trigger_rate is None else f"{g.trigger_rate:.0%}"
         extra = f" -> {g.merge_with}" if g.merge_with else ""
-        print(f"{g.skill[:32]:32} {g.origin:10} {g.uses:>4} {score:>6} {g.confidence:>5.2f} {trig:>5}  {g.recommendation}{extra}")
+        print(f"{g.skill[:32]:32} {g.origin:10} {g.uses:>4} {_pct(g.rating, '-'):>6} {_pct(g.eval_pass, '-'):>6} "
+              f"{score:>6}  {g.recommendation}{extra}")
 
 
 # ====================================================================== evals
@@ -513,7 +439,6 @@ def judge(runner: Any, cfg: dict, skill: str, case: dict, sandbox: Path, output:
     try:
         return float(data.get("score"))
     except (TypeError, ValueError):
-        from .util import extract_json
         data = extract_json(res.final_message) or {}
         try:
             return float(data.get("score"))
@@ -540,8 +465,51 @@ def _bump(info: SkillInfo, action: str, detail: str) -> None:
     write_json(info.meta_path, meta)
 
 
+def propose_merges(runner: Any, cat: dict[str, SkillInfo], grades: list[Grade], home: Path, cfg: dict, apply: bool,
+                   work_dir: Path) -> list[tuple[str, str, str]]:
+    """Ask the curator agent which skills overlap. Skipped while the catalog is unchanged since its last review."""
+    live = sorted(g.skill for g in grades if g.managed and g.recommendation != "discard"
+                  and g.skill in cat and cat[g.skill].dir)
+    if len(live) < 2 or all(cat[n].origin == "seed" for n in live):
+        return []
+    listing = "\n".join(f"- `{n}` ({cat[n].origin}, v{cat[n].meta.get('version', 1)}, `{cat[n].dir}`): "
+                        f"{cat[n].description}" for n in live)
+    seen_path = home / "curation" / "merge-review.json"
+    if (read_json(seen_path) or {}).get("catalog") == listing:
+        return []
+    out = work_dir / "merges.json"
+    out.unlink(missing_ok=True)
+    brief = write_text(work_dir / "curate-merges.md", render("curate-merges.md", catalog=listing, out_json=out))
+    res = runner.run(f"Read the skill curation brief at {brief} and carry it out.", cwd=work_dir,
+                     log_path=work_dir / "logs" / "curate-merges.jsonl", agent=get(cfg, "phases.curate.agent"),
+                     model=get(cfg, "phases.curate.model"), label="curate: find overlapping skills")
+    data = read_json(out) or extract_json(res.final_message) or {}
+    merges = data.get("merges") if isinstance(data, dict) else None
+    proposals: list[tuple[str, str, str]] = []
+    taken: set[str] = set()
+    for m in merges if isinstance(merges, list) else []:
+        if not isinstance(m, dict):
+            continue
+        src, dst = str(m.get("from", "")), str(m.get("into", ""))
+        if src in live and dst in live and src != dst and not {src, dst} & taken:
+            proposals.append((src, dst, str(m.get("reason", ""))[:300]))
+            taken |= {src, dst}
+    if apply and res.ok:
+        write_json(seen_path, {"catalog": listing, "ts": now_iso(), "merges": proposals})
+    return proposals
+
+
+def eval_variants(cfg: dict, ab: bool = False) -> tuple[str, ...]:
+    return ("with", "without") if ab or get(cfg, "skills.eval_ab", False) else ("with",)
+
+
 def curate(runner: Any, ledger: Ledger, cat: dict[str, SkillInfo], grades: list[Grade], home: Path, cfg: dict,
            apply: bool, work_dir: Path) -> list[dict]:
+    by_name = {g.skill: g for g in grades}
+    for src, dst, reason in propose_merges(runner, cat, grades, home, cfg, apply, work_dir):
+        g = by_name[src]
+        g.recommendation, g.merge_with = "merge", dst
+        g.reasons.append(f"curator: overlaps with {dst}" + (f" ({reason})" if reason else ""))
     actions: list[dict] = []
     for g in grades:
         info = cat.get(g.skill)

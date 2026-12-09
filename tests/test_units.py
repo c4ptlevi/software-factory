@@ -157,17 +157,18 @@ class SkillsTest(FactoryCase):
         skills.ensure_meta(cat)
         grades = {g.skill: g for g in skills.grade_all(self.ledger, cat, self.config["skills"])}
         self.assertEqual(grades["good-skill"].recommendation, "promote")
+        self.assertEqual(grades["good-skill"].rating, 1.0)
         self.assertEqual(grades["weak-skill"].recommendation, "discard")
-        self.assertEqual((grades["good-skill-copy"].recommendation, grades["good-skill-copy"].merge_with),
-                         ("merge", "good-skill"))
+        self.assertEqual(grades["good-skill-copy"].recommendation, "observe")
         self.assertTrue(any("instructions were wrong" in n for n in grades["weak-skill"].notes))
 
         runner = CopilotRunner(self.config, self.home)
         actions = skills.curate(runner, self.ledger, cat, list(grades.values()), self.home, self.config, True,
                                 self.tmp / "curation")
-        by_skill = {a["skill"]: a["action"] for a in actions}
-        self.assertEqual({k: by_skill.get(k) for k in ("good-skill", "good-skill-copy", "weak-skill")},
+        by_skill = {a["skill"]: a for a in actions}
+        self.assertEqual({k: by_skill[k]["action"] for k in ("good-skill", "good-skill-copy", "weak-skill")},
                          {"good-skill": "promote", "good-skill-copy": "merge", "weak-skill": "discard"})
+        self.assertEqual(by_skill["good-skill-copy"]["merge_with"], "good-skill", "the curator proposed the merge")
         self.assertFalse((gen / "weak-skill").exists())
         self.assertFalse((gen / "good-skill-copy").exists())
         self.assertTrue(any((self.home / "skills-archive" / "weak-skill").iterdir()))
@@ -176,7 +177,17 @@ class SkillsTest(FactoryCase):
         self.assertEqual([h["action"] for h in meta["history"]], ["promote", "merge"])
         self.assertIn("factory-skill-curator", [c["agent"] for c in self.calls()])
 
-    def test_evals_compare_with_and_without_the_skill(self):
+        def overlap_reviews():
+            return sum("curate-merges.md" in c["prompt"] for c in self.calls())
+        cat = skills.catalog(self.home)
+        grades = skills.grade_all(self.ledger, cat, self.config["skills"])
+        before = overlap_reviews()
+        for _ in range(2):
+            self.assertEqual(skills.propose_merges(runner, cat, grades, self.home, self.config, True,
+                                                   self.tmp / "curation"), [])
+        self.assertEqual(overlap_reviews(), before + 1, "an unchanged catalog is not reviewed again")
+
+    def test_evals_ab_compares_with_and_without_the_skill(self):
         make_skill(self.home / "skills", "result-writer", "Write out/result.txt. Use when asked for a result file.",
                    "# Result writer\n", {"cases": [{
                        "id": "basic", "prompt": "Produce the result file.",
@@ -185,7 +196,7 @@ class SkillsTest(FactoryCase):
                        "judge": "5 if out/result.txt exists"}]})
         cat = skills.catalog(self.home)
         results = skills.run_evals(CopilotRunner(self.config, self.home), self.ledger, cat, self.home,
-                                   ["result-writer"], ("with", "without"), self.config)
+                                   ["result-writer"], skills.eval_variants(self.config, ab=True), self.config)
         by_variant = {r["variant"]: r for r in results}
         self.assertTrue(by_variant["with"]["passed"], by_variant["with"])
         self.assertTrue(by_variant["with"]["invoked"])
@@ -195,8 +206,8 @@ class SkillsTest(FactoryCase):
         eval_calls = [c for c in self.calls() if c["role"] == "eval"]
         self.assertEqual([bool(c["skills_dirs"]) for c in eval_calls], [True, False])
         g = {g.skill: g for g in skills.grade_all(self.ledger, cat, self.config["skills"])}["result-writer"]
-        self.assertEqual(g.components["eval"], 1.0)
-        self.assertEqual(g.trigger_rate, 1.0)
+        self.assertEqual(g.eval_pass, 1.0)
+        self.assertFalse(any("no eval lift" in r for r in g.reasons))
 
 
 class PrBodyTest(FactoryCase):

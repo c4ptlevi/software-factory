@@ -76,7 +76,7 @@ powershell -ExecutionPolicy Bypass -File D:\tmp\elan-init.ps1 -NoPrompt 1 -Defau
 Then: `python sf.py doctor`. Optional: `python sf.py install-skill` installs a personal Copilot skill so interactive
 `copilot` sessions know how to drive the factory ("run this with the factory").
 
-Launchers: `sf.cmd` (cmd), `sf.ps1` (PowerShell), `sf` (sh), or `python -m factory` from this folder.
+Launchers: `sf.cmd` (cmd/PowerShell), `python sf.py`, or `python -m factory` from this folder.
 
 ## Use
 
@@ -117,14 +117,17 @@ touched. Run records: `<home>/runs/<run>/` (state.json, events.jsonl, history.md
   pr-feedback-triage, obsidian-knowledge-vault, skill-authoring); generated skills in `<home>/skills/`.
 - **Tracking:** `sf skills scan` reads every Copilot session's `events.jsonl` under `COPILOT_HOME/session-state`
   (interactive sessions too) and records which skills were loaded, in which session and with which outcome.
-- **Grading** (`sf skills grade`): weighted score from agent ratings (helpful 0–5, worked), phase outcomes of the
-  sessions that loaded the skill, eval lift (with vs without the skill) and trigger rate → `keep`, `promote`,
-  `update`, `merge` (overlapping description + co-usage), `discard`, `observe`. Report: `vault/Skills/Skills Report.md`.
-- **Evals** (`sf skills eval [names]`): each skill's `evals.json` cases run in a fresh repo (+ fixture) with and
-  without the skill; checks: `skill_invoked`, `file_exists`, `regex`, `not_regex`, `json_valid`, `command`, plus an
-  optional LLM judge rubric.
-- **Curation** (`sf skills curate --apply`): the curator agent rewrites/merges skills from the evidence; discarded
-  and replaced versions are archived in `<home>/skills-archive`. Seed skills are updated, never auto-deleted.
+- **Grading** (`sf skills grade`): score = mean of the **agent rating** (each retrospective: (helpful/5 + worked)/2)
+  and the **eval pass rate** (latest eval batch). With at least `min_evidence` ratings + eval cases: score ≥ 0.7 →
+  `keep` (a new candidate skill is `promote`d), ≥ 0.45 → `update`, below → `discard`; otherwise `observe`.
+  Report: `vault/Skills/Skills Report.md`.
+- **Evals** (`sf skills eval [names] [--ab]`): each skill's `evals.json` cases run in a fresh repo (+ fixture) with
+  the skill available; checks: `skill_invoked` (did the description trigger it), `file_exists`, `regex`,
+  `not_regex`, `json_valid`, `command`, plus an optional LLM judge rubric. `--ab` (or `skills.eval_ab`) also runs
+  each case without the skill and reports when the skill gives no lift.
+- **Curation** (`sf skills curate --apply`): the curator agent reads the catalog and proposes merges of overlapping
+  skills, then rewrites (`update`) or merges skills from the evidence; discarded and replaced versions are archived
+  in `<home>/skills-archive`. Seed skills are updated, never auto-deleted.
   Version/status bookkeeping lives in `meta.json` (generated skills) or `<home>/skills-meta/<name>.json` (seed
   skills, so the factory checkout stays clean).
 
@@ -150,16 +153,17 @@ touched. Run records: `<home>/runs/<run>/` (state.json, events.jsonl, history.md
 | `publish.enabled`, `draft`, `base`, `branch_prefix`, `publish_on_failure`, `labels` | | PR creation |
 | `watch.interval_sec`, `timeout_hours`, `max_rounds`, `allowed_associations` | 120, 24, 10, owner/member/collab | PR watch |
 | `skills.auto_scan`, `auto_grade`, `auto_curate`, `auto_eval` | true, true, true, `generated` | wrapup automation (`auto_eval`: none / generated / all) |
-| `skills.keep_threshold`, `update_threshold`, `min_evidence`, `weights` | 0.7, 0.45, 3 | grading |
+| `skills.keep_threshold`, `update_threshold`, `min_evidence` | 0.7, 0.45, 3 | grading |
+| `skills.eval_ab`, `max_evals_per_run` | false, 2 | also run evals without the skill; evals per wrapup |
 
 ## Layout
 
 ```
-sf.py, sf.cmd, sf.ps1, sf      entry points
+sf.py, sf.cmd                  entry points
 factory.json                   defaults
 factory/                       orchestrator, proofkit (Lean + evidence core, shipped in PRs as reproduce_proof.py),
                                verification, copilot runner, git, github (gh api), intake, watch, memory, skills, cli
-factory/templates/             phase briefs (design, verify, code, review, respond, retro, librarian, judge, curate)
+factory/templates/             phase briefs (design, verify, code, respond, retro, librarian, judge, curate)
 .github/agents/                factory-* custom agents
 .github/skills/                seed skills (+ evals.json and fixtures)
 integration/skills/            personal skill for interactive Copilot (sf install-skill)

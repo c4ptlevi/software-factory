@@ -31,7 +31,6 @@
     "design":    {"agent": "factory-architect",     "model": null, "reasoning_effort": null},
     "verify":    {"agent": "factory-verifier",      "model": null, "reasoning_effort": null},
     "code":      {"agent": "factory-coder",         "model": null, "reasoning_effort": null},
-    "review":    {"agent": "factory-reviewer",      "model": null, "reasoning_effort": null, "enabled": false},
     "respond":   {"agent": "factory-responder",     "model": null, "reasoning_effort": null},
     "librarian": {"agent": "factory-librarian",     "model": null, "reasoning_effort": null},
     "curate":    {"agent": "factory-skill-curator", "model": null, "reasoning_effort": null},
@@ -91,18 +90,8 @@
     "min_evidence": 3,
     "keep_threshold": 0.7,
     "update_threshold": 0.45,
-    "low_trigger_rate": 0.5,
-    "stale_days": 60,
-    "merge_similarity": 0.55,
-    "co_usage_ratio": 0.8,
-    "min_co_uses": 3,
-    "weights": {
-      "helpful": 0.25,
-      "worked": 0.25,
-      "outcome": 0.25,
-      "eval": 0.25
-    },
     "eval_judge_pass_score": 4,
+    "eval_ab": false,
     "protect_seed": true,
     "auto_eval": "generated",
     "max_evals_per_run": 2
