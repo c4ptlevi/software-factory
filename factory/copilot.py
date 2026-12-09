@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .config import FACTORY_ROOT, factory_env
+from .console import Role, color_enabled, style
 from .util import IS_WINDOWS, kill_tree, log, merged_env, read_json
 
 SKILL_EVENT_TYPES = ("skill.invoked",)  # observed in session-state logs; -p json output reports the skill tool call
@@ -186,7 +187,7 @@ class CopilotRunner:
                     _print_console(f"run: {run_dir}", width=width, limited=False)
             except Exception as exc:  # noqa: BLE001
                 echo = False
-                log(f"(echo disabled: {exc!r})")
+                log(f"(echo disabled: {exc!r})", level="warning")
 
         start = time.time()
         lines: list[str] = []
@@ -214,7 +215,7 @@ class CopilotRunner:
                             _echo_event(line, worktree=worktree, run_dir=run_dir, log_path=log_path)
                         except Exception as exc:  # noqa: BLE001
                             show = False
-                            log(f"(echo disabled: {exc!r})")
+                            log(f"(echo disabled: {exc!r})", level="warning")
 
         reader = threading.Thread(target=pump, daemon=True)
         reader.start()
@@ -223,7 +224,7 @@ class CopilotRunner:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            log(f"phase timed out after {timeout / 60:.0f} min; killing copilot")
+            log(f"phase timed out after {timeout / 60:.0f} min; killing copilot", level="error")
             kill_tree(proc.pid)
             proc.wait()
         reader.join(timeout=30)
@@ -359,11 +360,12 @@ def _console_width(width: int | None = None, is_tty: bool | None = None) -> int 
     return width if width > 0 else 80
 
 
-def _print_console(text: str, *, width: int | None, limited: bool = True) -> bool:
+def _print_console(text: str, *, width: int | None, limited: bool = True, role: Role = "muted") -> bool:
     text = _visible(text)
     rows, abbreviated = _layout_preview(text, prefix="    ", width=width,
                                         max_lines=4 if limited else max(1, len(text)))
-    print("\n".join(rows), flush=True)
+    enabled = color_enabled()
+    print("\n".join(style(row, role, enabled=enabled) for row in rows), flush=True)
     return abbreviated
 
 
@@ -378,6 +380,7 @@ def _echo_event(line: str, *, worktree: Path | None = None, run_dir: Path | None
     width = _console_width(width, is_tty)
     line = line.rstrip("\r\n")
     preview = None
+    role: Role = "info"
     summary = False
     if not line.lstrip().startswith("{"):
         if line.strip():
@@ -390,13 +393,16 @@ def _echo_event(line: str, *, worktree: Path | None = None, run_dir: Path | None
         etype = ev.get("type")
         data = ev.get("data") or {}
         if etype == "tool.execution_start":
+            role = "tool"
             args = data.get("arguments")
             hint = _tool_hint(args, worktree=worktree, run_dir=run_dir)
             preview = f"> {data.get('toolName')}: {hint}"
             summary = isinstance(args, str) and bool(_PATCH_FILE_RX.search(args))
         elif etype in SKILL_EVENT_TYPES:
+            role = "success"
             preview = f"* skill loaded: {data.get('name')}"
         elif etype == "assistant.message":
+            role = "assistant"
             content = data.get("content") or ""
             if content.strip():
                 preview = f"~ {content}"
@@ -411,15 +417,15 @@ def _echo_event(line: str, *, worktree: Path | None = None, run_dir: Path | None
                             notices[row.strip()] = None
             if notices:
                 _print_console(f"[tool output truncated upstream] toolCallId={data.get('toolCallId') or 'unavailable'}",
-                               width=width, limited=False)
+                               width=width, limited=False, role="warning")
                 for notice in notices:
-                    _print_console(notice, width=width, limited=False)
+                    _print_console(notice, width=width, limited=False, role="warning")
                 _print_console(_log_reference(log_path), width=width, limited=False)
     if preview is not None:
-        abbreviated = _print_console(preview, width=width)
+        abbreviated = _print_console(preview, width=width, role=role)
         if abbreviated:
-            _print_console("[factory display abbreviated]", width=width, limited=False)
+            _print_console("[factory display abbreviated]", width=width, limited=False, role="warning")
         if summary:
-            _print_console("[factory argument summary]", width=width, limited=False)
+            _print_console("[factory argument summary]", width=width, limited=False, role="warning")
         if abbreviated or summary:
             _print_console(_log_reference(log_path), width=width, limited=False)

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import proofkit as _pk
+from .console import LogLevel, color_enabled, style
 
 IS_WINDOWS = os.name == "nt"
 read_json, tail, kill_tree = _pk.read_json, _pk.tail, _pk.kill_tree  # one implementation, shared with the proof kit
@@ -27,8 +28,11 @@ def new_run_id(title: str) -> str:
     return f"{_dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{slug}"
 
 
-def log(msg: str) -> None:
-    print(f"[factory {_dt.datetime.now():%H:%M:%S}] {msg}", flush=True)
+def log(msg: str, *, level: LogLevel = "info") -> None:
+    label = {"info": "INFO", "stage": "STAGE", "success": "OK", "warning": "WARN", "error": "FAIL"}[level]
+    text = f"[factory {_dt.datetime.now():%H:%M:%S}] [{label}] {msg}"
+    enabled = color_enabled()
+    print(re.sub(r"[^\r\n]+", lambda row: style(row[0], level, enabled=enabled), text), flush=True)
 
 
 def first_line(text: str, limit: int = 72) -> str:
