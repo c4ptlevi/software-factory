@@ -29,16 +29,16 @@ Follow only the paragraph for your mode.
   to it). Diagnose the root cause: a **falsified** environment/domain assumption (change the design; do not restate
   the assumption), a requirement impossible to prove or test as stated (restate it precisely), code that could not
   conform to the model (simplify the model or pick another decision), or flaky/environment-dependent evidence (design
-  for determinism). Then write a new design: keep ids for what was sound, and add a section **Changes from the
-  previous attempt** to `design.md` (what failed, why, what changed in the approach).
+  for determinism). Then write a new design: keep ids stable for what was sound, and record in `notes`
+  what failed, why, and what changed in the approach without repeating structured facts.
 - **revise** (revision $revision, PR review feedback) — the change is already a pull request and reviewers asked for
   changes. Read the change request `$change_request` completely, then **update the existing design in place** (the
-  verified `design.md`, `design.json`, `spec/`, `verification-plan.json` and `proof.md` are in `$docs_dir`): keep ids
+  verified `design.json`, `spec/`, `verification-plan.json` and `proof.json` are in `$docs_dir`): keep ids
   stable, add new ids for new items, change or remove items only where the feedback requires it (the reviewer wins
-  over an earlier requirement), and add a section **Revision $revision** at the top of `design.md`: what reviewers
-  asked and how the design changed. If this revision already failed before (see the history), learn from
+  over an earlier requirement), and record unique revision context in `notes`: what reviewers
+  asked and why the approach changed. If this revision already failed before (see the history), learn from
   that first. Previously validated evidence ($guards) stays as regression guards unless you intentionally change that
-  behaviour; say so explicitly in the Revision section.
+  behaviour; say so explicitly in `notes`.
 
 ## What to do
 
@@ -51,9 +51,9 @@ Follow only the paragraph for your mode.
    network access is mandatory. Ground environment assumptions in actual checks, not guessed versions or paths.
    Use bounded, non-destructive checks; do not mutate shared/live state or modify implementation during design.
    If reproduction is blocked, record the attempted action and actual reason; never claim success.
-2. Write **two files** in `$docs_dir` (create the folder): `design.md`, the engineering design doc for people, and
-   `design.json`, the precise contract the verifier and the factory check. Do **not** implement anything and do not
-      change repository files outside `$docs_rel/`.
+2. Write only `$design_json` in `$docs_dir` (create the folder): the canonical design contract for agents and the
+   factory. Human reviews are generated from it later. Do **not** implement anything and do not
+   change repository files outside `$docs_rel/`.
 3. Check `design.json` parses (e.g. `python -c "import json;json.load(open(r'$design_json', encoding='utf-8'))"`).
 
 ## design.json (exact schema)
@@ -118,7 +118,7 @@ Rules (the factory checks these mechanically):
 - `interfaces` pins the names the tests will call (module paths, function signatures, endpoints, CLI flags), so tests
   can be written before the code.
 - `model` sketches the formal side for the verifier: the small state and functions to model in Lean and the
-  properties the `must` requirements become. This (with the ids) is where formal vocabulary belongs, not design.md.
+  properties the `must` requirements become. Keep formal vocabulary here rather than in the reviewer summary.
 - `components` are listed in the order a reviewer should read them; the PR's "Where to look" follows that order.
 
 ### Optional investigation object
@@ -150,36 +150,13 @@ If present, all five fields below are required. This is historical descriptive c
 - Explicit null, false, empty containers and malformed nested fields are invalid reports. Extra keys are allowed.
   Validation checks shape only, not factual truth, and never executes recorded commands or references.
 
-## design.md: the engineering design doc
+## Optional unique context and diagram
 
-Write the design doc a senior engineer on this team would write and their colleagues would review: plain engineering
-language about this codebase, standing on its own. No ids (R1, A2, D3) and no Lean, proof, axiom or "model"
-vocabulary: design.json and the verifier carry the formal side. Its sections and length follow the kind **and the
-size** of the work; leave out a section that would say nothing:
-
-| Work | Sections | Length |
-|---|---|---|
-| small fix | **Problem** (symptom, root cause, where) · **Fix** · **Alternatives considered** · **Testing** | ≤ 25 lines |
-| feature or refactor inside one function or module | **Context** · **Design** · **Alternatives considered** · **Testing** | ≤ 40 lines |
-| feature or refactor across functions or modules | **Context** · **Goals / Non-goals** · **Design** (API, behaviour, edge cases, errors) · **Alternatives considered** · **Compatibility and risks** · **Testing** | ≤ 80 lines |
-| perf | as above, plus **Measurements**: method, baseline numbers, target | + 10 lines |
-| large or cross-component | as above, plus a Mermaid diagram of the new flow in **Design** (≤ 10 nodes; the PR shows it at the top), **Rollout / migration**, **Open questions** | ≤ 150 lines |
-| docs, chore | **What and why** | ≤ 15 lines |
-
-- Lead with the problem in the user's or caller's terms; then what changes and why this way.
-- Use the real names: files, functions, signatures, flags. A short code snippet or example beats a paragraph.
-- Write for a reviewer's five minutes: the behaviour and the edge cases they would ask about. Exhaustive corners
-  (Unicode classes, type quirks, memory) live in design.json assumptions, not here.
-- Alternatives: each with the concrete reason it lost.
-- Compatibility: what stays the same and who could notice the change.
-- Testing: the strategy in a few plain lines (which behaviours, at which level: unit, integration, end-to-end, real
-  usage). The verifier turns it into checks.
-- **Changes from the previous attempt** / **Revision $revision**: only in those modes (see above).
-
-An optional **Investigation** section is outside the ordinary design length budget. When useful, record confirmed facts separately
-from hypotheses, exact commands with cwd and results or reference locations/current status, environment constraints,
-blocked attempts and remaining uncertainty. Summarize large logs and omit sensitive output. Explain how findings
-inform requirements, assumptions and decisions, and the later verifier's independent checks. Keep exploration
-separate from frozen verification: it confers no passing evidence and is not automatically replayed.
+Add top-level `notes` only for context not represented elsewhere, such as compatibility, rollout, or unique
+replan/revision explanations. Do not embed another design document or duplicate requirements, decisions,
+alternatives, risks, or investigation records. Keep each fact in its structured field.
+Add top-level `diagram` for unfenced Mermaid source when a flow diagram helps (at most 10 nodes).
+Both fields are optional; if supplied, each must be a nonblank string. Omit unused fields rather than using null
+or empty strings. The final human review renders these fields directly; no authored Markdown mirror is needed.
 
 Finish with a short summary of the design.

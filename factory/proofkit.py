@@ -266,6 +266,9 @@ def design_errors(design) -> list[str]:
     errors += [] if design.get("kind") in WORK_KINDS else [f"design.json needs `kind`, one of {', '.join(WORK_KINDS)}"]
     errors += [f"examples[{i}] needs `case` and `after`" for i, e in enumerate(design.get("examples") or [])
                if not (isinstance(e, dict) and e.get("case") and e.get("after"))]
+    for key in ("notes", "diagram"):
+        if key in design and (not isinstance(design[key], str) or not design[key].strip()):
+            errors.append(f"{key} must be a nonblank string")
     if "investigation" not in design:
         return errors
     investigation = design["investigation"]

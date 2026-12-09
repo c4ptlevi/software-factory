@@ -2,7 +2,7 @@
 
   verify phase -> check_plan (Lean kernel + plan rules) -> freeze (hash lock) -> baseline
   code phase   -> validate (Lean re-check, every evidence check, mechanical statuses) -> failure_report
-  publish      -> proof.json + the review (the PR description; also proof.md / verification-plan.md for the agents)
+  publish      -> proof.json + the human review (the PR description and local proof.md)
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from . import proofkit as pk
 from .util import now_iso, read_json, read_text
 
 DIR = ".factory"  # the factory's artifacts: committed in the worktree's own history, never in the PR
-DESIGN_MD, PLAN_MD, PROOF_MD, BASELINE_FILE = "design.md", "verification-plan.md", "proof.md", "baseline.json"
+PROOF_MD, BASELINE_FILE = "proof.md", "baseline.json"
 KINDS = ("requirements", "assumptions", "decisions")
 
 
@@ -64,8 +64,6 @@ def check_plan(docs: Docs, cfg: dict) -> dict:
     errors, warnings, analysis = pk.validate_plan(
         design, plan, lean, docs.worktree, allow_trusted=vcfg["allow_trusted_assumptions"],
         require_theorem_for=tuple(vcfg["require_theorem_for"]))
-    if not docs.path(DESIGN_MD).is_file():
-        errors.insert(0, f"{docs.relpath(DESIGN_MD)} is missing")
     return {"ok": not errors, "errors": errors, "warnings": warnings, "lean": lean, "analysis": analysis}
 
 
@@ -247,14 +245,14 @@ def norm(path) -> str:
 
 
 class Review:
-    """The reviewer's page. results=None renders the frozen plan (the coder's view); diff=None shows every section.
+    """The reviewer's page. results=None previews the plan; diff=None shows every section.
     `diff` is [(path, added, deleted)] of the published change: its volume picks the layout."""
 
     def __init__(self, docs: Docs, check: dict, status: dict, results: dict | None = None, before: dict | None = None,
                  diff: list | None = None, rev: int = 0):
         self.design, self.plan = load(docs)
         self.check, self.status, self.results, self.before, self.diff, self.rev = check, status, results, before or {}, diff, rev
-        self.design_md, self.spec = read_text(docs.path(DESIGN_MD), ""), spec_text(self.plan, docs)
+        self.spec = spec_text(self.plan, docs)
         self.items = {x["id"]: x for k in KINDS for x in pk.ids(self.design, k)}
         self.work = WORK[self.design["kind"]]
         lines, files = sum(a + d for _, a, d in diff or []), len(diff or [])
@@ -338,10 +336,42 @@ class Review:
         return ["**⚠️ Needs your judgement**", "", *out] if out else []
 
     def diagram(self) -> list[str]:
-        m = re.search(r"```mermaid\n.*?```", self.design_md, re.S)
-        return [m.group(0)] if m else []
+        source = self.design.get("diagram")
+        return [f"```mermaid\n{source.strip()}\n```"] if source else []
 
     # ---------------------------------------------------------------- folded detail
+    def design_details(self) -> list[str]:
+        out = []
+        if self.design.get("notes"):
+            out += [self.design["notes"].strip()]
+        interfaces = self.design.get("interfaces") or []
+        if interfaces:
+            out += ["", "**Interfaces**", ""]
+            for interface in interfaces:
+                out += [f"- **{interface['name']}**"
+                        + (f": `{interface['signature']}`" if interface.get("signature") else "")
+                        + (f" — {interface['notes']}" if interface.get("notes") else "")]
+        components = self.design.get("components") or []
+        if components:
+            out += ["", "**Components**", ""]
+            for component in components:
+                out += [f"- **{component['name']}**"
+                        + (f" — {component['responsibility']}" if component.get("responsibility") else "")
+                        + (f" · {', '.join(f'`{f}`' for f in component['files'])}" if component.get("files") else "")]
+        for key, title in (("risks", "Risks"), ("out_of_scope", "Out of scope")):
+            if self.design.get(key):
+                out += ["", f"**{title}**", "", *(f"- {value}" for value in self.design[key])]
+        investigation = self.design.get("investigation")
+        if investigation:
+            out += ["", "**Investigation**", "",
+                    f"{investigation['status']}: {investigation['rationale']}"]
+            out += [f"- **{o['kind']}**: {o['action']} — {o['result']}"
+                    for o in investigation["observations"]]
+            for key, title in (("constraints", "Constraints"), ("uncertainty", "Uncertainty")):
+                if investigation[key]:
+                    out += ["", f"**{title}**", "", *(f"- {value}" for value in investigation[key])]
+        return out
+
     def checks(self) -> list[str]:
         icon = lambda bad: ICON["bad" if bad else "ok"]  # noqa: E731
         rows = []
@@ -368,7 +398,9 @@ class Review:
         out += folded(f"🧪 How it was verified · {len(self.plan['evidence'])} checks",
                       ([] if "guarantees" in shown else self.guarantees() + [""]) + self.checks()
                       + ["", "**Requirements, assumptions and decisions**", "", *self.ledger()])
-        out += folded("📐 Design", [clip(self.design_md.strip(), 15000)])
+        details = ([] if "diagram" in shown else self.diagram()) + self.design_details()
+        if details:
+            out += folded("📐 Design", [clip("\n".join(details).strip(), 15000)])
         out += folded("∎ Lean proof", ["```lean", clip(self.spec.strip(), 8000), "```"])
         return "\n".join(out) + "\n"
 

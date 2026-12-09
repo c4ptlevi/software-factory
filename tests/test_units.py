@@ -518,14 +518,14 @@ class ReviewTest(FactoryCase):
                   "assumptions": [{"id": "A1", "statement": "conforms", "category": "implementation"}],
                   "decisions": [{"id": "D1", "title": "split on commas", "choice": "c", "rationale": "simplest",
                                  "alternatives": ["regex"]}],
-                  "components": [{"name": "Parser", "files": ["parse.py"], "responsibility": "parsing"}]}
+                  "components": [{"name": "Parser", "files": ["parse.py"], "responsibility": "parsing"}],
+                  "diagram": "flowchart LR\n  A --> B"}
         plan = {"evidence": [{"id": "E1", "kind": "unit", "title": "parses", "validates": ["R1", "A1"],
                               "command": ["python", "tests/t.py"], "files": ["tests/t.py"]},
                              {"id": "E2", "kind": "static", "title": "one handler", "validates": ["D1"],
                               "command": ["python", "check.py"]}]}
         write_json(docs.path(pk.DESIGN_FILE), design)
         write_json(docs.path(pk.PLAN_FILE), plan)
-        write_text(docs.path(vf.DESIGN_MD), "# Design\n\n```mermaid\nflowchart LR\n  A --> B\n```\n")
         results = {"E1": {"passed": True}, "E2": {"passed": True}}
         status = pk.evaluate(design, plan, {}, results, True)
         body = vf.review(docs, {"lean": {"ok": True}}, status, results, {"E1": "fails", "E2": "fails"}, diff=diff)

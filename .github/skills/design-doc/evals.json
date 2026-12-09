@@ -3,7 +3,7 @@
     {
       "id": "shortener-rate-limit",
       "fixture": "fixtures/shortener",
-      "prompt": "Read TASK.md and shortener.py. Do not implement anything. Write a design for the change as docs/design.md (the design doc your engineering colleagues will review) and docs/design.json (machine readable: title, summary, requirements, assumptions, decisions, interfaces, components, model, risks, out_of_scope; every requirement, assumption and decision has an id like R1, A1, D1; model sketches what to model formally). State every assumption the design relies on and every decision with its alternatives and rationale, so they can be proved or tested later.",
+      "prompt": "Read TASK.md and shortener.py. Do not implement anything. Write only docs/design.json as the canonical design (title, kind, summary, examples, requirements, assumptions, decisions, interfaces, components, model, risks, out_of_scope; every requirement, assumption and decision has an id like R1, A1, D1; model sketches what to model formally). State every assumption the design relies on and every decision with its alternatives and rationale, so they can be proved or tested later. Optional notes hold only unique context; optional diagram holds unfenced Mermaid source. Do not author a Markdown mirror.",
       "checks": [
         {"type": "skill_invoked"},
         {"type": "json_valid", "path": "docs/design.json"},

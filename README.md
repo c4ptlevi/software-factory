@@ -9,8 +9,7 @@ what the code does not show) into a small Obsidian lessons file and graded, self
  task (prompt | .txt/.md | issue | PR comments)
    │
    ▼
- design ─────────► design.md                 engineering design doc, sections sized to the work
-   │               design.json               R* requirements · A* assumptions · D* decisions
+ design ─────────► design.json               R* requirements · A* assumptions · D* decisions
    │                                          (choice, alternatives, rationale, depends_on, satisfies)
    ▼
  verify ─────────► spec/Spec.lean            decisions = defs · code = opaque · assumptions = axioms
@@ -40,6 +39,12 @@ what the code does not show) into a small Obsidian lessons file and graded, self
 
 The stage order and every retry / re-plan / give-up decision come from one small controller that is proved in Lean
 (see [Control loop](#control-loop-proved-in-lean)).
+
+Agents author and consume canonical JSON: verify reads the design; code reads the design and plan plus the separate
+specification; feedback triage reads the design, plan and proof JSON. Optional design `notes` hold only unique
+context and `diagram` holds Mermaid source. The PR description and local `proof.md` are generated human outputs.
+Fresh runs create no intermediate Markdown mirrors; historical mirrors and frozen lock entries remain untouched
+but are not authoritative inputs.
 
 ## What "proved" means
 

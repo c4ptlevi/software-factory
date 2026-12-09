@@ -234,8 +234,8 @@ class Factory:
         previous = max(self.run_dir.glob("replans/*/docs"), key=lambda p: p.stat().st_mtime, default="(none)")
         return dict(
             run_id=self.run_id, run_dir=self.run_dir, worktree=self.worktree, task_md=self.run_dir / "task.md",
-            docs_dir=d.dir, docs_rel=d.rel, design_md=d.path(vf.DESIGN_MD), design_json=d.path(pk.DESIGN_FILE),
-            plan_json=d.path(pk.PLAN_FILE), plan_md=d.path(vf.PLAN_MD), lock_json=d.path(pk.LOCK_FILE),
+            docs_dir=d.dir, docs_rel=d.rel, design_json=d.path(pk.DESIGN_FILE),
+            plan_json=d.path(pk.PLAN_FILE), proof_json=d.path(pk.PROOF_JSON), lock_json=d.path(pk.LOCK_FILE),
             spec_dir=spec_dir, spec_main=main, design_feedback=d.path(FEEDBACK), sf=sf_command(), os_info=OS_INFO,
             mode="revise" if c["rev"] else "replan" if c["replans"] else "new", previous=previous,
             revision=c["rev"], replan=c["replans"], max_replans=cfg["loop"]["max_replans"],
@@ -305,7 +305,7 @@ class Factory:
         """Advisory edit rules: shell writes bypass them, so validation restores frozen files from the lock."""
         d = self.docs
         return {"design": lambda: [],
-                "verify": lambda: [d.relpath(vf.DESIGN_MD), d.relpath(pk.DESIGN_FILE)],
+                "verify": lambda: [d.relpath(pk.DESIGN_FILE)],
                 "code": lambda: [f"{d.rel}/**", *(f for f in sorted(self.lock()["files"])
                                                    if not f.startswith(d.rel + "/"))]}[stage]()
 
@@ -335,8 +335,7 @@ class Factory:
     def check_design(self) -> tuple[str, str, str | None]:
         d = self.docs
         design = read_json(d.path(pk.DESIGN_FILE))
-        errors = pk.design_errors(design) + ([] if d.path(vf.DESIGN_MD).is_file() else
-                                             [f"{d.relpath(vf.DESIGN_MD)} is missing"])
+        errors = pk.design_errors(design)
         if errors:
             return "fail", "design check: " + "; ".join(errors[:5]), self.report(
                 "design-check", "# Design check failed\n\n" + "\n".join(f"- {e}" for e in errors) + "\n")
@@ -373,8 +372,6 @@ class Factory:
         d, att = self.docs, self.label()
         design, plan = vf.load(d)
         lock = vf.freeze(plan, d, pc["lean"]["version"])
-        planned = pk.evaluate(design, plan, pc["analysis"], None, pc["lean"]["ok"])
-        write_text(d.path(vf.PLAN_MD), vf.review(d, pc, planned))
         lock["freeze_commit"] = self.git.commit_all(f"factory: freeze design + verification plan ({att})") or self.git.head()
         results = vf.run_evidence(plan, d, self.cfg, self.run_dir / "sandbox", echo=lambda m: log("  baseline " + m))
         self.git.discard_changes()

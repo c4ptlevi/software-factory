@@ -1,116 +1,61 @@
 ---
 name: design-doc
-description: Write a design as two files - design.md, a normal engineering design doc sized to the work (problem, design, alternatives, risks, testing), and design.json, the verifiable contract with requirements, assumptions and decisions (ids R*/A*/D*) that are later proved in Lean or tested. Use when planning a change, writing or revising design.md/design.json, re-planning after failed validation, or when a design check reports missing assumptions, decisions or rationale.
+description: Write a canonical design.json contract with requirements, assumptions, decisions, interfaces and optional unique context, later proved in Lean or tested. Use when planning a change, writing or revising design.json, re-planning after failed validation, or when a design check reports missing assumptions, decisions or rationale.
 ---
-# Design doc + verifiable contract
+# Canonical design contract
 
-Two audiences, two files. **design.md** is the design doc engineers review: plain language about the codebase, no
-ids, no formal-methods vocabulary. **design.json** is the contract everything later is held to: the Lean spec proves
-`assumptions + decisions ⟹ requirements`, the evidence plan tests every assumption/decision, and the PR shows which
-ones held.
+## When to use
+
+Design or revise a change before implementation. Author only design.json; human reviews are generated from it.
+Do not author a Markdown mirror or put a second engineering document inside a JSON string.
 
 ## Steps
 
-1. Read the task fully, then the relevant code, docs, tests and build files. Before proposing changes, investigate
-   existing behavior when warranted by uncertainty and risk. Use judgment, not a mandatory checklist or `kind` gate:
-   bugs, ambiguous behavior, integration, concurrency and performance often need runtime evidence beyond reading.
-   Reuse existing repros/environments; choose reproduction, focused existing tests, runtime probes, logs, and current
-   issue discussions/docs for status and known solutions. Straightforward changes can skip unnecessary setup and
-   research; live services/network access are not required. Ground environment assumptions in actual checks.
-   Use bounded, non-destructive checks; do not mutate shared/live state or modify implementation during design.
-   Record blocked attempts and actual reasons; never claim reproduction succeeded when blocked.
-2. Write requirements as **observable behaviour** with an acceptance example. `must` = will get a Lean theorem, so
-   phrase it as an invariant over a tiny model (bound, ordering, round-trip, idempotence, uniqueness, no lost update,
-   permission rule, state-machine safety). UI/IO behaviour that cannot be modelled → `should`, tested e2e/api/browser.
-3. Run the assumption checklist below; write each hit as an assumption with how to check it and what breaks if false.
-4. One decision per real choice: choice, alternatives actually considered, rationale, `depends_on` (A ids),
-   `satisfies` (R ids). If you could not name an alternative, it is not a decision.
-5. Pin `interfaces` (exact module/function signatures, endpoints, CLI flags) so tests can be written before code.
-6. Write design.md (below), then validate design.json parses.
+1. Read the task fully, then relevant code, docs, tests and build files. Investigate existing behavior when
+   uncertainty and risk warrant it: reproduction, focused tests/builds, runtime probes, logs or current references.
+   Reuse existing repros/environments. Straightforward work needs no mandatory research or live service.
+   Ground environment assumptions in actual checks. Use bounded, non-destructive checks; do not mutate shared/live
+   state or implementation during design. Record actual blockers instead of claiming successful reproduction.
+2. Write title, kind (`feature | fix | refactor | perf | docs | chore`), summary and concrete examples
+   (`case`, `after`, and `before` for fixes/performance). Name the symptom and root cause for a fix.
+3. Write requirements as observable behavior with an acceptance example and priority (`must | should | could`).
+   `must` gets a Lean theorem: use a tiny invariant (bounds, ordering, round-trip, uniqueness, state-machine safety).
+   UI/IO behavior that cannot be modeled can be `should`, tested through e2e/api/browser checks.
+4. State assumptions with category, statement, rationale, validation and if_false. Check environment (runtime,
+   OS/paths, tools, network, ports, scratch), domain (input validity, ordering, concurrency, permissions, limits),
+   and implementation (which real function conforms to which model; which existing behavior stays unchanged).
+   Every proved requirement needs an implementation conformance assumption bridging the model to real code,
+   validated by differential/property tests.
+5. Give each real decision a choice, alternatives actually considered, rationale, depends_on (assumption ids) and
+   satisfies (requirement ids). If there is no real alternative, it is not a decision.
+6. Pin interfaces (exact names/signatures/endpoints/flags), components in reading order (name/files/responsibility),
+   a small model sketch for the verifier, risks and out_of_scope. Keep facts in their structured fields.
+7. Keep ids unique across requirements R*, assumptions A* and decisions D*. Give each item a short plain title.
+   On replan/revision, keep ids stable for unchanged items; add ids for new items. Record unique explanations of
+   what failed or changed and why in optional notes, including intentional changes to prior regression guards.
+8. Use optional notes only for otherwise unrepresented context (compatibility, rollout, revision rationale).
+   Do not duplicate requirements, decisions, alternatives, risks or investigation there. Optional diagram is
+   unfenced Mermaid source (at most 10 nodes). When present, notes and diagram must be nonblank strings;
+   omit unused fields, never supply null or empty strings.
+9. Record useful investigation once in the optional investigation object described below. Keep confirmed facts
+   separate from hypotheses. Summarize large logs without sensitive output. Findings inform the design and later
+   independent checks; historical exploration is not passing frozen evidence and is not automatically replayed.
+10. Validate JSON syntax: `python -m json.tool design.json` (use the actual artifact path).
 
-## design.md: the engineering doc
+## Investigation shape
 
-Sections and length follow the kind and size of the work; drop a section that would say nothing.
-
-| Work | Sections |
-|---|---|
-| small fix (≤ 25 lines) | Problem (symptom, root cause, where) · Fix · Alternatives considered · Testing |
-| feature / refactor in one function or module (≤ 40) | Context · Design · Alternatives considered · Testing |
-| feature / refactor across modules (≤ 80) | Context · Goals / Non-goals · Design (API, behaviour, edge cases, errors) · Alternatives considered · Compatibility and risks · Testing |
-| perf | + Measurements (method, baseline, target) |
-| large (≤ 150) | + Mermaid diagram of the new flow · Rollout / migration · Open questions |
-| docs / chore (≤ 15) | What and why |
-
-- Real names (files, functions, flags) and short snippets; each alternative with the reason it lost.
-- The edge cases a reviewer would ask about; exhaustive corners (Unicode classes, type quirks) stay in design.json.
-- Testing = the strategy in plain words (which behaviours, which level); the verifier turns it into checks.
-- Good: "`rle_decode([5])` raises `TypeError` because items are unpacked in the loop header, before validation."
-  Bad: "D1 normalizes unpacking (A4); R1 is proved over the item model."
-
-## Optional investigation reporting
-
-When useful, add an optional **Investigation** section to design.md, outside the ordinary short-design line budget.
-Separate confirmed facts from hypotheses. Record exact commands with working directories (cwd) and results, or
-reference locations and current status; include environment constraints, blockers and remaining uncertainty.
-Summarize large logs without sensitive output. Explain how findings inform requirements, assumptions and decisions,
-and the verifier's independent checks. Exploration is historical context, not passing frozen verification evidence;
-never automatically execute recorded actions or promote exploratory checks to frozen tests.
-
-The optional top-level design.json `investigation` object has five required fields when present:
-`status` (`performed | blocked | not_needed`), nonblank string `rationale`, list `observations`, and lists
-`constraints` and `uncertainty` of nonblank strings. Each observation is an object with `kind`
-(`confirmed | hypothesis | blocked`) and nonblank string `action` and `result`; action describes the exact command
-and cwd or source/reference, and result records the actual outcome, including failures.
-`performed` needs a confirmed observation; mixed findings may include blocked observations.
-Completely `blocked` work needs a blocked observation naming the attempted action and actual reason (such as an
-unavailable service), without claiming success. `not_needed` may have empty lists and a skip rationale but is never
-required. Omission is valid; explicit null, false, empty containers and malformed nested fields are invalid.
-Extra fields are allowed. Shape validation cannot establish factual truth.
-
-## Assumption checklist (find the hidden ones)
-
-| Category | Ask |
-|---|---|
-| environment | Language/runtime version? OS (Windows paths, cmd.exe quoting, CRLF)? Tools on PATH? Ports free? Network allowed? Disk/temp location? Timezone/locale? |
-| domain | Are ids unique? Inputs valid/UTF-8/bounded? Ordering guaranteed? Clock monotonic? Single writer or concurrent? Who is the caller and what are they allowed to do? Limits (size, rate, count)? |
-| implementation | Which function will behave exactly like which model (`implX = modelX`)? Which existing behaviour stays unchanged (regression)? Which library behaviour do we rely on? |
-
-Every `must` requirement needs at least one **implementation** (conformance) assumption: it is the bridge from the
-proof about the model to the real code, and the differential/property tests check exactly that bridge.
-
-## Example design.json (compact)
-
-```json
-{
-  "title": "Add per-client rate limit to shorten()",
-  "summary": "shorten() accepts at most N requests per client in each fixed 60 s window; excess calls raise RateLimited. Existing behaviour is unchanged otherwise.",
-  "requirements": [
-    {"id": "R1", "text": "Within one window a client never gets more than N accepted shorten() calls", "priority": "must", "acceptance": "N=2: 3rd call in the same window raises RateLimited"},
-    {"id": "R2", "text": "A new window resets the client's count", "priority": "must", "acceptance": "call at t=0,1 then t=60 is accepted"},
-    {"id": "R3", "text": "Existing shorten/resolve round-trip keeps working", "priority": "should", "acceptance": "existing tests pass"}
-  ],
-  "assumptions": [
-    {"id": "A1", "statement": "Limiter.allow behaves like the model step(limit, count) on every call", "category": "implementation", "rationale": "single small function", "validation": "differential test vs Lean model", "if_false": "R1/R2 proofs do not transfer to the code"},
-    {"id": "A2", "statement": "The injected clock is monotonic and in whole seconds", "category": "domain", "rationale": "time.monotonic is used", "validation": "property test with a fake clock", "if_false": "windows could repeat; R2 breaks"},
-    {"id": "A3", "statement": "Single-process, single-threaded use", "category": "domain", "rationale": "library has no shared state today", "validation": "documented; no concurrency test", "if_false": "counts can be lost under threads"},
-    {"id": "A4", "statement": "Python >= 3.9 is available as `python`", "category": "environment", "rationale": "repo uses 3.9 syntax", "validation": "python --version at baseline", "if_false": "nothing runs"}
-  ],
-  "decisions": [
-    {"id": "D1", "title": "Fixed window", "choice": "count per (client, floor(t/60))", "alternatives": ["sliding log", "token bucket"], "rationale": "simplest model that meets R1; exact bound is easy to prove", "depends_on": ["A1", "A2"], "satisfies": ["R1", "R2"]},
-    {"id": "D2", "title": "Fail with exception", "choice": "raise RateLimited", "alternatives": ["return None", "block"], "rationale": "explicit, testable, no silent failure", "depends_on": ["A3"], "satisfies": ["R1", "R3"]}
-  ],
-  "interfaces": [{"name": "shortener.Shortener.shorten", "signature": "shorten(url: str, client: str = 'anon') -> str", "notes": "raises shortener.RateLimited"}],
-  "components": [{"name": "limiter", "files": ["shortener.py"], "responsibility": "window counting"}],
-  "model": "State: count per (client, window). step(limit, count) accepts iff count < limit. Prove: accepted calls per window <= limit (R1); a new window starts at 0 (R2).",
-  "risks": ["memory grows with distinct clients (out of scope: eviction)"],
-  "out_of_scope": ["distributed rate limiting"]
-}
-```
+When present, investigation has five required fields: status (`performed | blocked | not_needed`), nonblank
+rationale, observations (list), constraints and uncertainty (lists of nonblank strings, possibly empty).
+Each observation has kind (`confirmed | hypothesis | blocked`) and nonblank action and result. Action records
+the exact command and cwd or reference/location/current status; result records the actual outcome, even failures.
+`performed` requires a confirmed observation; mixed findings may include blocked attempts and hypotheses.
+Completely `blocked` work requires a blocked observation naming the attempt and actual reason, never claimed success.
+`not_needed` may explain a deliberate skip with empty lists; omission is valid and no status is mandatory.
+Explicit null, false, empty containers and malformed nested fields are invalid; extra keys are allowed.
+Shape validation does not establish factual truth.
 
 ## Pitfalls
 
-- Requirements that restate the implementation ("use a dict") are decisions, not requirements.
-- "Works correctly" is not checkable: give numbers and an acceptance example.
-- Environment assumptions are checked **before** coding; if one is false the run re-plans, so only claim what holds.
-- On re-plan: keep ids stable for unchanged items, add new ids for new ones, and say in design.md what changed and why.
-- Ids, "model", "axiom", "theorem" in design.md: they belong in design.json; reviewers read design.md as a normal doc.
+- "Use a dict" is a decision, not observable behavior. "Works correctly" needs numbers and an acceptance example.
+- Environment assumptions must hold before coding; a false assumption sends the design back for replanning.
+- Keep formal vocabulary in model/contract fields, not the plain reviewer summary.
