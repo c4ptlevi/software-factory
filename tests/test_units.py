@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import unittest
+from copy import deepcopy
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -66,6 +67,112 @@ class RepairGitEnvTest(unittest.TestCase):
 
 
 class DesignErrorsTest(unittest.TestCase):
+    @staticmethod
+    def valid_design():
+        return {
+            "kind": "feature",
+            "requirements": [{"id": "R1", "text": "preserve behavior", "priority": "must"}],
+            "assumptions": [{"id": "A1", "statement": "conforms", "category": "implementation"}],
+            "decisions": [{"id": "D1", "choice": "extend validation", "rationale": "compatible"}],
+        }
+
+    @staticmethod
+    def investigation(status="performed"):
+        kind = "blocked" if status == "blocked" else "confirmed"
+        return {
+            "status": status,
+            "rationale": "Check the reported failure",
+            "observations": [] if status == "not_needed" else [{
+                "kind": kind,
+                "action": "python repro.py (cwd: repository root)",
+                "result": "Service unavailable" if status == "blocked" else "Exit 1: duplicate key",
+            }],
+            "constraints": ["Service unavailable"] if status == "blocked" else [],
+            "uncertainty": [],
+        }
+
+    def test_investigation_accepts_reproduction_blocked_skip_and_mixed_findings(self):
+        performed = self.investigation()
+        blocked = self.investigation("blocked")
+        skipped = self.investigation("not_needed")
+        mixed = deepcopy(performed)
+        mixed["observations"] += blocked["observations"] + [{
+            "kind": "hypothesis", "action": "Inspect logs at logs/app.log",
+            "result": "A race may explain the duplicate; not reproduced concurrently",
+        }]
+        extra = deepcopy(performed)
+        extra["future_field"] = {"unrecognized": True}
+        extra["observations"][0]["reference"] = "issue discussion"
+        for report in (performed, blocked, skipped, mixed, extra):
+            with self.subTest(report=report):
+                design = {**self.valid_design(), "investigation": report}
+                before = deepcopy(design)
+                self.assertEqual(pk.design_errors(design), [])
+                self.assertEqual(design, before)
+
+    def test_investigation_rejects_malformed_fields_with_paths(self):
+        bad = [(value, "investigation") for value in (None, False, [], {}, "", 0)]
+        for key in ("status", "rationale", "observations", "constraints", "uncertainty"):
+            report = self.investigation()
+            del report[key]
+            bad.append((report, key))
+        invalid_fields = {
+            "status": [None, False, [], {}, "unknown", " performed "],
+            "rationale": [None, False, 7, [], {}, "", " \t\r\n", "\u2003"],
+            "observations": [None, False, {}, "", 3, [None], [False], [[]], [{}]],
+            "constraints": [None, False, {}, "", [None], [True], [4], [[]], [""], [" \t"]],
+            "uncertainty": [None, False, {}, "", [None], [True], [4], [[]], [""], ["\u2003"]],
+        }
+        for key, values in invalid_fields.items():
+            bad.extend(({**self.investigation(), key: value}, key) for value in values)
+        for key in ("kind", "action", "result"):
+            observation = self.investigation()["observations"][0]
+            missing = {k: v for k, v in observation.items() if k != key}
+            values = [None, False, [], {}, 0, "", " \t", "\u2003"]
+            if key == "kind":
+                values += ["unknown", "Confirmed"]
+            for entry in [missing] + [{**observation, key: value} for value in values]:
+                report = self.investigation()
+                report["observations"] = [entry]
+                bad.append((report, f"observations.{key}"))
+        for status, observations in (("performed", []), ("blocked", []),
+                                     ("blocked", self.investigation()["observations"]),
+                                     ("performed", self.investigation("blocked")["observations"])):
+            bad.append(({**self.investigation(status), "observations": observations}, "observations"))
+        for report, field in bad:
+            with self.subTest(report=report, field=field):
+                design = {**self.valid_design(), "investigation": report}
+                before = deepcopy(design)
+                errors = pk.design_errors(design)
+                self.assertTrue(errors, f"accepted malformed investigation: {report!r}")
+                text = "\n".join(errors).lower()
+                self.assertIn("investigation", text)
+                for part in field.split("."):
+                    self.assertIn(part, text)
+                self.assertEqual(design, before)
+
+    def test_investigation_preserves_legacy_diagnostics_and_input(self):
+        valid = self.valid_design()
+        self.assertEqual(pk.design_errors(valid), [])
+        self.assertEqual(pk.design_errors(None), ["design.json is missing or not valid JSON"])
+        invalid = deepcopy(valid)
+        invalid["requirements"][0]["priority"] = "urgent"
+        legacy = ["R1: requirement needs `text` and priority in ['could', 'must', 'should']"]
+        self.assertEqual(pk.design_errors(invalid), legacy)
+        for original in (valid, invalid):
+            for report in (self.investigation(), None, {}, False):
+                with self.subTest(original=original, report=report):
+                    design = {**deepcopy(original), "investigation": report}
+                    before = deepcopy(design)
+                    errors = pk.design_errors(design)
+                    expected = [] if original == valid else legacy
+                    self.assertEqual(errors[:len(expected)], expected)
+                    self.assertEqual(design, before)
+                    if report is not None and isinstance(report, dict) and report:
+                        self.assertEqual(errors, expected)
+                    else:
+                        self.assertGreater(len(errors), len(expected))
+
     def test_reports_every_structural_problem(self):
         text = "\n".join(pk.design_errors({
             "requirements": [{"id": "R1", "text": "x", "priority": "urgent"}, {"id": "R2"}],
