@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -156,6 +157,8 @@ class CopilotRunner:
         timeout_min: float | None = None,
         env_extra: dict[str, str | None] | None = None,
         label: str = "",
+        worktree: Path | None = None,
+        run_dir: Path | None = None,
     ) -> AgentResult:
         """One Copilot call; with `session` it resumes that session, otherwise it starts a new one."""
         session_id = session or str(uuid.uuid4())
@@ -172,6 +175,17 @@ class CopilotRunner:
         timeout = 60 * (timeout_min or self.cfg["copilot"]["phase_timeout_min"])
         echo = self.cfg["copilot"]["echo"]
         log(f"copilot {'resume' if session else 'start'} {label or agent or ''} session={session_id[:8]}")
+        worktree = worktree if worktree is not None else cwd
+        if echo:
+            try:
+                width = _console_width()
+                _print_console(_log_reference(log_path), width=width, limited=False)
+                _print_console(f"wt: {worktree}", width=width, limited=False)
+                if run_dir is not None:
+                    _print_console(f"run: {run_dir}", width=width, limited=False)
+            except Exception as exc:  # noqa: BLE001
+                echo = False
+                log(f"(echo disabled: {exc!r})")
 
         start = time.time()
         lines: list[str] = []
@@ -196,7 +210,7 @@ class CopilotRunner:
                     lines.append(line)
                     if show:
                         try:
-                            _echo_event(line)
+                            _echo_event(line, worktree=worktree, run_dir=run_dir, log_path=log_path)
                         except Exception as exc:  # noqa: BLE001
                             show = False
                             log(f"(echo disabled: {exc!r})")
@@ -228,6 +242,7 @@ class CopilotRunner:
 
 _DELTA_RX = re.compile(r'^\{"type":\s*"[\w.]+_delta"')
 _PATCH_FILE_RX = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
+_UPSTREAM_NOTICE_RX = re.compile(r"\[(?:Output truncated\.[^\r\n]*|Truncated [^\r\n]*)\]")
 
 
 def _is_delta(line: str) -> bool:
@@ -235,34 +250,175 @@ def _is_delta(line: str) -> bool:
     return bool(_DELTA_RX.match(line))
 
 
-def _tool_hint(args: Any) -> str:
+def _display_roots(worktree: Path | None, run_dir: Path | None) -> list[tuple[str, re.Pattern[str], str]]:
+    roots = []
+    for alias, path in (("wt:", worktree), ("run:", run_dir)):
+        if path is None:
+            continue
+        root = str(path)
+        windows = bool(re.match(r"^[A-Za-z]:[\\/]|^[\\/]{2}", root))
+        separators = "\\/" if windows else "/"
+        root = root.rstrip(separators) or root[:1]
+        pattern = "".join(r"[\\/]" if windows and c in separators else re.escape(c) for c in root)
+        roots.append((root, alias, re.compile(pattern, re.I if windows else 0), separators))
+    # Stable sorting gives the worktree priority when roots are equal.
+    roots.sort(key=lambda item: len(item[0]), reverse=True)
+    return [(alias, pattern, separators) for _, alias, pattern, separators in roots]
+
+
+def _display_path(path: str, *, worktree: Path | None = None, run_dir: Path | None = None) -> str:
+    for alias, pattern, separators in _display_roots(worktree, run_dir):
+        match = pattern.match(path)
+        if match:
+            suffix = path[match.end():]
+            if not suffix or suffix[0] in separators or match.group()[-1] in separators:
+                if not suffix.strip(separators):
+                    return alias
+                return alias + (suffix if suffix[0] in separators else match.group()[-1] + suffix)
+    return path
+
+
+def _display_command(command: str, *, worktree: Path | None, run_dir: Path | None) -> str:
+    for alias, pattern, separators in _display_roots(worktree, run_dir):
+        def substitute(match: re.Match[str]) -> str:
+            before = command[match.start() - 1] if match.start() else ""
+            after = command[match.end():match.end() + 1]
+            ends_in_separator = match.group()[-1] in separators
+            if before and before not in " \t\r\n'\"=(":
+                return match.group()
+            if after and after not in separators + " \t\r\n'\";|&)" and not ends_in_separator:
+                return match.group()
+            # A root containing spaces is only unambiguous in a quoted span.
+            if any(c.isspace() for c in match.group()) and before not in ("'", '"'):
+                return match.group()
+            if before in ("'", '"') and before not in command[match.end():]:
+                return match.group()
+            replacement = alias
+            if ends_in_separator and after and after not in separators + " \t\r\n'\";|&)":
+                replacement += match.group()[-1]
+            return replacement
+
+        command = pattern.sub(substitute, command)
+    return command
+
+
+def _visible(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    escapes = {"\n": r"\n", "\t": r"\t"}
+    return re.sub(r"[\x00-\x1f\x7f]", lambda m: escapes.get(m[0], f"\\x{ord(m[0]):02x}"), text)
+
+
+def _tool_hint(args: Any, *, worktree: Path | None = None, run_dir: Path | None = None) -> str:
     if isinstance(args, dict):
-        hint = args.get("path") or args.get("command") or args.get("skill") or args.get("pattern") or ""
+        primary = next((key for key in ("path", "command", "skill", "pattern") if args.get(key)), None)
+        if primary is None:
+            hint = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+        else:
+            hint = str(args[primary])
+            if primary == "path":
+                hint = _display_path(hint, worktree=worktree, run_dir=run_dir)
+            else:
+                hint = _display_command(hint, worktree=worktree, run_dir=run_dir)
+            remaining = {key: value for key, value in args.items() if key != primary}
+            if remaining:
+                hint += " " + json.dumps(remaining, ensure_ascii=False, separators=(",", ":"))
     elif isinstance(args, str):  # custom tools (apply_patch) send raw text
         files = _PATCH_FILE_RX.findall(args)
-        hint = ", ".join(f.strip() for f in files) if files else args
+        hint = (", ".join(_display_path(f.strip(), worktree=worktree, run_dir=run_dir) for f in files)
+                if files else _display_command(args, worktree=worktree, run_dir=run_dir))
     else:
         hint = ""
-    return str(hint).replace("\n", " ")[:100]
+    return _visible(hint)
 
 
-def _echo_event(line: str) -> None:
-    line = line.strip()
-    if not line.startswith("{"):
-        if line:
-            print(f"    | {line[:200]}", flush=True)
-        return
-    try:
-        ev = json.loads(line)
-    except json.JSONDecodeError:
-        return
-    etype = ev.get("type")
-    data = ev.get("data") or {}
-    if etype == "tool.execution_start":
-        print(f"    > {data.get('toolName')}: {_tool_hint(data.get('arguments'))}", flush=True)
-    elif etype in SKILL_EVENT_TYPES:
-        print(f"    * skill loaded: {data.get('name')}", flush=True)
-    elif etype == "assistant.message":
-        content = (data.get("content") or "").strip().replace("\n", " ")
-        if content:
-            print(f"    ~ {content[:220]}", flush=True)
+def _layout_preview(text: str, *, prefix: str, width: int | None,
+                    max_lines: int = 4) -> tuple[list[str], bool]:
+    if width is None:
+        return [prefix + text], False
+    decoration = prefix[:min(len(prefix), max(0, width - 5))]
+    columns = width - len(decoration)
+    budget = max_lines * columns
+    abbreviated = width >= 20 and len(text) > budget
+    if abbreviated:
+        head = (budget - 3 + 1) // 2
+        tail = (budget - 3) // 2
+        text = text[:head] + "..." + text[len(text) - tail:]
+    rows = [decoration + text[i:i + columns] for i in range(0, len(text), columns)]
+    return rows or [decoration], abbreviated
+
+
+def _console_width(width: int | None = None, is_tty: bool | None = None) -> int | None:
+    if not (sys.stdout.isatty() if is_tty is None else is_tty):
+        return None
+    if width is None:
+        try:
+            width = shutil.get_terminal_size(fallback=(80, 24)).columns
+        except (OSError, ValueError):
+            width = 80
+    return width if width > 0 else 80
+
+
+def _print_console(text: str, *, width: int | None, limited: bool = True) -> bool:
+    text = _visible(text)
+    rows, abbreviated = _layout_preview(text, prefix="    ", width=width,
+                                        max_lines=4 if limited else max(1, len(text)))
+    print("\n".join(rows), flush=True)
+    return abbreviated
+
+
+def _log_reference(log_path: Path | None) -> str:
+    if log_path is None:
+        return "received-event log unavailable"
+    return f"received-event log (only received content saved): {log_path}"
+
+
+def _echo_event(line: str, *, worktree: Path | None = None, run_dir: Path | None = None,
+                log_path: Path | None = None, width: int | None = None, is_tty: bool | None = None) -> None:
+    width = _console_width(width, is_tty)
+    line = line.rstrip("\r\n")
+    preview = None
+    summary = False
+    if not line.lstrip().startswith("{"):
+        if line.strip():
+            preview = f"| {line}"
+    else:
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        etype = ev.get("type")
+        data = ev.get("data") or {}
+        if etype == "tool.execution_start":
+            args = data.get("arguments")
+            hint = _tool_hint(args, worktree=worktree, run_dir=run_dir)
+            preview = f"> {data.get('toolName')}: {hint}"
+            summary = isinstance(args, str) and bool(_PATCH_FILE_RX.search(args))
+        elif etype in SKILL_EVENT_TYPES:
+            preview = f"* skill loaded: {data.get('name')}"
+        elif etype == "assistant.message":
+            content = data.get("content") or ""
+            if content.strip():
+                preview = f"~ {content}"
+        elif etype == "tool.execution_complete":
+            result = data.get("result") or {}
+            notices = {}
+            for field in ("content", "detailedContent"):
+                content = result.get(field)
+                if isinstance(content, str):
+                    for row in content.splitlines():
+                        if _UPSTREAM_NOTICE_RX.fullmatch(row.strip()):
+                            notices[row.strip()] = None
+            if notices:
+                _print_console(f"[tool output truncated upstream] toolCallId={data.get('toolCallId') or 'unavailable'}",
+                               width=width, limited=False)
+                for notice in notices:
+                    _print_console(notice, width=width, limited=False)
+                _print_console(_log_reference(log_path), width=width, limited=False)
+    if preview is not None:
+        abbreviated = _print_console(preview, width=width)
+        if abbreviated:
+            _print_console("[factory display abbreviated]", width=width, limited=False)
+        if summary:
+            _print_console("[factory argument summary]", width=width, limited=False)
+        if abbreviated or summary:
+            _print_console(_log_reference(log_path), width=width, limited=False)
