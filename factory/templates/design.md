@@ -166,6 +166,23 @@ size** of the work; leave out a section that would say nothing:
 | large or cross-component | as above, plus a Mermaid diagram of the new flow in **Design** (≤ 10 nodes; the PR shows it at the top), **Rollout / migration**, **Open questions** | ≤ 150 lines |
 | docs, chore | **What and why** | ≤ 15 lines |
 
+### Visual explanations
+
+Choose useful visuals at any work size, not only for large changes:
+- Use Mermaid flowcharts for structure or flow, sequence diagrams for interactions, and state diagrams for lifecycles.
+- Use Markdown tables for comparisons or edge cases, and short code or before/after examples for concrete behaviour.
+- Replace repetitive prose rather than duplicate it. Simple fixes and docs-only changes can remain prose-only.
+- Use real component, file or function names; keep each diagram to at most 10 nodes or participants.
+- Explain each diagram nearby in plain language so the source remains useful without rendering.
+- Visual markup counts toward the existing line budgets; keep the sections and limits above.
+
+Copy this small example and adapt it to the change:
+```mermaid
+flowchart LR
+  Architect --> Design["design.md"] --> Verifier
+```
+The architect writes the engineering design in design.md, which the verifier reads before preparing checks.
+
 - Lead with the problem in the user's or caller's terms; then what changes and why this way.
 - Use the real names: files, functions, signatures, flags. A short code snippet or example beats a paragraph.
 - Write for a reviewer's five minutes: the behaviour and the edge cases they would ask about. Exhaustive corners

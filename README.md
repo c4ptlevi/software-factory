@@ -41,6 +41,12 @@ what the code does not show) into a small Obsidian lessons file and graded, self
 The stage order and every retry / re-plan / give-up decision come from one small controller that is proved in Lean
 (see [Control loop](#control-loop-proved-in-lean)).
 
+Designs can use native Mermaid flowcharts, sequence and state diagrams, Markdown tables, and short code or
+before/after examples to replace lengthy prose at any size. Visuals count toward the existing design.md line
+budgets; simple fixes and docs-only changes can stay prose-only. No extra artifacts or rendering tools are needed:
+the folded Design section retains this Markdown within existing size limits, and only large PR summaries promote
+the first Mermaid diagram.
+
 ## What "proved" means
 
 The Lean spec proves **assumptions + decisions ⟹ requirements** about a small model. The model is connected to the
