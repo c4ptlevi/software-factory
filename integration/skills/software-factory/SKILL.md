@@ -32,8 +32,9 @@ holds only the change: a tests commit, then the code commit.
 
 ## What the phases guarantee
 
-1. **design** writes design.md + design.json: requirements R*, assumptions A* (environment/domain/implementation),
-   decisions D* (choice, alternatives, rationale).
+1. **design** writes design.md, a plain engineering design doc sized to the work (problem or context, design,
+   alternatives, risks, testing; no ids or formal vocabulary), and design.json: requirements R*, assumptions A*
+   (environment/domain/implementation), decisions D* (choice, alternatives, rationale) and a `model` sketch for Lean.
 2. **verify** writes a Lean 4 spec (decisions = defs, code = opaque, assumptions = axioms, requirements = theorems)
    and an evidence plan (unit, property, differential, integration, e2e, api, browser, usage, …) with tests written
    *before* the code. The plan is kernel-checked, traced to every id, hash-locked and run once on the old code

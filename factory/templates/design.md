@@ -28,13 +28,13 @@ Follow only the paragraph for your mode.
   the assumption), a requirement impossible to prove or test as stated (restate it precisely), code that could not
   conform to the model (simplify the model or pick another decision), or flaky/environment-dependent evidence (design
   for determinism). Then write a new design: keep ids for what was sound, and add a section **Changes from the
-  previous attempt** to `design.md` (what failed, root cause, what changed, why it now works).
+  previous attempt** to `design.md` (what failed, why, what changed in the approach).
 - **revise** (revision $revision, PR review feedback) — the change is already a pull request and reviewers asked for
   changes. Read the change request `$change_request` completely, then **update the existing design in place** (the
   verified `design.md`, `design.json`, `spec/`, `verification-plan.json` and `proof.md` are in `$docs_dir`): keep ids
   stable, add new ids for new items, change or remove items only where the feedback requires it (the reviewer wins
-  over an earlier requirement), and add a section **Revision $revision** at the top of `design.md` listing what was
-  asked and which ids are new/changed/removed. If this revision already failed before (see the history), learn from
+  over an earlier requirement), and add a section **Revision $revision** at the top of `design.md`: what reviewers
+  asked and how the design changed. If this revision already failed before (see the history), learn from
   that first. Previously validated evidence ($guards) stays as regression guards unless you intentionally change that
   behaviour; say so explicitly in the Revision section.
 
@@ -43,8 +43,9 @@ Follow only the paragraph for your mode.
 1. Understand the task and the repository: read the relevant code, docs, build files and existing tests; run the
    existing test suite or build if it is cheap, so your environment assumptions are grounded in facts. Never guess a
    version, path or command you can check.
-2. Write **two files** in `$docs_dir` (create the folder): `design.md` for humans and `design.json` for machines.
-   Do **not** implement anything and do not change files outside `$docs_rel/`.
+2. Write **two files** in `$docs_dir` (create the folder): `design.md`, the engineering design doc for people, and
+   `design.json`, the precise contract the verifier and the factory check. Do **not** implement anything and do not
+   change files outside `$docs_rel/`.
 3. Check `design.json` parses (e.g. `python -c "import json;json.load(open(r'$design_json', encoding='utf-8'))"`).
 
 ## design.json (exact schema)
@@ -74,6 +75,7 @@ Follow only the paragraph for your mode.
   ],
   "interfaces": [{"name": "module.function / endpoint / CLI", "signature": "...", "notes": "..."}],
   "components": [{"name": "...", "files": ["path"], "responsibility": "..."}],
+  "model": "for the verifier, 2-6 lines: the small state/functions the Lean spec should model and the properties to prove",
   "risks": ["..."],
   "out_of_scope": ["..."]
 }
@@ -107,20 +109,34 @@ Rules (the factory checks these mechanically):
   `should` requirement validated by tests (e2e, api, browser, usage).
 - `interfaces` pins the names the tests will call (module paths, function signatures, endpoints, CLI flags), so tests
   can be written before the code.
+- `model` sketches the formal side for the verifier: the small state and functions to model in Lean and the
+  properties the `must` requirements become. This (with the ids) is where formal vocabulary belongs, not design.md.
 - `components` are listed in the order a reviewer should read them; the PR's "Where to look" follows that order.
 
-## design.md (for reviewers)
+## design.md: the engineering design doc
 
-The PR opens with a short page the factory renders from design.json (summary, examples, verdict, decisions; for
-larger changes also the guarantees and where to look). `design.md` sits folded below it: do not repeat those lists.
-One screen, at most 60 lines:
+Write the design doc a senior engineer on this team would write and their colleagues would review: plain engineering
+language about this codebase, standing on its own. No ids (R1, A2, D3) and no Lean, proof, axiom or "model"
+vocabulary: design.json and the verifier carry the formal side. Its sections and length follow the kind **and the
+size** of the work; leave out a section that would say nothing:
 
-- **Context**: the problem and the relevant existing code, 2-5 lines.
-- **Approach**: how the change works, at most 10 lines. When the change spans several components or states, add one
-  Mermaid diagram (at most 8 nodes) of the new flow: for large changes the PR shows it at the top.
-- **Formal model**: the small state/functions the Lean spec should model and the properties to prove, at most 6 lines.
+| Work | Sections | Length |
+|---|---|---|
+| small fix | **Problem** (symptom, root cause, where) · **Fix** · **Alternatives considered** · **Testing** | ≤ 25 lines |
+| feature or refactor inside one function or module | **Context** · **Design** · **Alternatives considered** · **Testing** | ≤ 40 lines |
+| feature or refactor across functions or modules | **Context** · **Goals / Non-goals** · **Design** (API, behaviour, edge cases, errors) · **Alternatives considered** · **Compatibility and risks** · **Testing** | ≤ 80 lines |
+| perf | as above, plus **Measurements**: method, baseline numbers, target | + 10 lines |
+| large or cross-component | as above, plus a Mermaid diagram of the new flow in **Design** (≤ 10 nodes; the PR shows it at the top), **Rollout / migration**, **Open questions** | ≤ 150 lines |
+| docs, chore | **What and why** | ≤ 15 lines |
+
+- Lead with the problem in the user's or caller's terms; then what changes and why this way.
+- Use the real names: files, functions, signatures, flags. A short code snippet or example beats a paragraph.
+- Write for a reviewer's five minutes: the behaviour and the edge cases they would ask about. Exhaustive corners
+  (Unicode classes, type quirks, memory) live in design.json assumptions, not here.
+- Alternatives: each with the concrete reason it lost.
+- Compatibility: what stays the same and who could notice the change.
+- Testing: the strategy in a few plain lines (which behaviours, at which level: unit, integration, end-to-end, real
+  usage). The verifier turns it into checks.
 - **Changes from the previous attempt** / **Revision $revision**: only in those modes (see above).
-
-Short sentences, no filler; refer to items by id (R1, A2, D3) instead of restating them.
 
 Finish with a short summary of the design.

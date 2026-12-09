@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -282,7 +283,8 @@ class Review:
             return [f"📋 **Plan** · {len(ev)} checks written and frozen before the code · "
                     f"{sum(bool(v['theorems']) for v in reqs)} rules to prove in Lean"]
         ok = [e["id"] for e in ev if self.results[e["id"]]["passed"]]
-        red = sum(self.before.get(e) == "fails" for e in ok)
+        behaviour = {e["id"] for e in ev if e["kind"] != "static"}  # a static check reads the code, it reproduces nothing
+        red = sum(self.before.get(e) == "fails" for e in ok if e in behaviour)
         kept = sum(self.before.get(e) in ("holds", "guard") for e in ok)
         proved = sum(v["status"].startswith("proved") for v in reqs)
         parts = ["✅ **Verified**" if self.status["verdict"] == "pass" else "❌ **Not verified**",
@@ -297,8 +299,9 @@ class Review:
                   for e in self.status["assumptions"][a]["evidence"]}
         return (["**What is guaranteed**", ""]
                 + [f"- {ICON[tone(v['status'])]} {self.title(r)} — {PLAIN[v['status']]}" for r, v in reqs.items()]
-                + ([f"<sub>Proved = a Lean proof about a model of the code; {len(bridge)} checks confirm the code "
-                    "behaves like the model.</sub>"] if bridge else []))
+                + ([f"<sub>Proved = a Lean proof about a model of the code; "
+                    f"{'1 check confirms' if len(bridge) == 1 else f'{len(bridge)} checks confirm'} the code behaves "
+                    "like the model.</sub>"] if bridge else []))
 
     def choices(self) -> list[str]:
         decs = pk.ids(self.design, "decisions")
@@ -343,8 +346,9 @@ class Review:
         icon = lambda bad: ICON["bad" if bad else "ok"]  # noqa: E731
         rows = []
         for e in self.plan["evidence"]:
-            cmd = e["command"] if isinstance(e["command"], str) else " ".join(e["command"])
-            run = "factory-only check (not in this PR)" if DIR in cmd else f"`{short(cmd, 90).replace('`', '')}`"
+            cmd = " ".join((e["command"] if isinstance(e["command"], str) else subprocess.list2cmdline(e["command"]))
+                           .replace("`", "").replace("|", "\\|").split())
+            run = "factory-only check (not in this PR)" if DIR in cmd else f"`{cmd[:89] + '…' * (len(cmd) > 89)}`"
             old = self.before.get(e["id"])
             new = (self.results or {}).get(e["id"])
             rows.append(f"| **{e['id']}** {short(e.get('title'), 70)} ({e['kind']})<br>{run} "
@@ -362,8 +366,9 @@ class Review:
         sections = [s for s in (getattr(self, name)() for name in shown) if s]
         out = "\n\n".join("\n".join(s) for s in sections).split("\n")
         out += folded(f"🧪 How it was verified · {len(self.plan['evidence'])} checks",
-                      ([] if "guarantees" in shown else self.guarantees() + [""]) + self.checks())
-        out += folded("📐 Design", [clip(self.design_md.strip(), 15000), "", *self.ledger()])
+                      ([] if "guarantees" in shown else self.guarantees() + [""]) + self.checks()
+                      + ["", "**Requirements, assumptions and decisions**", "", *self.ledger()])
+        out += folded("📐 Design", [clip(self.design_md.strip(), 15000)])
         out += folded("∎ Lean proof", ["```lean", clip(self.spec.strip(), 8000), "```"])
         return "\n".join(out) + "\n"
 

@@ -246,13 +246,17 @@ class Fake:
             ],
             "interfaces": [{"name": "mathx.clamp", "signature": "clamp(lo: int, hi: int, x: int) -> int"}],
             "components": [{"name": "mathx", "files": ["mathx.py"], "responsibility": "the clamp helper"}],
+            "model": "clamp over Int; prove the result is in [lo, hi] when lo <= hi, and identity inside the range.",
         }
         if self.scenario.get("design_invalid_first") and n == 1:
             design["assumptions"] = []
         d = self.docs()
         write_json(d / "design.json", design)
-        write(d / "design.md", "# Design: clamp helper\n\nR1, R2 · assumptions A1, A2 · decision D1 (lower bound first).\n"
-              + (f"\nRevision note: {self.counters.get('design:' + self.run_id)}\n" if n > 1 else ""))
+        write(d / "design.md", "# Clamp helper for mathx\n\n## Context\n\nCallers hand-roll `max(lo, min(hi, x))`.\n\n"
+              "## Design\n\n`clamp(lo, hi, x)`: below `lo` gives `lo`, above `hi` gives `hi`, else `x`.\n\n"
+              "## Alternatives considered\n\n- `max(lo, min(hi, x))`: order of bounds is implicit.\n\n"
+              "## Testing\n\nUnit tests for each branch, compared against the reference definition.\n"
+              + (f"\n## Revision note\n\n{self.counters.get('design:' + self.run_id)}\n" if n > 1 else ""))
         return "design written: R1, R2, A1, A2, D1"
 
     def do_verify(self) -> str:

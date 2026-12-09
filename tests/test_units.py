@@ -215,22 +215,24 @@ class ReviewTest(FactoryCase):
                                  "alternatives": ["regex"]}],
                   "components": [{"name": "Parser", "files": ["parse.py"], "responsibility": "parsing"}]}
         plan = {"evidence": [{"id": "E1", "kind": "unit", "title": "parses", "validates": ["R1", "A1"],
-                              "command": ["python", "tests/t.py"], "files": ["tests/t.py"]}]}
+                              "command": ["python", "tests/t.py"], "files": ["tests/t.py"]},
+                             {"id": "E2", "kind": "static", "title": "one handler", "validates": ["D1"],
+                              "command": ["python", "check.py"]}]}
         write_json(docs.path(pk.DESIGN_FILE), design)
         write_json(docs.path(pk.PLAN_FILE), plan)
         write_text(docs.path(vf.DESIGN_MD), "# Design\n\n```mermaid\nflowchart LR\n  A --> B\n```\n")
-        results = {"E1": {"passed": True}}
+        results = {"E1": {"passed": True}, "E2": {"passed": True}}
         status = pk.evaluate(design, plan, {}, results, True)
-        body = vf.review(docs, {"lean": {"ok": True}}, status, results, {"E1": "fails"}, diff=diff)
+        body = vf.review(docs, {"lean": {"ok": True}}, status, results, {"E1": "fails", "E2": "fails"}, diff=diff)
         return body.split("<details>")[0]
 
     def test_small_fix_shows_before_and_after_only(self):
         text = self.visible("fix", [{"case": "`parse('1,')`", "before": "`IndexError`", "after": "`[1]`"}],
                             [("parse.py", 5, 1), ("tests/t.py", 20, 0)])
         for needle in ("**🐛 Fix** · 2 files, +25 −1", "| Case | Before | After |", "| `parse('1,')` | `IndexError` | `[1]` |",
-                       "1/1 checks pass · 1 reproduced the bug before this change", "- **split on commas** — simplest"):
+                       "2/2 checks pass · 1 reproduced the bug before this change", "- **split on commas** — simplest"):
             self.assertIn(needle, text)
-        for absent in ("Where to look", "What is guaranteed", "mermaid", "Instead of"):
+        for absent in ("Where to look", "What is guaranteed", "mermaid", "Instead of", "Needs your judgement"):
             self.assertNotIn(absent, text)
 
     def test_large_feature_adds_diagram_guarantees_and_reading_order(self):

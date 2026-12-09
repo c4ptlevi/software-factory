@@ -1,11 +1,13 @@
 ---
 name: design-doc
-description: Write a verifiable design (design.md + design.json) that states requirements, assumptions and decisions explicitly with ids R*/A*/D*, so they can later be proved in Lean or tested. Use when planning a change, writing or revising design.md/design.json, re-planning after failed validation, or when a design check reports missing assumptions, decisions or rationale.
+description: Write a design as two files - design.md, a normal engineering design doc sized to the work (problem, design, alternatives, risks, testing), and design.json, the verifiable contract with requirements, assumptions and decisions (ids R*/A*/D*) that are later proved in Lean or tested. Use when planning a change, writing or revising design.md/design.json, re-planning after failed validation, or when a design check reports missing assumptions, decisions or rationale.
 ---
-# Design doc with explicit assumptions and decisions
+# Design doc + verifiable contract
 
-Everything later is held to this document: the Lean spec proves `assumptions + decisions ⟹ requirements`, the
-evidence plan tests every assumption/decision, and the PR shows which ones held.
+Two audiences, two files. **design.md** is the design doc engineers review: plain language about the codebase, no
+ids, no formal-methods vocabulary. **design.json** is the contract everything later is held to: the Lean spec proves
+`assumptions + decisions ⟹ requirements`, the evidence plan tests every assumption/decision, and the PR shows which
+ones held.
 
 ## Steps
 
@@ -18,7 +20,26 @@ evidence plan tests every assumption/decision, and the PR shows which ones held.
 4. One decision per real choice: choice, alternatives actually considered, rationale, `depends_on` (A ids),
    `satisfies` (R ids). If you could not name an alternative, it is not a decision.
 5. Pin `interfaces` (exact module/function signatures, endpoints, CLI flags) so tests can be written before code.
-6. Write design.md with the same ids, then validate design.json parses.
+6. Write design.md (below), then validate design.json parses.
+
+## design.md: the engineering doc
+
+Sections and length follow the kind and size of the work; drop a section that would say nothing.
+
+| Work | Sections |
+|---|---|
+| small fix (≤ 25 lines) | Problem (symptom, root cause, where) · Fix · Alternatives considered · Testing |
+| feature / refactor in one function or module (≤ 40) | Context · Design · Alternatives considered · Testing |
+| feature / refactor across modules (≤ 80) | Context · Goals / Non-goals · Design (API, behaviour, edge cases, errors) · Alternatives considered · Compatibility and risks · Testing |
+| perf | + Measurements (method, baseline, target) |
+| large (≤ 150) | + Mermaid diagram of the new flow · Rollout / migration · Open questions |
+| docs / chore (≤ 15) | What and why |
+
+- Real names (files, functions, flags) and short snippets; each alternative with the reason it lost.
+- The edge cases a reviewer would ask about; exhaustive corners (Unicode classes, type quirks) stay in design.json.
+- Testing = the strategy in plain words (which behaviours, which level); the verifier turns it into checks.
+- Good: "`rle_decode([5])` raises `TypeError` because items are unpacked in the loop header, before validation."
+  Bad: "D1 normalizes unpacking (A4); R1 is proved over the item model."
 
 ## Assumption checklist (find the hidden ones)
 
@@ -54,6 +75,7 @@ proof about the model to the real code, and the differential/property tests chec
   ],
   "interfaces": [{"name": "shortener.Shortener.shorten", "signature": "shorten(url: str, client: str = 'anon') -> str", "notes": "raises shortener.RateLimited"}],
   "components": [{"name": "limiter", "files": ["shortener.py"], "responsibility": "window counting"}],
+  "model": "State: count per (client, window). step(limit, count) accepts iff count < limit. Prove: accepted calls per window <= limit (R1); a new window starts at 0 (R2).",
   "risks": ["memory grows with distinct clients (out of scope: eviction)"],
   "out_of_scope": ["distributed rate limiting"]
 }
@@ -64,5 +86,5 @@ proof about the model to the real code, and the differential/property tests chec
 - Requirements that restate the implementation ("use a dict") are decisions, not requirements.
 - "Works correctly" is not checkable: give numbers and an acceptance example.
 - Environment assumptions are checked **before** coding; if one is false the run re-plans, so only claim what holds.
-- On re-plan: keep ids stable for unchanged items, add new ids for new ones, and say what changed and why.
-- Use the same ids in design.md headings/tables; reviewers navigate by them.
+- On re-plan: keep ids stable for unchanged items, add new ids for new ones, and say in design.md what changed and why.
+- Ids, "model", "axiom", "theorem" in design.md: they belong in design.json; reviewers read design.md as a normal doc.

@@ -1,7 +1,8 @@
 # Brief: verifier — formal verification + validation plan
 
 Run `$run_id`, revision $revision, re-plan $replan. You are the **verifier**. The architect's design is final for
-this round: `$design_md` and `$design_json` (read-only for you). Your job is to make the design **provable and
+this round: `$design_md` (the engineering design doc) and `$design_json` (the contract: ids, and in `model` a sketch
+of what to model in Lean); both are read-only for you. Your job is to make the design **provable and
 checkable before any implementation exists**:
 
 1. a **Lean 4 specification** that kernel-checks the design argument: *assumptions + decisions ⟹ requirements*;

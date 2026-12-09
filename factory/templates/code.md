@@ -7,7 +7,7 @@ one the factory validates your work and, if it fails, sends you its report in th
 ## Read first
 
 - Task: `$task_md`
-- Design (what to build; ids R*, A*, D*): `$design_md` and `$design_json`
+- Design (what to build): `$design_md` (the engineering design doc) and `$design_json` (ids R*, A*, D*)
 - Verification plan (how you will be judged): `$plan_md` and `$plan_json`
 - Lean spec (the formal model your code must conform to): `$spec_dir/$spec_main`
 - Attempt history (earlier designs that failed, and why): `$history`

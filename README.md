@@ -9,7 +9,8 @@ what the code does not show) into a small Obsidian lessons file and graded, self
  task (prompt | .txt/.md | issue | PR comments)
    │
    ▼
- design ─────────► design.md + design.json   R* requirements · A* assumptions · D* decisions
+ design ─────────► design.md                 engineering design doc, sections sized to the work
+   │               design.json               R* requirements · A* assumptions · D* decisions
    │                                          (choice, alternatives, rationale, depends_on, satisfies)
    ▼
  verify ─────────► spec/Spec.lean            decisions = defs · code = opaque · assumptions = axioms
