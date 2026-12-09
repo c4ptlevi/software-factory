@@ -1,0 +1,110 @@
+{
+  "home": null,
+  "env": {},
+  "path_prepend": [],
+  "copilot": {
+    "command": "copilot",
+    "model": null,
+    "reasoning_effort": null,
+    "allow_all_tools": true,
+    "allow_all_paths": false,
+    "extra_args": ["--no-ask-user", "--no-color"],
+    "deny_tools": [
+      "shell(git push)",
+      "shell(git commit)",
+      "shell(git reset)",
+      "shell(git rebase)",
+      "shell(git checkout)",
+      "shell(git switch)",
+      "shell(gh pr)",
+      "shell(gh release)",
+      "shell(gh repo)"
+    ],
+    "phase_timeout_min": 60,
+    "max_ai_credits_per_phase": null,
+    "echo": true
+  },
+  "github": {
+    "command": "gh"
+  },
+  "phases": {
+    "design":    {"agent": "factory-architect",     "model": null, "reasoning_effort": null},
+    "verify":    {"agent": "factory-verifier",      "model": null, "reasoning_effort": null},
+    "code":      {"agent": "factory-coder",         "model": null, "reasoning_effort": null},
+    "review":    {"agent": "factory-reviewer",      "model": null, "reasoning_effort": null, "enabled": false},
+    "respond":   {"agent": "factory-responder",     "model": null, "reasoning_effort": null},
+    "librarian": {"agent": "factory-librarian",     "model": null, "reasoning_effort": null},
+    "curate":    {"agent": "factory-skill-curator", "model": null, "reasoning_effort": null},
+    "judge":     {"agent": null,                    "model": null, "reasoning_effort": null}
+  },
+  "loop": {
+    "max_code_iterations": 3,
+    "max_replans": 2,
+    "max_plan_fixes": 2
+  },
+  "validation": {
+    "default_timeout_sec": 600,
+    "require_non_vacuous": true,
+    "allow_manual_evidence": false,
+    "allow_trusted_assumptions": true,
+    "require_theorem_for": ["must"],
+    "replan_on_falsified_assumption": true,
+    "output_tail_chars": 3000,
+    "env": {}
+  },
+  "lean": {
+    "lean": null,
+    "lake": null,
+    "toolchain": null,
+    "timeout_sec": 900,
+    "allow_native_decide": false,
+    "extra_axioms": []
+  },
+  "publish": {
+    "enabled": true,
+    "remote": "origin",
+    "base": null,
+    "branch_prefix": "factory/",
+    "draft": false,
+    "publish_on_failure": true,
+    "labels": []
+  },
+  "watch": {
+    "enabled": true,
+    "interval_sec": 120,
+    "timeout_hours": 24,
+    "max_rounds": 10,
+    "allowed_associations": ["OWNER", "MEMBER", "COLLABORATOR"],
+    "allow_pr_author": true,
+    "respond_to_bots": false
+  },
+  "memory": {
+    "retro_after_each_phase": true
+  },
+  "knowledge": {
+    "run_librarian": true
+  },
+  "skills": {
+    "auto_scan": true,
+    "auto_grade": true,
+    "auto_curate": true,
+    "min_evidence": 3,
+    "keep_threshold": 0.7,
+    "update_threshold": 0.45,
+    "low_trigger_rate": 0.5,
+    "stale_days": 60,
+    "merge_similarity": 0.55,
+    "co_usage_ratio": 0.8,
+    "min_co_uses": 3,
+    "weights": {
+      "helpful": 0.25,
+      "worked": 0.25,
+      "outcome": 0.25,
+      "eval": 0.25
+    },
+    "eval_judge_pass_score": 4,
+    "protect_seed": true,
+    "auto_eval": "generated",
+    "max_evals_per_run": 2
+  }
+}

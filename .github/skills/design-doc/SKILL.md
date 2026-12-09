@@ -1,0 +1,68 @@
+---
+name: design-doc
+description: Write a verifiable design (design.md + design.json) that states requirements, assumptions and decisions explicitly with ids R*/A*/D*, so they can later be proved in Lean or tested. Use when planning a change, writing or revising design.md/design.json, re-planning after failed validation, or when a design check reports missing assumptions, decisions or rationale.
+---
+# Design doc with explicit assumptions and decisions
+
+Everything later is held to this document: the Lean spec proves `assumptions + decisions ⟹ requirements`, the
+evidence plan tests every assumption/decision, and the PR shows which ones held.
+
+## Steps
+
+1. Read the task fully, then the code it touches, its tests and build files. Run the cheap existing tests once so
+   environment assumptions are facts, not guesses.
+2. Write requirements as **observable behaviour** with an acceptance example. `must` = will get a Lean theorem, so
+   phrase it as an invariant over a tiny model (bound, ordering, round-trip, idempotence, uniqueness, no lost update,
+   permission rule, state-machine safety). UI/IO behaviour that cannot be modelled → `should`, tested e2e/api/browser.
+3. Run the assumption checklist below; write each hit as an assumption with how to check it and what breaks if false.
+4. One decision per real choice: choice, alternatives actually considered, rationale, `depends_on` (A ids),
+   `satisfies` (R ids). If you could not name an alternative, it is not a decision.
+5. Pin `interfaces` (exact module/function signatures, endpoints, CLI flags) so tests can be written before code.
+6. Write design.md with the same ids, then validate design.json parses.
+
+## Assumption checklist (find the hidden ones)
+
+| Category | Ask |
+|---|---|
+| environment | Language/runtime version? OS (Windows paths, cmd.exe quoting, CRLF)? Tools on PATH? Ports free? Network allowed? Disk/temp location? Timezone/locale? |
+| domain | Are ids unique? Inputs valid/UTF-8/bounded? Ordering guaranteed? Clock monotonic? Single writer or concurrent? Who is the caller and what are they allowed to do? Limits (size, rate, count)? |
+| implementation | Which function will behave exactly like which model (`implX = modelX`)? Which existing behaviour stays unchanged (regression)? Which library behaviour do we rely on? |
+
+Every `must` requirement needs at least one **implementation** (conformance) assumption: it is the bridge from the
+proof about the model to the real code, and the differential/property tests check exactly that bridge.
+
+## Example design.json (compact)
+
+```json
+{
+  "title": "Add per-client rate limit to shorten()",
+  "summary": "shorten() accepts at most N requests per client in each fixed 60 s window; excess calls raise RateLimited. Existing behaviour is unchanged otherwise.",
+  "requirements": [
+    {"id": "R1", "text": "Within one window a client never gets more than N accepted shorten() calls", "priority": "must", "acceptance": "N=2: 3rd call in the same window raises RateLimited"},
+    {"id": "R2", "text": "A new window resets the client's count", "priority": "must", "acceptance": "call at t=0,1 then t=60 is accepted"},
+    {"id": "R3", "text": "Existing shorten/resolve round-trip keeps working", "priority": "should", "acceptance": "existing tests pass"}
+  ],
+  "assumptions": [
+    {"id": "A1", "statement": "Limiter.allow behaves like the model step(limit, count) on every call", "category": "implementation", "rationale": "single small function", "validation": "differential test vs Lean model", "if_false": "R1/R2 proofs do not transfer to the code"},
+    {"id": "A2", "statement": "The injected clock is monotonic and in whole seconds", "category": "domain", "rationale": "time.monotonic is used", "validation": "property test with a fake clock", "if_false": "windows could repeat; R2 breaks"},
+    {"id": "A3", "statement": "Single-process, single-threaded use", "category": "domain", "rationale": "library has no shared state today", "validation": "documented; no concurrency test", "if_false": "counts can be lost under threads"},
+    {"id": "A4", "statement": "Python >= 3.9 is available as `python`", "category": "environment", "rationale": "repo uses 3.9 syntax", "validation": "python --version at baseline", "if_false": "nothing runs"}
+  ],
+  "decisions": [
+    {"id": "D1", "title": "Fixed window", "choice": "count per (client, floor(t/60))", "alternatives": ["sliding log", "token bucket"], "rationale": "simplest model that meets R1; exact bound is easy to prove", "depends_on": ["A1", "A2"], "satisfies": ["R1", "R2"]},
+    {"id": "D2", "title": "Fail with exception", "choice": "raise RateLimited", "alternatives": ["return None", "block"], "rationale": "explicit, testable, no silent failure", "depends_on": ["A3"], "satisfies": ["R1", "R3"]}
+  ],
+  "interfaces": [{"name": "shortener.Shortener.shorten", "signature": "shorten(url: str, client: str = 'anon') -> str", "notes": "raises shortener.RateLimited"}],
+  "components": [{"name": "limiter", "files": ["shortener.py"], "responsibility": "window counting"}],
+  "risks": ["memory grows with distinct clients (out of scope: eviction)"],
+  "out_of_scope": ["distributed rate limiting"]
+}
+```
+
+## Pitfalls
+
+- Requirements that restate the implementation ("use a dict") are decisions, not requirements.
+- "Works correctly" is not checkable: give numbers and an acceptance example.
+- Environment assumptions are checked **before** coding; if one is false the run re-plans, so only claim what holds.
+- On re-plan: keep ids stable for unchanged items, add new ids for new ones, and say what changed and why.
+- Use the same ids in design.md headings/tables; reviewers navigate by them.

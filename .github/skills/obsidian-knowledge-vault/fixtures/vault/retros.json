@@ -1,0 +1,19 @@
+[
+  {
+    "run_id": "run-002",
+    "phase": "verify",
+    "learned": [
+      "Lean: after `unfold step`, `split` case-splits the pattern match instead of the if-then-else; `simp only [step]` fixes it (same issue as last time).",
+      "Python unittest prints 'Ran N tests' on stderr, so output regexes must look at combined output."
+    ],
+    "reusable": [
+      {"title": "Differential test against a ported Lean def", "when": "an implementation must conform to a Lean model",
+       "how": "port the def 1:1 to Python, compare with the real code on a seeded random sample, print 'agree on N cases'",
+       "skill_candidate": true}
+    ],
+    "undocumented": ["The repo's Makefile `test` target silently skips integration tests unless INTEGRATION=1 is set."],
+    "pitfalls": [
+      {"title": "Lean split after unfold", "fix": "use simp only [f] instead of unfold f before split"}
+    ]
+  }
+]

@@ -1,0 +1,6 @@
+home/
+factory.local.json
+__pycache__/
+*.py[cod]
+.lake/
+lake-packages/

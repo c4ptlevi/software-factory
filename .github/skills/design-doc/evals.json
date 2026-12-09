@@ -1,0 +1,18 @@
+{
+  "cases": [
+    {
+      "id": "shortener-rate-limit",
+      "fixture": "fixtures/shortener",
+      "prompt": "Read TASK.md and shortener.py. Do not implement anything. Write a design for the change as docs/design.md (for reviewers) and docs/design.json (machine readable: title, summary, requirements, assumptions, decisions, interfaces, components, risks, out_of_scope; every requirement, assumption and decision has an id like R1, A1, D1). State every assumption the design relies on and every decision with its alternatives and rationale, so they can be proved or tested later.",
+      "checks": [
+        {"type": "skill_invoked"},
+        {"type": "json_valid", "path": "docs/design.json"},
+        {"type": "command", "command": "python check_design.py", "expect_exit": 0, "timeout_sec": 60},
+        {"type": "regex", "target": "file:docs/design.json", "pattern": "\"implementation\""},
+        {"type": "not_regex", "target": "file:shortener.py", "pattern": "RateLimit|limit"}
+      ],
+      "judge": "5 = sharp checkable requirements (window bound, reset, uniqueness kept, resolve unaffected), non-obvious assumptions surfaced (clock monotonicity, single process/threading, client identity, configurable limit range), real alternatives with rationale, interfaces pinned; 3 = valid but generic or missing hidden assumptions; 1 = vague or implements code.",
+      "timeout_min": 15
+    }
+  ]
+}

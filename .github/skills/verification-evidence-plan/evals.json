@@ -1,0 +1,20 @@
+{
+  "cases": [
+    {
+      "id": "differential-clamp",
+      "fixture": "fixtures/clamp",
+      "prompt": "The file MODEL.md in this folder describes a Lean model of a clamp function and clamp.py contains the real implementation. Write tests/diff_clamp.py: a deterministic differential test that compares clamp.clamp with a faithful port of the Lean model over edge cases and at least 1000 generated inputs, prints a summary line containing the number of cases that agreed, and exits non-zero on the first mismatch. Also write plan_entry.json containing the evidence entry (id E1, kind, validates [A1], command as an argv list, expect_output_regex, expect_baseline fail, files) for a verification plan. Run the test.",
+      "checks": [
+        {"type": "skill_invoked"},
+        {"type": "file_exists", "path": "tests/diff_clamp.py"},
+        {"type": "command", "command": "python tests/diff_clamp.py", "expect_exit": 0, "timeout_sec": 120},
+        {"type": "command", "command": "python mutate_and_run.py", "expect_exit": 0, "timeout_sec": 120},
+        {"type": "json_valid", "path": "plan_entry.json"},
+        {"type": "regex", "target": "file:plan_entry.json", "pattern": "differential"},
+        {"type": "regex", "target": "file:plan_entry.json", "pattern": "expect_output_regex"}
+      ],
+      "judge": "5 = faithful 1:1 port of the model, fixed seed, edge cases (lo>hi, equal bounds, negatives), clear summary line, and a plan entry with kind differential, argv command, a regex matching the summary and the test file listed; 3 = works but weak inputs or missing regex; 1 = compares the model with itself or does not run.",
+      "timeout_min": 20
+    }
+  ]
+}
