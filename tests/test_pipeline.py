@@ -61,11 +61,14 @@ class PipelineTest(FactoryCase):
         return [(a["phase"], a["attempt"], a["resumed"]) for a in f.state["attempts"]]
 
     def test_happy_path_validates_proves_and_learns(self):
-        f = self.factory()
+        f = self.factory(copilot={"echo": True})
         state = f.run()
         self.assertEqual(state["status"], "validated", state.get("failure_reason"))
         self.assertEqual(state["stage"], "done")
         rid, d = f.run_id, f.docs
+        design_log = (f.run_dir / "logs" / "design-r0p0.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"apply_patch"', design_log)
+        self.assertNotIn("tool_call_delta", design_log, "streaming deltas are not logged")
 
         proof = read_json(d.path(vf.PROOF_JSON))
         self.assertEqual(proof["verdict"], "pass")

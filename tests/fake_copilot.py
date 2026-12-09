@@ -377,6 +377,10 @@ class Fake:
                 self.invoke(s)
         handler = getattr(self, f"do_{role}", None)
         message = handler() if handler else f"{role}: nothing to do"
+        # Shapes the real CLI emits: streaming deltas, and custom tools whose arguments are raw text, not a dict.
+        self.emit("assistant.tool_call_delta", {"toolName": "apply_patch", "inputDelta": " Patch"}, ephemeral=True)
+        self.emit("tool.execution_start", {"toolName": "apply_patch", "arguments":
+                                           "*** Begin Patch\n*** Add File: notes.txt\n+x\n*** End Patch\n"})
         self.emit("assistant.message", {"content": message, "phase": "final_answer"})
         code = int(self.scenario.get("exit_codes", {}).get(role, 0))
         self.emit("result", exitCode=code, sessionId=self.session)

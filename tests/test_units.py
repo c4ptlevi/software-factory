@@ -1,15 +1,17 @@
 """Fast tests (no Lean): event parsing, design check, skills ledger/scan/grade/curate/evals, PR body budget."""
 from __future__ import annotations
 
+import io
 import json
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 from support import FactoryCase, git
 from factory import skills
 from factory import proofkit as pk
 from factory import verification as vf
-from factory.copilot import CopilotRunner, parse_events
+from factory.copilot import CopilotRunner, _echo_event, _is_delta, parse_events
 from factory.orchestrator import BODY_LIMIT, check_design
 from factory.util import write_json, write_text
 
@@ -40,6 +42,18 @@ class ParseEventsTest(unittest.TestCase):
         self.assertEqual(info["tools"], {"skill": 1, "powershell": 1})
         self.assertEqual(info["final"], "final words")
         self.assertEqual(info["exit_code"], 3)
+
+    def test_custom_tool_with_text_arguments_is_echoed_not_fatal(self):
+        line = ev("tool.execution_start", {"toolName": "apply_patch",
+                                           "arguments": "*** Begin Patch\n*** Add File: docs/a.md\n+x\n*** End Patch"})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            _echo_event(line)
+        self.assertEqual(out.getvalue().strip(), "> apply_patch: docs/a.md")
+        self.assertEqual(parse_events([line, ev("tool.execution_start", {"toolName": "skill", "arguments": "x"})])
+                         ["tools"], {"apply_patch": 1, "skill": 1})
+        self.assertTrue(_is_delta('{"type":"assistant.tool_call_delta","data":{}}'))
+        self.assertFalse(_is_delta('{"type":"assistant.message","data":{}}'))
 
 
 class RepairGitEnvTest(unittest.TestCase):

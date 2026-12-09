@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -75,7 +76,8 @@ def parse_events(lines: Iterable[str]) -> dict[str, Any]:
             tool = data.get("toolName") or "?"
             info["tools"][tool] = info["tools"].get(tool, 0) + 1
             if tool == "skill":
-                name = (data.get("arguments") or {}).get("skill")
+                args = data.get("arguments")
+                name = args.get("skill") if isinstance(args, dict) else None
                 if name:
                     info["skills_invoked"].append({
                         "name": name, "path": None, "source": "tool-call", "via": "tool.skill",
@@ -215,13 +217,21 @@ class CopilotRunner:
 
         def pump() -> None:
             assert proc.stdout is not None
+            show = echo
             with log_path.open("w", encoding="utf-8") as fh:
                 for line in proc.stdout:
+                    # Keep draining no matter what: a reader that stops makes copilot block on a full pipe forever.
+                    if _is_delta(line):
+                        continue
                     fh.write(line)
                     fh.flush()
                     lines.append(line)
-                    if echo:
-                        _echo_event(line)
+                    if show:
+                        try:
+                            _echo_event(line)
+                        except Exception as exc:  # noqa: BLE001
+                            show = False
+                            log(f"(echo disabled: {exc!r})")
 
         reader = threading.Thread(target=pump, daemon=True)
         reader.start()
@@ -248,6 +258,26 @@ class CopilotRunner:
         )
 
 
+_DELTA_RX = re.compile(r'^\{"type":\s*"[\w.]+_delta"')
+_PATCH_FILE_RX = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
+
+
+def _is_delta(line: str) -> bool:
+    """Streaming token deltas (thousands per phase) carry nothing the factory uses."""
+    return bool(_DELTA_RX.match(line))
+
+
+def _tool_hint(args: Any) -> str:
+    if isinstance(args, dict):
+        hint = args.get("path") or args.get("command") or args.get("skill") or args.get("pattern") or ""
+    elif isinstance(args, str):  # custom tools (apply_patch) send raw text
+        files = _PATCH_FILE_RX.findall(args)
+        hint = ", ".join(f.strip() for f in files) if files else args
+    else:
+        hint = ""
+    return str(hint).replace("\n", " ")[:100]
+
+
 def _echo_event(line: str) -> None:
     line = line.strip()
     if not line.startswith("{"):
@@ -261,10 +291,7 @@ def _echo_event(line: str) -> None:
     etype = ev.get("type")
     data = ev.get("data") or {}
     if etype == "tool.execution_start":
-        args = data.get("arguments") or {}
-        hint = args.get("path") or args.get("command") or args.get("skill") or args.get("pattern") or ""
-        hint = str(hint).replace("\n", " ")[:100]
-        print(f"    > {data.get('toolName')}: {hint}", flush=True)
+        print(f"    > {data.get('toolName')}: {_tool_hint(data.get('arguments'))}", flush=True)
     elif etype in SKILL_EVENT_TYPES:
         print(f"    * skill loaded: {data.get('name')}", flush=True)
     elif etype == "assistant.message":
