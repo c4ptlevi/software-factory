@@ -1,7 +1,8 @@
-# Brief: coder — implementation (iteration $iteration of $max_iterations)
+# Brief: coder — implementation
 
 Run `$run_id`, revision $revision, re-plan $replan. You are the **coder**. Implement the design so that the frozen
-verification plan passes. Nobody can answer questions: decide and proceed.
+verification plan passes. Nobody can answer questions: decide and proceed. You have $code_tries attempts: after each
+one the factory validates your work and, if it fails, sends you its report in this same session.
 
 ## Read first
 
@@ -9,16 +10,16 @@ verification plan passes. Nobody can answer questions: decide and proceed.
 - Design (what to build; ids R*, A*, D*): `$design_md` and `$design_json`
 - Verification plan (how you will be judged): `$plan_md` and `$plan_json`
 - Lean spec (the formal model your code must conform to): `$spec_dir/$spec_main`
-- Previous failure report, if any: `$failure_report`
-- Attempt history: `$history`
+- Attempt history (earlier designs that failed, and why): `$history`
+
+## Lessons from earlier runs
+
+$lessons
 
 ## Frozen files (read-only)
 
-These are hash-locked; any change is reverted by the factory before validation and wastes an iteration:
-
-$locked_files
-
-Everything under `$docs_rel/` is read-only for you as well.
+Everything under `$docs_rel/` and every file listed under `files` in `$lock_json` is hash-locked; any change is
+reverted by the factory before validation and wastes an attempt.
 
 ## Rules
 

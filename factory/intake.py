@@ -23,15 +23,10 @@ def feedback_key(c: dict) -> str:
 
 
 def is_allowed(c: dict, wcfg: dict, me: str, pr_author: str) -> bool:
-    if MARKER in (c.get("body") or ""):
-        return False
-    if c.get("author_type") == "Bot" and not wcfg.get("respond_to_bots", False):
-        return False
-    if c.get("author") and c.get("author") == me:
-        return True
-    if wcfg.get("allow_pr_author", True) and c.get("author") == pr_author:
-        return True
-    return c.get("association") in set(wcfg.get("allowed_associations") or [])
+    """Feedback the factory acts on: not its own posts, no bots unless enabled; me, the PR author or a trusted role."""
+    trusted = {me, pr_author if wcfg["allow_pr_author"] else me}
+    return (MARKER not in c["body"] and (c["author_type"] != "Bot" or wcfg["respond_to_bots"])
+            and (c["author"] in trusted or c["association"] in wcfg["allowed_associations"]))
 
 
 def format_feedback(items: list[dict]) -> str:
@@ -59,10 +54,10 @@ def from_file(path: str) -> Task:
 def pr_info(gh: GitHub, slug: str, number: int) -> dict:
     pr = gh.pr(slug, number)
     head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name") or slug
-    return {"slug": slug, "number": number, "url": pr.get("html_url"), "head": pr["head"]["ref"],
-            "base": pr["base"]["ref"], "author": (pr.get("user") or {}).get("login", ""),
-            "head_repo": head_repo, "cross_repo": head_repo != slug, "title": pr.get("title", ""),
-            "body": pr.get("body") or "", "created_by_factory": False}
+    # The factory's PR stacks on this one: on its head branch, or on its base when the head lives in a fork.
+    return {"slug": slug, "number": number, "url": pr.get("html_url"), "title": pr.get("title", ""),
+            "body": pr.get("body") or "", "author": (pr.get("user") or {}).get("login", ""),
+            "stack_base": pr["head"]["ref"] if head_repo == slug else pr["base"]["ref"]}
 
 
 def from_pr(gh: GitHub, ref: str, wcfg: dict) -> Task:
@@ -77,7 +72,8 @@ def from_pr(gh: GitHub, ref: str, wcfg: dict) -> Task:
         parts += ["## Review feedback to address", "", format_feedback(feedback)]
     else:
         parts += ["_No review comments yet: treat the PR description as the task._"]
-    return Task(f"PR #{number}: {info['title']}"[:72], "\n".join(parts), {"type": "pr", "ref": ref, "url": info["url"]},
+    return Task(f"PR #{number}: {info['title']}"[:72], "\n".join(parts),
+                {"type": "pr", "ref": ref, "url": info["url"], "slug": slug, "number": number},
                 pr=info, feedback_ids=[feedback_key(c) for c in everything])
 
 

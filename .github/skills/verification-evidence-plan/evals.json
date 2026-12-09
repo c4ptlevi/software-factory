@@ -13,7 +13,6 @@
         {"type": "regex", "target": "file:plan_entry.json", "pattern": "differential"},
         {"type": "regex", "target": "file:plan_entry.json", "pattern": "expect_output_regex"}
       ],
-      "judge": "5 = faithful 1:1 port of the model, fixed seed, edge cases (lo>hi, equal bounds, negatives), clear summary line, and a plan entry with kind differential, argv command, a regex matching the summary and the test file listed; 3 = works but weak inputs or missing regex; 1 = compares the model with itself or does not run.",
       "timeout_min": 20
     }
   ]

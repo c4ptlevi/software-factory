@@ -8,7 +8,6 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .config import get
 from .util import run_cmd
 
 MARKER = "<!-- software-factory -->"
@@ -22,7 +21,7 @@ class GitHubError(RuntimeError):
 
 class GitHub:
     def __init__(self, cfg: dict, cwd: Path, tmp_dir: Path | None = None):
-        cmd = get(cfg, "github.command", "gh")
+        cmd = cfg["github"]["command"]
         self.argv = list(cmd) if isinstance(cmd, list) else [cmd]
         self.argv[0] = shutil.which(self.argv[0]) or self.argv[0]
         self.cwd = cwd
@@ -117,17 +116,8 @@ class GitHub:
         return self.api(f"repos/{slug}/pulls", "POST",
                         {"title": title, "head": head, "base": base, "body": body, "draft": draft})
 
-    def update_pr(self, slug: str, number: int, body: str | None = None, title: str | None = None) -> dict:
-        fields: dict[str, Any] = {}
-        if body is not None:
-            fields["body"] = body
-        if title is not None:
-            fields["title"] = title
-        return self.api(f"repos/{slug}/pulls/{number}", "PATCH", fields)
-
-    def add_labels(self, slug: str, number: int, labels: list[str]) -> None:
-        for label in labels:
-            self.api(f"repos/{slug}/issues/{number}/labels", "POST", {"labels[]": label})
+    def update_pr(self, slug: str, number: int, title: str, body: str) -> dict:
+        return self.api(f"repos/{slug}/pulls/{number}", "PATCH", {"title": title, "body": body})
 
     def comment(self, slug: str, number: int, body: str) -> dict:
         return self.api(f"repos/{slug}/issues/{number}/comments", "POST", {"body": _mark(body)})

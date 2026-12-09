@@ -1,14 +1,20 @@
 {
   "cases": [
     {
-      "id": "retro-to-vault-dedupe",
+      "id": "retro-to-lessons",
       "fixture": "fixtures/vault",
-      "prompt": "The folder vault/ is an Obsidian vault and retros.json holds the retrospective of run run-002. Turn every learning, reusable item, pitfall and undocumented item of the retrospective into atomic notes in the vault (folders Learnings, Patterns, Pitfalls, Gaps) with YAML front matter (type, tags, sources, updated, confidence) and wikilinks, without duplicating notes that already exist, and keep 00 Index.md up to date.",
+      "prompt": "vault/ is an Obsidian vault. vault/Lessons.md is read by every future agent and must stay at most 700 characters. retros.json holds the lessons the agents of run run-002 proposed. Update vault/Lessons.md with the ones worth keeping, without duplicates.",
       "checks": [
-        {"type": "skill_invoked"},
-        {"type": "command", "command": "python check_vault.py", "expect_exit": 0, "timeout_sec": 60}
+        {
+          "type": "skill_invoked"
+        },
+        {
+          "type": "command",
+          "command": "python check_vault.py",
+          "expect_exit": 0,
+          "timeout_sec": 60
+        }
       ],
-      "judge": "5 = atomic notes with specific titles, existing pitfall updated (not duplicated) with higher confidence, run linked, index updated, short 'use X when Y' wording with examples; 3 = complete but verbose or weakly linked; 1 = duplicates or missing items.",
       "timeout_min": 15
     }
   ]

@@ -2,7 +2,6 @@
   "home": null,
   "env": {},
   "path_prepend": [],
-  "pipeline": ["design", "verify", "code", "publish", "watch", "wrapup"],
   "copilot": {
     "command": "copilot",
     "model": null,
@@ -34,43 +33,30 @@
     "code":      {"agent": "factory-coder",         "model": null, "reasoning_effort": null},
     "respond":   {"agent": "factory-responder",     "model": null, "reasoning_effort": null},
     "librarian": {"agent": "factory-librarian",     "model": null, "reasoning_effort": null},
-    "curate":    {"agent": "factory-skill-curator", "model": null, "reasoning_effort": null},
-    "judge":     {"agent": null,                    "model": null, "reasoning_effort": null}
+    "curate":    {"agent": "factory-skill-curator", "model": null, "reasoning_effort": null}
   },
   "loop": {
-    "max_code_iterations": 3,
-    "max_replans": 2,
-    "max_plan_fixes": 2
+    "tries": {"design": 3, "verify": 3, "code": 3},
+    "max_replans": 2
   },
   "validation": {
     "default_timeout_sec": 600,
-    "require_non_vacuous": true,
-    "allow_manual_evidence": false,
     "allow_trusted_assumptions": true,
     "require_theorem_for": ["must"],
-    "replan_on_falsified_assumption": true,
     "output_tail_chars": 3000,
     "env": {}
   },
   "lean": {
     "lean": null,
-    "lake": null,
-    "toolchain": null,
-    "timeout_sec": 900,
-    "allow_native_decide": false,
-    "extra_axioms": []
+    "timeout_sec": 900
   },
   "publish": {
-    "enabled": true,
     "remote": "origin",
     "base": null,
     "branch_prefix": "factory/",
-    "draft": false,
-    "publish_on_failure": true,
-    "labels": []
+    "draft": false
   },
   "watch": {
-    "enabled": true,
     "interval_sec": 120,
     "timeout_hours": 24,
     "max_rounds": 10,
@@ -78,23 +64,10 @@
     "allow_pr_author": true,
     "respond_to_bots": false
   },
-  "memory": {
-    "retro_after_each_phase": true
-  },
-  "knowledge": {
-    "run_librarian": true
-  },
   "skills": {
-    "auto_scan": true,
-    "auto_grade": true,
-    "auto_curate": true,
     "min_evidence": 3,
     "keep_threshold": 0.7,
     "update_threshold": 0.45,
-    "eval_judge_pass_score": 4,
-    "eval_ab": false,
-    "protect_seed": true,
-    "auto_eval": "generated",
     "max_evals_per_run": 2
   }
 }

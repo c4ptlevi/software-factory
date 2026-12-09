@@ -60,15 +60,18 @@ class Git:
             args += ["--", *paths]
         return self.run(*args)
 
+    def numstat(self, base: str, head: str, exclude: str) -> list[tuple[str, int, int]]:
+        """[(path, added, deleted)] between two commits, without `exclude` (binary files count 0)."""
+        out = self.run("diff", "--numstat", base, head, "--", ".", f":(exclude){exclude}")
+        rows = [line.split("\t", 2) for line in out.splitlines() if line.strip()]
+        return [(p, int(a) if a.isdigit() else 0, int(d) if d.isdigit() else 0) for a, d, p in rows]
+
     def is_ancestor(self, a: str, b: str) -> bool:
         return self.ok("merge-base", "--is-ancestor", a, b)
 
     # ------------------------------------------------------------- mutations
-    def worktree_add(self, path: Path, branch: str, start: str, create: bool = True) -> None:
-        if create:
-            self.run("worktree", "add", "-B", branch, str(path), start)
-        else:
-            self.run("worktree", "add", str(path), branch)
+    def worktree_add(self, path: Path, start: str) -> None:
+        self.run("worktree", "add", "--detach", str(path), start)
 
     def worktree_remove(self, path: Path) -> None:
         self.run("worktree", "remove", "--force", str(path), check=False)
@@ -76,23 +79,34 @@ class Git:
     def fetch(self, remote: str, ref: str) -> None:
         self.run("fetch", remote, ref)
 
-    def commit_all(self, message: str, trailer: bool = True) -> str | None:
+    def _commit(self, args: list[str], message: str) -> str:
+        """`git <args> -m message -m trailer`; repos without an identity get commits by the factory."""
+        for ident in ([], ["-c", "user.name=software-factory", "-c", "user.email=factory@localhost"]):
+            res = run_cmd(["git", *ident, *args, "-m", message, "-m", TRAILER], cwd=self.cwd)
+            if res.code == 0:
+                return res.out.strip()
+        raise GitError(f"git {args[0]} failed: {res.err or res.out}")
+
+    def commit_all(self, message: str) -> str | None:
         if self.excludes_file:
             self.run("-c", f"core.excludesFile={Path(self.excludes_file).as_posix()}", "add", "-A")
         else:
             self.run("add", "-A")
         if self.run("diff", "--cached", "--name-only") == "":
             return None
-        full = message + (f"\n\n{TRAILER}\n" if trailer else "\n")
-        res = run_cmd(["git", "commit", "-q", "-F", "-"], cwd=self.cwd, input_text=full)
-        if res.code != 0:
-            # Repos without an identity still get commits, attributed to the factory.
-            res = run_cmd(
-                ["git", "-c", "user.name=software-factory", "-c", "user.email=factory@localhost",
-                 "commit", "-q", "-F", "-"], cwd=self.cwd, input_text=full)
-            if res.code != 0:
-                raise GitError(f"git commit failed: {res.err or res.out}")
+        self._commit(["commit", "-q"], message)
         return self.head()
+
+    def commit_tree(self, src: str, parent: str, message: str, drop: str) -> str:
+        """A commit on `parent` with `src`'s tree minus its top-level entry `drop`; `parent` if nothing changes."""
+        entries = [e for e in self.run("ls-tree", "-z", src).split("\0") if e and e.split("\t", 1)[1] != drop]
+        res = run_cmd(["git", "mktree", "-z"], cwd=self.cwd, input_text="\0".join(entries) + "\0")
+        if res.code != 0:
+            raise GitError(f"git mktree failed: {res.err}")
+        tree = res.out.strip()
+        if tree == self.run("rev-parse", f"{parent}^{{tree}}"):
+            return parent
+        return self._commit(["commit-tree", tree, "-p", parent], message)
 
     def reset_hard(self, sha: str) -> None:
         self.run("reset", "--hard", sha)
@@ -107,5 +121,8 @@ class Git:
         if files:
             self.run("checkout", sha, "--", *files)
 
+    def set_branch(self, branch: str, sha: str) -> None:
+        self.run("update-ref", f"refs/heads/{branch}", sha)
+
     def push(self, remote: str, branch: str) -> None:
-        self.run("push", "-u", remote, f"HEAD:refs/heads/{branch}")
+        self.run("push", "-u", remote, f"refs/heads/{branch}:refs/heads/{branch}")

@@ -1,4 +1,4 @@
-"""Fast tests (no Lean): event parsing, design check, skills ledger/scan/grade/curate/evals, PR body budget."""
+"""Fast tests (no Lean): event parsing, design rules, skills ledger/scan/grade/curate/evals, PR body budget."""
 from __future__ import annotations
 
 import io
@@ -6,15 +6,14 @@ import json
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
 
 from support import FactoryCase, git
-from factory import skills
 from factory import proofkit as pk
+from factory import skills
 from factory import verification as vf
 from factory.copilot import CopilotRunner, _echo_event, _is_delta, parse_events
-from factory.orchestrator import BODY_LIMIT, Factory, check_design, check_pipeline
-from factory.util import write_json, write_text
+from factory.orchestrator import BODY_LIMIT
+from factory.util import read_json, write_json, write_text
 
 
 def ev(etype: str, data: dict | None = None, **extra) -> str:
@@ -66,36 +65,23 @@ class RepairGitEnvTest(unittest.TestCase):
                                "GIT_CONFIG_KEY_1": "c.d", "GIT_CONFIG_VALUE_1": "x"})
 
 
-class CheckDesignTest(FactoryCase):
-    def docs(self, design: dict | None, md: bool = True) -> vf.Docs:
-        d = vf.Docs(self.tmp, "run-x")
-        if md:
-            write_text(d.path(vf.DESIGN_MD), "# design\n")
-        if design is not None:
-            write_json(d.path(vf.DESIGN_JSON), design)
-        return d
-
+class DesignErrorsTest(unittest.TestCase):
     def test_reports_every_structural_problem(self):
-        errors = check_design(self.docs({
+        text = "\n".join(pk.design_errors({
             "requirements": [{"id": "R1", "text": "x", "priority": "urgent"}, {"id": "R2"}],
             "assumptions": [{"id": "R1", "statement": "dup id", "category": "hope"}],
             "decisions": [{"id": "D1", "choice": "c"}],
-        }, md=False))
-        text = "\n".join(errors)
-        for needle in ("design.md is missing", "duplicate ids: R1", "R1: priority", "R2: requirement needs `text`",
-                       "category must be one of", "D1: decision needs `rationale`"):
+            "examples": [{"case": "f(1)"}],
+        }))
+        for needle in ("duplicate id R1", "R1: requirement needs `text` and priority", "R2: requirement needs `text`",
+                       "R1: assumption needs `statement` and category", "D1: decision needs `choice` and `rationale`",
+                       "design.json needs `kind`", "examples[0] needs `case` and `after`"):
             self.assertIn(needle, text)
 
-    def test_missing_assumptions_are_rejected(self):
-        errors = check_design(self.docs({"requirements": [{"id": "R1", "text": "x"}], "assumptions": [],
-                                         "decisions": [{"id": "D1", "choice": "c", "rationale": "r"}]}))
-        self.assertTrue(any("lists no assumptions" in e for e in errors))
-
-    def test_valid_design_passes(self):
-        self.assertEqual(check_design(self.docs({
-            "requirements": [{"id": "R1", "text": "x", "priority": "must"}],
-            "assumptions": [{"id": "A1", "statement": "s", "category": "implementation"}],
-            "decisions": [{"id": "D1", "choice": "c", "rationale": "r"}]})), [])
+    def test_a_design_without_assumptions_is_rejected(self):
+        self.assertEqual(pk.design_errors({"kind": "fix", "requirements": [{"id": "R1", "text": "x"}], "assumptions": [],
+                                           "decisions": [{"id": "D1", "choice": "c", "rationale": "r"}]}),
+                         ["design.json needs at least one assumption"])
 
 
 def make_skill(base: Path, name: str, description: str, body: str, evals: dict | None = None) -> Path:
@@ -114,6 +100,7 @@ class SkillsTest(FactoryCase):
         self.home = factory_home(self.config)
         self.ledger = skills.Ledger(self.home / "skills.db")
         self.addCleanup(self.ledger.close)
+        self.runner = CopilotRunner(self.config, self.home)
 
     def test_scan_indexes_interactive_sessions_once(self):
         events = self.copilot_home / "session-state" / "sess-1" / "events.jsonl"
@@ -136,22 +123,20 @@ class SkillsTest(FactoryCase):
         self.assertFalse((seed.dir / "meta.json").exists())
         self.assertTrue((self.home / "skills-meta" / "design-doc.json").exists())
 
-    def test_grades_drive_promote_merge_and_discard(self):
+    def test_phase_outcomes_grade_skills_and_curation_acts_on_the_grades(self):
         gen = self.home / "skills"
-        good_body = ("# Port model\n## Steps\n1. Port the Lean definition to Python.\n2. Compare implementation and "
-                     "port on thousands of random inputs.\n3. Print agree on N cases.\n")
-        make_skill(gen, "good-skill", "Compare code against a ported Lean model. Use when conformance needs evidence.",
-                   good_body)
-        make_skill(gen, "good-skill-copy", "Compare code against a ported Lean model. Use when conformance needs "
-                   "evidence.", good_body)
-        make_skill(gen, "weak-skill", "Configure webpack aliases for monorepos. Use when bundling breaks.",
-                   "# Webpack\nEdit webpack.config.js resolve.alias entries.\n")
+        desc = "Compare code against a ported Lean model. Use when conformance needs evidence."
+        body = "# Port model\n1. Port the Lean definition.\n2. Compare on random inputs.\n"
+        make_skill(gen, "good-skill", desc, body)
+        make_skill(gen, "good-skill-copy", desc, body)
+        make_skill(gen, "weak-skill", "Configure webpack aliases. Use when bundling breaks.", "# Webpack\n")
         for i in range(3):
             for name, ok in (("good-skill", True), ("weak-skill", False)):
                 sid = f"{name}-{i}"
-                self.ledger.record_usage(sid, name, run_id="r", phase="code")
+                self.ledger.add("skill_usage", {"ts": "2026-01-01T00:00:00Z", "session_id": sid, "run_id": "r",
+                                                "phase": "code", "skill": name, "origin": "factory"})
                 self.ledger.record_outcome(sid, "r", "code", f"i{i}", ok)
-                # Self-ratings are inflated on purpose: grading must follow the phase outcomes, not the agent.
+                # Self-ratings are inflated on purpose: grading follows the phase outcomes, not the agent.
                 self.ledger.record_feedback({"run_id": "r", "phase": "code", "attempt": f"i{i}", "session_id": sid,
                                              "skills_used": [{"name": name, "helpful": 5 if ok or i else 1,
                                                               "worked": ok or bool(i),
@@ -159,129 +144,103 @@ class SkillsTest(FactoryCase):
         cat = skills.catalog(self.home)
         skills.ensure_meta(cat)
         grades = {g.skill: g for g in skills.grade_all(self.ledger, cat, self.config["skills"])}
-        self.assertEqual(grades["good-skill"].recommendation, "promote")
-        self.assertEqual(grades["good-skill"].phase_success, 1.0)
-        self.assertEqual(grades["weak-skill"].recommendation, "discard")
-        self.assertEqual(grades["weak-skill"].phase_success, 0.0)
+        self.assertEqual((grades["good-skill"].phase_success, grades["good-skill"].recommendation), (1.0, "promote"))
+        self.assertEqual((grades["weak-skill"].phase_success, grades["weak-skill"].recommendation), (0.0, "discard"))
         self.assertGreater(grades["weak-skill"].rating, 0.6, "the agents liked it, but its phases all failed")
         self.assertEqual(grades["good-skill-copy"].recommendation, "observe")
         self.assertTrue(any("instructions were wrong" in n for n in grades["weak-skill"].notes))
 
-        runner = CopilotRunner(self.config, self.home)
-        actions = skills.curate(runner, self.ledger, cat, list(grades.values()), self.home, self.config, True,
+        actions = skills.curate(self.runner, self.ledger, cat, list(grades.values()), self.home, self.config,
                                 self.tmp / "curation")
-        by_skill = {a["skill"]: a for a in actions}
-        self.assertEqual({k: by_skill[k]["action"] for k in ("good-skill", "good-skill-copy", "weak-skill")},
-                         {"good-skill": "promote", "good-skill-copy": "merge", "weak-skill": "discard"})
-        self.assertEqual(by_skill["good-skill-copy"]["merge_with"], "good-skill", "the curator proposed the merge")
-        self.assertFalse((gen / "weak-skill").exists())
-        self.assertFalse((gen / "good-skill-copy").exists())
+        self.assertEqual({(a["skill"], a["action"]) for a in actions},
+                         {("good-skill", "promote"), ("weak-skill", "discard"), ("good-skill-copy", "merged-away")})
+        self.assertEqual(sorted(p.name for p in gen.iterdir()), ["good-skill"])
         self.assertTrue(any((self.home / "skills-archive" / "weak-skill").iterdir()))
-        meta = json.loads((gen / "good-skill" / "meta.json").read_text(encoding="utf-8"))
-        self.assertEqual(meta["status"], "active")
-        self.assertEqual([h["action"] for h in meta["history"]], ["promote", "merge"])
-        self.assertIn("factory-skill-curator", [c["agent"] for c in self.calls()])
+        self.assertEqual(read_json(gen / "good-skill" / "meta.json")["status"], "active")
+        curator_calls = [c for c in self.calls() if c["agent"] == "factory-skill-curator"]
+        self.assertEqual(len(curator_calls), 1)
 
-        def overlap_reviews():
-            return sum("curate-merges.md" in c["prompt"] for c in self.calls())
         cat = skills.catalog(self.home)
-        grades = skills.grade_all(self.ledger, cat, self.config["skills"])
-        before = overlap_reviews()
-        for _ in range(2):
-            self.assertEqual(skills.propose_merges(runner, cat, grades, self.home, self.config, True,
-                                                   self.tmp / "curation"), [])
-        self.assertEqual(overlap_reviews(), before + 1, "an unchanged catalog is not reviewed again")
+        again = skills.curate(self.runner, self.ledger, cat, skills.grade_all(self.ledger, cat, self.config["skills"]),
+                              self.home, self.config, self.tmp / "curation")
+        self.assertEqual(again, [])
+        self.assertEqual(len([c for c in self.calls() if c["agent"] == "factory-skill-curator"]), 1,
+                         "an unchanged catalog costs no curator call")
 
-    def test_seed_skills_change_only_through_an_applied_proposal(self):
-        root = self.tmp / "factory-root"
-        desc = "Write a Lean spec for a design. Use when requirements need proofs."
-        seed = make_skill(root / ".github" / "skills", "design-lean", desc, "# Seed\n")
-        make_skill(self.home / "skills", "lean-design-notes", desc, "# Generated\n")
-        cat = skills.catalog(self.home, root)
-        skills.ensure_meta(cat)
-        grades = skills.grade_all(self.ledger, cat, self.config["skills"])
-        actions = skills.curate(CopilotRunner(self.config, self.home), self.ledger, cat, grades, self.home,
-                                self.config, True, self.tmp / "curation")
-        proposal = skills.proposals_dir(self.home) / "design-lean"
-        self.assertEqual([(a["skill"], a["action"], a.get("proposal")) for a in actions],
-                         [("lean-design-notes", "merge", str(proposal))])
-        self.assertEqual((seed / "SKILL.md").read_text(encoding="utf-8").split("---\n")[-1], "# Seed\n\n",
-                         "the factory checkout is untouched")
-        brief = (self.tmp / "curation" / "curate-lean-design-notes.md").read_text(encoding="utf-8")
-        self.assertIn(str(proposal), brief, "the curator edits the proposal copy")
-        self.assertEqual(skills.pending_proposals(self.home)["design-lean"]["absorbs"], ["lean-design-notes"])
-        self.assertTrue((self.home / "skills" / "lean-design-notes").exists(), "kept until the proposal is applied")
-
-        write_text(proposal / "SKILL.md", f"---\nname: design-lean\ndescription: {desc}\n---\n# Seed + notes\n")
-        skills.apply_proposal(self.home, cat, "design-lean")
-        self.assertIn("# Seed + notes", (seed / "SKILL.md").read_text(encoding="utf-8"))
-        self.assertFalse((seed / skills.PROPOSAL_FILE).exists())
-        self.assertFalse(proposal.exists())
-        self.assertFalse((self.home / "skills" / "lean-design-notes").exists())
-        self.assertEqual(skills.catalog(self.home, root)["design-lean"].meta["version"], 2)
-
-    def test_evals_ab_compares_with_and_without_the_skill(self):
+    def test_eval_results_feed_the_grade(self):
         make_skill(self.home / "skills", "result-writer", "Write out/result.txt. Use when asked for a result file.",
                    "# Result writer\n", {"cases": [{
                        "id": "basic", "prompt": "Produce the result file.",
                        "checks": [{"type": "skill_invoked"}, {"type": "file_exists", "path": "out/result.txt"},
-                                  {"type": "regex", "target": "file:out/result.txt", "pattern": "SKILL-APPLIED"}],
-                       "judge": "5 if out/result.txt exists"}]})
+                                  {"type": "regex", "target": "file:out/result.txt", "pattern": "SKILL-APPLIED"},
+                                  {"type": "regex", "pattern": "never printed"}]}]})
         cat = skills.catalog(self.home)
-        results = skills.run_evals(CopilotRunner(self.config, self.home), self.ledger, cat, self.home,
-                                   ["result-writer"], skills.eval_variants(self.config, ab=True), self.config)
-        by_variant = {r["variant"]: r for r in results}
-        self.assertTrue(by_variant["with"]["passed"], by_variant["with"])
-        self.assertTrue(by_variant["with"]["invoked"])
-        self.assertEqual(by_variant["with"]["score"], 5.0)
-        self.assertFalse(by_variant["without"]["passed"])
-        self.assertIn("missing out/result.txt", by_variant["without"]["failed"])
-        eval_calls = [c for c in self.calls() if c["role"] == "eval"]
-        self.assertEqual([bool(c["skills_dirs"]) for c in eval_calls], [True, False])
+        skills.ensure_meta(cat)
+        self.assertIn("result-writer", skills.needs_eval(self.ledger, cat))
+        [result] = skills.run_evals(self.runner, self.ledger, cat, self.home, ["result-writer"])
+        self.assertEqual((result["passed"], result["invoked"], result["failed"]),
+                         (False, True, ["/never printed/ not in output"]))
+        self.assertNotIn("result-writer", skills.needs_eval(self.ledger, cat), "this version has been evaluated")
         g = {g.skill: g for g in skills.grade_all(self.ledger, cat, self.config["skills"])}["result-writer"]
-        self.assertEqual(g.eval_pass, 1.0)
-        self.assertFalse(any("no eval lift" in r for r in g.reasons))
+        self.assertEqual((g.eval_pass, g.evidence), (0.0, 1))
+        self.assertTrue(any("never printed" in n for n in g.notes))
 
 
 class ReadJsonTest(FactoryCase):
     def test_json_written_by_windows_powershell_is_readable(self):
-        from factory.util import read_json
         path = self.tmp / "bom.json"
         path.write_bytes(b'\xef\xbb\xbf{"id": "R1"}')
         self.assertEqual((read_json(path), pk.read_json(path)), ({"id": "R1"}, {"id": "R1"}))
 
 
-class PipelineConfigTest(unittest.TestCase):
-
-    def test_rejects_misplaced_or_unconfigured_stages(self):
-        def errors(pipe: list, **phases) -> str:
-            return " | ".join(check_pipeline({"pipeline": pipe, "phases": phases}))
-        core = ["design", "verify", "code"]
-        self.assertEqual(errors(core + ["docs", "publish", "wrapup"], docs={"brief": "docs.md"}), "")
-        self.assertIn("must start with design, verify, code", errors(["verify", "design", "code"]))
-        self.assertIn("needs phases.docs.brief", errors(core + ["docs"]))
-        self.assertIn("between code and", errors(core + ["publish", "docs"], docs={"brief": "docs.md"}))
-        self.assertIn("watch needs publish", errors(core + ["watch", "wrapup"]))
-        self.assertIn("'respond' cannot be a stage name", errors(core + ["respond"], respond={"brief": "x.md"}))
-
-    def test_jumps_to_left_out_stages_land_on_the_next_one_present(self):
-        no_publish = SimpleNamespace(pipeline=["design", "verify", "code", "docs", "wrapup"])
-        self.assertEqual(Factory.resolve(no_publish, "publish"), "wrapup", "a failed run still wraps up")
-        self.assertEqual(Factory.resolve(SimpleNamespace(pipeline=["design", "verify", "code"]), "wrapup"), "done")
-
-
 class PrBodyTest(FactoryCase):
     def test_body_fits_github_limit_with_huge_artifacts(self):
         f = self.factory()
-        write_text(f.docs.path(vf.DESIGN_MD), "# Design\n" + ("design text " * 20000))
-        write_text(f.docs.path(vf.PLAN_MD), "# Plan\n" + ("plan text " * 20000))
-        body = f.pr_body(True, "# Proof\n" + ("| R1 | proved |\n" * 10000), "acme/widgets")
+        body = f.pr_body(True, "# Proof\n" + ("| R1 | proved |\n" * 10000))
         self.assertLessEqual(len(body), BODY_LIMIT)
-        self.assertIn("<!-- software-factory -->", body)
-        self.assertIn("## Verification proof", body)
-        self.assertIn("truncated", body)
-        self.assertIn("https://github.com/acme/widgets/blob/", body)
+        for needle in ("<!-- software-factory -->", "# Proof", "truncated"):
+            self.assertIn(needle, body)
         self.assertEqual(git(self.repo, "branch", "--show-current"), "main", "the user's checkout is untouched")
+
+
+class ReviewTest(FactoryCase):
+    """The PR description follows the kind of work and the size of the diff."""
+
+    def visible(self, kind: str, examples: list, diff: list) -> str:
+        docs = vf.Docs(self.tmp, "r")
+        design = {"kind": kind, "summary": "Parse lists.", "examples": examples,
+                  "requirements": [{"id": "R1", "title": "commas parse", "text": "t", "priority": "must"}],
+                  "assumptions": [{"id": "A1", "statement": "conforms", "category": "implementation"}],
+                  "decisions": [{"id": "D1", "title": "split on commas", "choice": "c", "rationale": "simplest",
+                                 "alternatives": ["regex"]}],
+                  "components": [{"name": "Parser", "files": ["parse.py"], "responsibility": "parsing"}]}
+        plan = {"evidence": [{"id": "E1", "kind": "unit", "title": "parses", "validates": ["R1", "A1"],
+                              "command": ["python", "tests/t.py"], "files": ["tests/t.py"]}]}
+        write_json(docs.path(pk.DESIGN_FILE), design)
+        write_json(docs.path(pk.PLAN_FILE), plan)
+        write_text(docs.path(vf.DESIGN_MD), "# Design\n\n```mermaid\nflowchart LR\n  A --> B\n```\n")
+        results = {"E1": {"passed": True}}
+        status = pk.evaluate(design, plan, {}, results, True)
+        body = vf.review(docs, {"lean": {"ok": True}}, status, results, {"E1": "fails"}, diff=diff)
+        return body.split("<details>")[0]
+
+    def test_small_fix_shows_before_and_after_only(self):
+        text = self.visible("fix", [{"case": "`parse('1,')`", "before": "`IndexError`", "after": "`[1]`"}],
+                            [("parse.py", 5, 1), ("tests/t.py", 20, 0)])
+        for needle in ("**🐛 Fix** · 2 files, +25 −1", "| Case | Before | After |", "| `parse('1,')` | `IndexError` | `[1]` |",
+                       "1/1 checks pass · 1 reproduced the bug before this change", "- **split on commas** — simplest"):
+            self.assertIn(needle, text)
+        for absent in ("Where to look", "What is guaranteed", "mermaid", "Instead of"):
+            self.assertNotIn(absent, text)
+
+    def test_large_feature_adds_diagram_guarantees_and_reading_order(self):
+        diff = [("parse.py", 50, 0), ("tests/t.py", 40, 0)] + [(f"lib/m{i}.py", 30, 5) for i in range(20)]
+        text = self.visible("feature", [{"case": "`parse('1,2')`", "after": "`[1, 2]`"}], diff)
+        for needle in ("**✨ Feature** · 22 files", "| Example | Result |", "```mermaid", "**What is guaranteed**",
+                       "| Decision | Instead of | Why |", "1. **Parser** — parsing · `parse.py` +50 −0",
+                       "2. **Tests**, written before the code · `tests/t.py` +40 −0", "3. Other · `lib/m0.py` +30 −5",
+                       "+16 more"):
+            self.assertIn(needle, text)
 
 
 if __name__ == "__main__":

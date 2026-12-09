@@ -16,7 +16,7 @@ description: Run the software factory (task -> design with explicit assumptions/
 | PR comments / description | `{{SF}} run --pr 17` |
 
 Useful flags: `--repo <path>` · `--no-publish` (no push/PR) · `--no-watch` · `--draft` · `--base main` ·
-`--max-iterations 3` · `--max-replans 2` · `--model <id>` · `--set loop.max_code_iterations=5` (any config key, JSON value).
+`--max-iterations 3` · `--max-replans 2` · `--model <id>` · `--set loop.tries.code=5` (any config key, JSON value).
 
 ## Follow and control a run
 
@@ -27,7 +27,8 @@ Useful flags: `--repo <path>` · `--no-publish` (no push/PR) · `--no-watch` · 
 - `{{SF}} clean <id>` — remove the run's worktree (records stay).
 
 Run records: `<home>/runs/<id>/` (state.json, events.jsonl, history.md, briefs, logs, validation reports).
-In the PR branch: `docs/factory/<id>/` (design.md, design.json, verification-plan.md/json, spec/*.lean, proof.md).
+Design, spec, plan and proof: `<home>/worktrees/<id>/.factory/` (never pushed). The result branch `factory/<id>`
+holds only the change: a tests commit, then the code commit.
 
 ## What the phases guarantee
 
@@ -37,32 +38,31 @@ In the PR branch: `docs/factory/<id>/` (design.md, design.json, verification-pla
    and an evidence plan (unit, property, differential, integration, e2e, api, browser, usage, …) with tests written
    *before* the code. The plan is kernel-checked, traced to every id, hash-locked and run once on the old code
    (new-behaviour checks must fail, guards must pass).
-3. **code ↔ validate** loops up to `loop.max_code_iterations`; then it re-plans (back to design), up to
-   `loop.max_replans`. A falsified environment/domain assumption re-plans immediately.
-4. **publish** opens a PR with the design, plan, proof report (per-requirement status: proved / proved-trusting /
-   tested / failed) and `reproduce_proof.py`.
-5. Each phase agent also writes a retrospective in the same call (learned, reusable, undocumented, pitfalls,
-   skills used) → `<home>/memory/<id>/` and the Obsidian vault `<home>/vault/`.
-6. **wrapup**: the librarian turns memories into vault notes and new skills; skills are graded and curated.
-   Extra stages (docs, changelog, …) can be added to `pipeline` in the config; they run after code and their
-   changes are kept only if validation still passes.
+3. **code ↔ validate** loops up to `loop.tries.code`; then it re-plans (back to design), up to `loop.max_replans`.
+   A falsified environment/domain assumption re-plans immediately.
+4. **publish** opens a PR with only code + tests. Its description is sized to the work: a kind badge (feature, fix,
+   refactor, …) with examples or before/after cases, the verdict, decisions and what needs judgement; bigger diffs
+   add guarantees, a reading order and the design diagram. Checks, design.md and the Lean spec are folded.
+5. Each phase agent also writes a retrospective in the same call (≤2 lessons, skills used, skills wished for)
+   → `<home>/memory/<id>/`.
+6. **wrapup**: the librarian distills `<home>/vault/Lessons.md` (≤2,500 characters, only what the code does not
+   show; included in later briefs) and new skills; skills are graded and curated.
 
 ## Skills
 
 - `{{SF}} skills list` — catalog with origin and status · `{{SF}} skills scan [--full]` — usage from Copilot sessions
 - `{{SF}} skills grade` — score = mean(phase success of the sessions that used it, eval pass rate); agents'
-  self-ratings are shown but not scored; recommendation keep / promote / update / merge / discard / observe
-- `{{SF}} skills eval [names…] [--ab]` — run each skill's evals.json (`--ab`: also without the skill, to measure lift)
-- `{{SF}} skills curate [--apply]` — apply update / merge / discard (snapshots go to `<home>/skills-archive`);
-  changes to seed skills become proposals in `<home>/curation/proposals/`
-- `{{SF}} skills apply [NAME]` — list pending seed-skill proposals, or apply one (then review it with `git diff`)
+  self-ratings are shown but not scored; recommendation keep / promote / update / discard / observe
+- `{{SF}} skills eval [names…]` — run each skill's evals.json
+- `{{SF}} skills curate` — archive discarded generated skills, rewrite `update` ones, merge overlapping ones
+  (snapshots go to `<home>/skills-archive`); seed skills are never edited, their grades are in the Skills Report
 
 ## Troubleshooting
 
 - `{{SF}} doctor` checks copilot, git, gh auth, python, lean, agents, skills.
 - Lean not found → install elan and set `env.ELAN_HOME` in `factory.local.json`.
-- Statuses: `running` · `validated` · `published` · `published-unverified` (PR opened with failing evidence, marked
-  in the proof) · `failed` · `done`. Why a round failed: `<home>/runs/<id>/history.md` and `reports/`.
+- Statuses: `running` · `verified` · `failed` (a failed run still publishes an honest draft PR). Why a round failed:
+  `<home>/runs/<id>/history.md` and `reports/`.
 - `! error` lines in `{{SF}} status <id>` are bookkeeping failures (retrospective, librarian, skills); the run's
   code result is unaffected.
 - To retry a failed task with more budget: `{{SF}} run --task-file <home>/runs/<id>/task.md --max-iterations 5 --max-replans 3`.

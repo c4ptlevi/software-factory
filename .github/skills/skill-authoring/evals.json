@@ -8,7 +8,6 @@
         {"type": "skill_invoked"},
         {"type": "command", "command": "python check_skill.py", "expect_exit": 0, "timeout_sec": 60}
       ],
-      "judge": "5 = trigger-quality description naming concrete situations (wheel, venv, console script, Windows), numbered exact steps incl. cross-platform paths, pitfalls kept, eval case realistic with a behavioural check that would fail without the skill; 3 = valid but generic; 1 = invalid format or just copies the text.",
       "timeout_min": 15
     }
   ]

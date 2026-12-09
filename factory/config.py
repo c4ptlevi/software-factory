@@ -1,10 +1,10 @@
-"""Configuration loading: factory.json <- factory.local.json <- <repo>/.factory.json <- CLI overrides."""
+"""Configuration: factory.json <- factory.local.json <- <repo>/.factory.json <- CLI overrides."""
 from __future__ import annotations
 
 import copy
+import json
 import os
 from pathlib import Path
-from typing import Any
 
 from .util import read_json
 
@@ -22,18 +22,14 @@ def deep_merge(base: dict, override: dict) -> dict:
 
 
 def load_config(repo_dir: Path | None = None, overrides: dict | None = None, root: Path = FACTORY_ROOT) -> dict:
-    cfg = read_json(root / "factory.json", {}) or {}
-    cfg = deep_merge(cfg, read_json(root / "factory.local.json", {}) or {})
-    if repo_dir is not None:
-        cfg = deep_merge(cfg, read_json(Path(repo_dir) / ".factory.json", {}) or {})
-    env_override = os.environ.get("FACTORY_CONFIG")
-    if env_override:
-        cfg = deep_merge(cfg, read_json(env_override, {}) or {})
+    cfg = json.loads((root / "factory.json").read_text(encoding="utf-8"))  # every default lives here
+    for layer in (root / "factory.local.json", *([Path(repo_dir) / ".factory.json"] if repo_dir else [])):
+        cfg = deep_merge(cfg, read_json(layer, {}))
     return deep_merge(cfg, overrides or {})
 
 
 def factory_home(cfg: dict, root: Path = FACTORY_ROOT) -> Path:
-    home = os.environ.get("FACTORY_HOME") or cfg.get("home") or str(root / "home")
+    home = os.environ.get("FACTORY_HOME") or cfg["home"] or str(root / "home")
     path = Path(home).expanduser().resolve()
     for sub in ("runs", "memory", "skills", "skills-archive", "vault", "worktrees", "evals"):
         (path / sub).mkdir(parents=True, exist_ok=True)
@@ -44,19 +40,10 @@ def copilot_home() -> Path:
     return Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
 
 
-def get(cfg: dict, dotted: str, default: Any = None) -> Any:
-    node: Any = cfg
-    for part in dotted.split("."):
-        if not isinstance(node, dict) or part not in node:
-            return default
-        node = node[part]
-    return default if node is None else node
-
-
 def factory_env(cfg: dict) -> dict[str, str | None]:
     """Environment for the factory and every child (agents, evidence): cfg.env plus PATH additions (lean)."""
-    env: dict[str, str | None] = {k: (None if v is None else str(v)) for k, v in (cfg.get("env") or {}).items()}
-    prepend = [str(p) for p in cfg.get("path_prepend") or []]
+    env: dict[str, str | None] = {k: (None if v is None else str(v)) for k, v in cfg["env"].items()}
+    prepend = [str(p) for p in cfg["path_prepend"]]
     elan = env.get("ELAN_HOME") or os.environ.get("ELAN_HOME")
     if elan:
         prepend.append(str(Path(elan) / "bin"))

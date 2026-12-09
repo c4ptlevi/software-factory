@@ -4,15 +4,16 @@ It plays every factory role for one small task ("add clamp(lo, hi, x) to mathx.p
 events. Behaviour is switched by a scenario JSON file (env FAKE_COPILOT_SCENARIO):
 
   bug_iterations       n   first n coder calls write a buggy clamp (max(lo, min(hi, x)) differs when lo > hi)
+  good_calls           n   coder calls after the first n write the buggy clamp (a revision that cannot be verified)
   tamper               b   the first coder call also weakens the frozen differential test
   env_broken           b   the environment check E3 always fails (falsifies assumption A2 at baseline)
   design_invalid_first b   the first architect call omits assumptions (design check -> fix round)
   verify_sorry_first   b   the first verifier call leaves a `sorry` (plan check -> fix round)
   librarian_skill      b   the librarian creates a generated skill with evals (default true)
+  lessons_overflow     b   the librarian's first Lessons.md is over the limit (the factory resumes it to shorten)
   skills               {role: [skill names invoked]}
   ratings              {skill: {helpful, worked, notes}} used in retrospectives
-  retro_missing        [roles] that skip the in-call retrospective (the factory then resumes the session for it)
-  custom_breaks        b   the custom-step role breaks mathx.clamp instead of writing CHANGELOG.md
+  retro_missing        [roles] that skip the in-call retrospective
   exit_codes           {role: code}
 
 State (session roles, call counters, call log) lives in env FAKE_COPILOT_STATE. When FAKE_COPILOT_SESSIONS is set,
@@ -23,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import uuid
 from pathlib import Path
@@ -195,10 +197,6 @@ class Fake:
 
     # ---------------------------------------------------------------- plumbing
     def role(self) -> str:
-        if self.prompt.startswith("The ") and "phase is finished" in self.prompt:
-            return "retro"
-        if "grading brief" in self.prompt:
-            return "judge"
         if self.resumed and self.session in self.sessions:
             return self.sessions[self.session]
         agent = self.args.get("agent")
@@ -220,16 +218,19 @@ class Fake:
         self.emit("skill.invoked", {"name": name, "path": path or f"skills/{name}/SKILL.md", "source": "project"})
 
     def docs(self) -> Path:
-        return self.cwd / "docs" / "factory" / self.run_id
+        return self.cwd / ".factory"
 
     # ---------------------------------------------------------------- roles
     def do_design(self) -> str:
         n = self.count(f"design:{self.run_id}")
         design = {
             "title": "clamp helper for mathx",
+            "kind": "feature",
             "summary": "Add clamp(lo, hi, x) to mathx.py.",
+            "examples": [{"case": "`clamp(0, 10, 99)`", "after": "`10`"}, {"case": "`clamp(0, 10, 5)`", "after": "`5`"}],
             "requirements": [
-                {"id": "R1", "text": "clamp(lo, hi, x) returns a value in [lo, hi] whenever lo <= hi", "priority": "must",
+                {"id": "R1", "title": "result stays in range",
+                 "text": "clamp(lo, hi, x) returns a value in [lo, hi] whenever lo <= hi", "priority": "must",
                  "acceptance": ["clamp(0, 10, 99) == 10", "clamp(0, 10, -3) == 0"]},
                 {"id": "R2", "text": "values already inside [lo, hi] are returned unchanged", "priority": "should"},
             ],
@@ -244,6 +245,7 @@ class Fake:
                  "satisfies": ["R1", "R2"], "depends_on": ["A1"]},
             ],
             "interfaces": [{"name": "mathx.clamp", "signature": "clamp(lo: int, hi: int, x: int) -> int"}],
+            "components": [{"name": "mathx", "files": ["mathx.py"], "responsibility": "the clamp helper"}],
         }
         if self.scenario.get("design_invalid_first") and n == 1:
             design["assumptions"] = []
@@ -283,16 +285,11 @@ class Fake:
 
     def do_code(self) -> str:
         n = self.count(f"code:{self.run_id}")
-        buggy = n <= int(self.scenario.get("bug_iterations", 0))
+        buggy = n <= int(self.scenario.get("bug_iterations", 0)) or n > int(self.scenario.get("good_calls", 1e9))
         write(self.cwd / "mathx.py", BUGGY_IMPL if buggy else GOOD_IMPL)
         if self.scenario.get("tamper") and n == 1:
             write(self.cwd / "tests" / "diff_clamp.py", TAMPERED_DIFF)
         return f"implemented clamp (call {n}{', buggy' if buggy else ''})"
-
-    def do_retro(self) -> str:
-        phase = backticked(self.prompt, r"^The ([\w-]+) phase is finished") or "?"
-        self.write_retro(phase)
-        return "DONE"
 
     def write_retro(self, phase: str) -> None:
         out = backticked(self.prompt, RETRO_OUT)
@@ -301,32 +298,18 @@ class Fake:
         used = [{"name": s, **{"helpful": 4, "worked": True, "notes": f"{s} helped in {phase}"}, **ratings.get(s, {})}
                 for s in role_skills]
         data = {
-            "learned": [f"{phase}: mathx has no test runner config; run tests with `python tests/<file>.py`"],
-            "reusable": [{"title": "differential test against a Lean model port", "when": "conformance axioms",
-                          "how": "port the def, compare on random inputs, print 'agree on N cases'",
-                          "skill_candidate": phase == "verify"}],
-            "undocumented": ["mathx.py has no README section"] if phase == "code" else [],
-            "pitfalls": [{"title": "unit tests with lo <= hi miss the lo > hi branch", "fix": "differential test"}],
+            "lessons": [f"repo acme/widgets: tests run as `python tests/<file>.py`; there is no runner config ({phase})"],
             "skills_used": used,
             "skills_wished": [],
-            "process_feedback": f"{phase} brief was clear",
         }
         if out:
             write_json(Path(out), data)
 
-    def do_custom_step(self) -> str:
-        if self.scenario.get("custom_breaks"):
-            write(self.cwd / "mathx.py", BUGGY_IMPL)
-            return "rewrote clamp (and broke it)"
-        write(self.cwd / "CHANGELOG.md", "# Changelog\n\n- add clamp(lo, hi, x)\n")
-        return "wrote CHANGELOG.md"
-
     def do_librarian(self) -> str:
-        vault = self.cwd / "vault"
-        write(vault / "Patterns" / "Differential test against a Lean model.md",
-              "---\ntype: pattern\ntags: [lean, testing]\nsources: [" + self.run_id + "]\nconfidence: medium\n---\n"
-              f"# Differential test against a Lean model\n\nUse when a conformance axiom needs evidence. [[Runs/{self.run_id}]]\n")
-        made = ["Patterns/Differential test against a Lean model.md"]
+        lesson = "- **repo acme/widgets**: run tests as `python tests/<file>.py`; there is no runner config.\n"
+        long = self.scenario.get("lessons_overflow") and not self.resumed
+        write(self.cwd / "vault" / "Lessons.md", lesson * (200 if long else 1))
+        made = ["Lessons.md" + (" (over the limit)" if long else "")]
         if self.scenario.get("librarian_skill", True):
             sk = self.cwd / "skills" / "model-differential-check"
             write(sk / "SKILL.md", "---\nname: model-differential-check\ndescription: Port a Lean model def to Python and "
@@ -337,8 +320,7 @@ class Fake:
             write_json(sk / "evals.json", {"cases": [{
                 "id": "port-and-compare", "prompt": "Write out/result.txt describing how you would check clamp against its model.",
                 "checks": [{"type": "skill_invoked"}, {"type": "file_exists", "path": "out/result.txt"},
-                           {"type": "regex", "target": "file:out/result.txt", "pattern": "SKILL-APPLIED"}],
-                "judge": "5 if out/result.txt describes a differential check, 1 otherwise"}]})
+                           {"type": "regex", "target": "file:out/result.txt", "pattern": "SKILL-APPLIED"}]}]})
             made.append("skills/model-differential-check")
         return "created: " + ", ".join(made)
 
@@ -359,28 +341,18 @@ class Fake:
         return f"triaged {len(items)} comment(s)"
 
     def do_curate(self) -> str:
-        brief = brief_path(self.prompt)
-        text = brief.read_text(encoding="utf-8") if brief and brief.exists() else ""
-        out = backticked(text, r"Write \*\*only\*\* `([^`]+merges\.json)`")
-        if not out:
-            return "curated"
-        # Skills with the same description overlap: fold later ones into the first.
+        """Generated skills with the same description overlap: the later ones are merged away (folder deleted)."""
+        text = brief_path(self.prompt).read_text(encoding="utf-8")
+        generated = text.split("## Generated skills", 1)[1].split("## Seed skills", 1)[0]
         first: dict[str, str] = {}
-        merges = []
-        for name, desc in re.findall(r"^- `([^`]+)` \([^\n]*?\): (.*)$", text, re.M):
+        merged = []
+        for name, folder, desc in re.findall(r"^- `([^`]+)` \([^\n]*?`([^`]+)`\): (.*)$", generated, re.M):
             if desc in first:
-                merges.append({"from": name, "into": first[desc], "reason": "same description"})
+                shutil.rmtree(folder)
+                merged.append(f"{name} into {first[desc]}")
             else:
                 first[desc] = name
-        write_json(Path(out), {"merges": merges})
-        return f"proposed {len(merges)} merge(s)"
-
-    def do_judge(self) -> str:
-        text = brief_path(self.prompt).read_text(encoding="utf-8")
-        out = backticked(text, r"Write `([^`]+\.judge\.json)`")
-        good = (self.cwd / "out" / "result.txt").exists()
-        write_json(Path(out), {"score": 5 if good else 1, "reasons": "result file present" if good else "missing"})
-        return "DONE"
+        return "merged " + (", ".join(merged) or "nothing")
 
     def do_eval(self) -> str:
         dirs = [d for d in (os.environ.get("COPILOT_SKILLS_DIRS") or "").split(",") if d.strip()]
@@ -399,14 +371,14 @@ class Fake:
         if not self.resumed:
             self.sessions[self.session] = role
         self.emit("session.start", {"sessionId": self.session})
-        skills = self.scenario.get("skills", DEFAULT_SKILLS).get(role, []) if role not in ("retro", "eval") else []
+        skills = self.scenario.get("skills", DEFAULT_SKILLS).get(role, []) if role != "eval" else []
         if skills and not self.resumed:
             self.emit("session.skills_loaded", {"skills": [{"name": s} for s in skills]})
             for s in skills:
                 self.invoke(s)
         handler = getattr(self, f"do_{role.replace('-', '_')}", None)
         message = handler() if handler else f"{role}: nothing to do"
-        if role != "retro" and re.search(RETRO_OUT, self.prompt) and role not in self.scenario.get("retro_missing", []):
+        if re.search(RETRO_OUT, self.prompt) and role not in self.scenario.get("retro_missing", []):
             self.write_retro(role)
         # Shapes the real CLI emits: streaming deltas, and custom tools whose arguments are raw text, not a dict.
         self.emit("assistant.tool_call_delta", {"toolName": "apply_patch", "inputDelta": " Patch"}, ephemeral=True)

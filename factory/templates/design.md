@@ -8,9 +8,13 @@ can answer questions: decide, and record the decision.
 ## Inputs
 
 - Task: `$task_md` (read it first, completely)
-- Repository (git worktree, your cwd): `$worktree` — base commit `$base_sha`, branch `$branch`
+- Repository (git worktree, your cwd): `$worktree` — base commit `$base_sha`
 - Attempt history (failed rounds, if any): `$history`
 - Environment: $os_info
+
+## Lessons from earlier runs
+
+$lessons
 
 ## Mode: $mode
 
@@ -48,18 +52,25 @@ Follow only the paragraph for your mode.
 ```json
 {
   "title": "short imperative title of the change",
-  "summary": "2-4 sentences: what changes and why",
+  "kind": "feature",
+  "summary": "1-2 plain sentences: what changes and why (the opening line of the PR)",
+  "examples": [
+    {"case": "`truncate('hello world', 8)`", "after": "`'hello w…'`"},
+    {"case": "`parse('1,5')` with a trailing comma", "before": "`IndexError`", "after": "`[1, 5]`"}
+  ],
   "requirements": [
-    {"id": "R1", "text": "observable behaviour, stated so it can be proved or tested", "priority": "must",
-     "acceptance": "concrete acceptance criterion / example"}
+    {"id": "R1", "title": "≤ 6 words", "text": "observable behaviour, stated so it can be proved or tested",
+     "priority": "must", "acceptance": "concrete acceptance criterion / example"}
   ],
   "assumptions": [
-    {"id": "A1", "statement": "what must be true for the design to work", "category": "implementation",
-     "rationale": "why we believe it", "validation": "how it can be checked mechanically", "if_false": "what breaks"}
+    {"id": "A1", "title": "≤ 6 words", "statement": "what must be true for the design to work",
+     "category": "implementation", "rationale": "why we believe it", "validation": "how it can be checked mechanically",
+     "if_false": "what breaks"}
   ],
   "decisions": [
-    {"id": "D1", "title": "...", "choice": "what we do", "alternatives": ["what we considered instead"],
-     "rationale": "why this over the alternatives", "depends_on": ["A1"], "satisfies": ["R1"]}
+    {"id": "D1", "title": "≤ 6 words", "choice": "what we do", "alternatives": ["what we considered instead"],
+     "rationale": "why this over the alternatives: the main reason in the first sentence (the PR shows it)", "depends_on": ["A1"],
+     "satisfies": ["R1"]}
   ],
   "interfaces": [{"name": "module.function / endpoint / CLI", "signature": "...", "notes": "..."}],
   "components": [{"name": "...", "files": ["path"], "responsibility": "..."}],
@@ -71,6 +82,14 @@ Follow only the paragraph for your mode.
 Rules (the factory checks these mechanically):
 
 - ids are unique across all three lists: `R1, R2…`, `A1, A2…`, `D1, D2…`. `priority` is `must | should | could`.
+- `kind` is one of `feature | fix | refactor | perf | docs | chore`; it decides how the PR presents the change.
+- `summary` is plain language for a reviewer who has not read the task: no ids, no Lean or proof vocabulary. For a
+  `fix`, name the symptom and its root cause.
+- `examples`: 2-4 concrete cases a reviewer can check at a glance (markdown, backticks for code), the first one the
+  common case. `before` is the old behaviour or number: required for `fix` and `perf`, omitted for a new `feature`.
+  A `refactor` shows unchanged behaviour (`before` equals `after`); `docs`/`chore` may have none. The tests must
+  assert every example.
+- Every item has a `title` of at most 6 words in plain words: it labels the item in the PR's lists and tables.
 - State every assumption the design rests on: unstated assumptions are the main cause of failed runs.
 - `category` is one of: $categories.
   - **environment** — facts about the platform, tools, versions, network, file system (e.g. "Python ≥ 3.10 is
@@ -88,15 +107,20 @@ Rules (the factory checks these mechanically):
   `should` requirement validated by tests (e2e, api, browser, usage).
 - `interfaces` pins the names the tests will call (module paths, function signatures, endpoints, CLI flags), so tests
   can be written before the code.
+- `components` are listed in the order a reviewer should read them; the PR's "Where to look" follows that order.
 
 ## design.md (for reviewers)
 
-Sections: **Context** · **Requirements** (table: id, priority, text, acceptance) · **Assumptions** (table: id,
-category, statement, how it will be validated, what breaks if false) · **Decisions** (one subsection each: choice,
-alternatives, rationale, depends on / satisfies) · **Design** (components, data flow, interfaces; ASCII diagram if it
-helps) · **Formal model sketch** (the small state/functions the Lean spec should model and the properties to prove) ·
-**Verification strategy** (for each id, how it can be proved or tested: unit / property / differential /
-integration / e2e / api / browser / usage / performance / static / security / regression) · **Risks** ·
-**Out of scope**. Use the same ids as design.json everywhere.
+The PR opens with a short page the factory renders from design.json (summary, examples, verdict, decisions; for
+larger changes also the guarantees and where to look). `design.md` sits folded below it: do not repeat those lists.
+One screen, at most 60 lines:
+
+- **Context**: the problem and the relevant existing code, 2-5 lines.
+- **Approach**: how the change works, at most 10 lines. When the change spans several components or states, add one
+  Mermaid diagram (at most 8 nodes) of the new flow: for large changes the PR shows it at the top.
+- **Formal model**: the small state/functions the Lean spec should model and the properties to prove, at most 6 lines.
+- **Changes from the previous attempt** / **Revision $revision**: only in those modes (see above).
+
+Short sentences, no filler; refer to items by id (R1, A2, D3) instead of restating them.
 
 Finish with a short summary of the design.

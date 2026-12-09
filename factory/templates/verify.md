@@ -18,6 +18,10 @@ edit them. At the end every requirement gets a mechanically derived status (prov
 Inputs: task `$task_md` · attempt history `$history` · environment: $os_info
 Repository (cwd): `$worktree` · artifacts folder: `$docs_dir`
 
+Lessons from earlier runs:
+
+$lessons
+
 **Do not implement the feature.** You may add minimal interface stubs (e.g. a function that raises
 `NotImplementedError`) only when tests could not even be collected otherwise.
 
@@ -67,8 +71,6 @@ end Spec
   "lean_map": {"R1": ["Spec.R1_bounded"], "A1": ["Spec.A1_conforms"], "D1": ["Spec.step"]},
   "setup": [{"id": "deps", "command": ["python", "-m", "pip", "install", "-q", "-r", "requirements.txt"],
              "sandbox_only": true, "timeout_sec": 900}],
-  "services": [{"id": "web", "command": ["python", "-m", "app", "--port", "8765"], "sandbox": true,
-                "ready_url": "http://127.0.0.1:8765/health", "timeout_sec": 60}],
   "evidence": [
     {"id": "E1", "kind": "unit", "title": "cap is never exceeded", "validates": ["R1"],
      "command": ["python", "-m", "unittest", "-v", "tests.test_counter"], "cwd": ".",
@@ -79,8 +81,8 @@ end Spec
      "expect_baseline": "fail", "files": ["tests/diff_counter.py"]},
     {"id": "E3", "kind": "static", "title": "Python ≥ 3.10", "validates": ["A2"],
      "command": ["python", "-c", "import sys; assert sys.version_info >= (3, 10)"], "expect_baseline": "pass"},
-    {"id": "E4", "kind": "api", "title": "HTTP contract", "validates": ["R2"], "services": ["web"], "sandbox": true,
-     "command": ["python", "tests/api_contract.py", "http://127.0.0.1:8765"], "expect_baseline": "fail",
+    {"id": "E4", "kind": "api", "title": "HTTP contract", "validates": ["R2"], "sandbox": true,
+     "command": ["python", "tests/api_contract.py"], "expect_baseline": "fail", "timeout_sec": 120,
      "files": ["tests/api_contract.py"]}
   ],
   "trusted": {"A7": "why this assumption cannot be checked mechanically (only if unavoidable)"},
@@ -99,26 +101,37 @@ Field rules:
 - `kind` ∈ $evidence_kinds. Choose the strongest realistic kind for each target: property/differential tests for
   conformance assumptions (compare the code with a faithful port of the Lean `def` over many generated inputs and
   print how many cases agreed); e2e / usage checks that drive the software like a real user on realistic inputs;
-  api/browser checks against a started `service`; regression = the existing test suite still passes.
+  api/browser checks whose script starts the server itself (free port, wait until ready, always stop it in a
+  `finally`); regression = the existing test suite still passes.
 - `command`: an argv list (preferred) or a shell string. $os_info Commands must be non-interactive, deterministic,
-  bounded (`timeout_sec`) and need no secrets or network unless the design requires it. Use `python` (not an absolute
-  path) so reviewers can re-run the plan elsewhere.
-- `sandbox: true` runs in a clean export of the committed tree (what CI/users get): use it for e2e, usage, api,
-  browser; `setup` steps prepare that sandbox (`sandbox_only`). Without `sandbox` the check runs in the worktree.
+  bounded (`timeout_sec`) and need no secrets or network unless the design requires it. Use `python`, not an
+  absolute path.
+- `sandbox: true` runs in a clean copy of the tree (tracked + untracked, minus git-ignored files: what CI/users
+  get): use it for e2e, usage, api, browser. `setup` steps run before the checks in each location used;
+  `sandbox_only: true` limits a step to the sandbox. Without `sandbox` the check runs in the worktree.
 - `expect_output_regex` guards against runners that silently collect nothing: always set it for test runners.
 - `expect_baseline`: `fail` = checks new behaviour (must fail on today's code); `pass` = guard / environment
   assumption (must already hold; a failure here falsifies the assumption before any code is written); `any` =
   informational.
 - `files`: every test/script/fixture the check depends on. They are frozen with the plan.
+- `support_files`: other files the spec or checks need (e.g. `.factory/spec/lean-toolchain`). Like `files`, they
+  are repo-relative, not relative to `spec.dir`. They are frozen with the plan.
 - Revision guards: evidence ids validated in earlier rounds: $guards. Keep them (same ids) unless the change request
   intentionally changes that behaviour; they are expected to pass at baseline.
 
 ## Part 3 — write the tests
 
-Write the test files now, against the interfaces in design.json. Make them strong: exact expected values, edge
-cases from the requirements' acceptance criteria, negative cases, and a printed summary line your regex matches.
-Prefer the repository's existing test framework and layout. Real-world checks (usage/e2e/api/browser) should exercise
-the software end-to-end the way users will.
+Only the tests ship in the pull request (the spec and plan go into its description), so write tests a maintainer
+would keep: the repository's existing framework and layout, one focused test per requirement or acceptance
+criterion, exact expected values, every example from `design.json` (the PR shows them to reviewers as the
+change's behaviour), edge and negative cases, a printed summary line your regex matches, and a
+property/differential test against a small port of the Lean model where a conformance assumption needs one. Keep
+them proportional to the change (roughly no more test code than twice the expected implementation), with no
+duplication. Real-world checks (usage/e2e/api/browser) drive the software the way users will.
+
+Checks that only serve this verification (environment probes, source inspection, "unchanged" guards, scaffolding)
+are not repository tests: use a plain command (e.g. `python -c ...`) or put the script under `$docs_rel/checks/`,
+which stays out of the PR and is still frozen when listed in `files`.
 
 ## Self-check (mandatory)
 
@@ -140,7 +153,7 @@ Run a single check with `$sf evidence --run-id $run_id --only E1`.
 
 If the design cannot be made verifiable (a requirement is contradictory or unprovable as stated, an assumption is
 demonstrably false, the interfaces are unusable) write `$design_feedback`:
-`{"replan": true, "reasons": ["precise, evidence-backed reason", "..."]}` and stop. The architect re-designs with your
+`{"reasons": ["precise, evidence-backed reason", "..."]}` and stop. The architect re-designs with your
 reasons. Use it only for real design defects, not for work you could do yourself.
 
 Finish with a short summary: theorems proved, assumptions and how each is validated, evidence list.

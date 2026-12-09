@@ -13,10 +13,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-from .config import FACTORY_ROOT, factory_env, get
+from .config import FACTORY_ROOT, factory_env
 from .util import IS_WINDOWS, kill_tree, log, merged_env, read_json
 
-SKILL_EVENT_TYPES = ("skill.invoked", "skill.invoked_ref")
+SKILL_EVENT_TYPES = ("skill.invoked",)  # observed in session-state logs; -p json output reports the skill tool call
 
 
 @dataclass
@@ -111,7 +111,7 @@ class CopilotRunner:
 
     # ------------------------------------------------------------------ command
     def base_command(self) -> tuple[list[str], bool]:
-        cmd = get(self.cfg, "copilot.command", "copilot")
+        cmd = self.cfg["copilot"]["command"]
         argv = list(cmd) if isinstance(cmd, list) else [cmd]
         resolved = shutil.which(argv[0]) or argv[0]
         argv[0] = resolved
@@ -126,47 +126,18 @@ class CopilotRunner:
     def default_skill_dirs(self) -> list[str]:
         return [str(self.home / "skills")]
 
-    def build_argv(
-        self,
-        prompt: str,
-        *,
-        agent: str | None,
-        session_id: str,
-        resume: bool,
-        usage_path: Path | None,
-        add_dirs: Iterable[str],
-        deny: Iterable[str],
-        model: str | None,
-        effort: str | None,
-    ) -> list[str]:
+    def build_argv(self, prompt: str, *, session_id: str, resume: bool, usage_path: Path, add_dirs: Iterable[str],
+                   deny: Iterable[str], agent: str | None, model: str | None, reasoning_effort: str | None) -> list[str]:
+        cc = self.cfg["copilot"]
         argv, is_batch = self.base_command()
-        argv += ["-p", prompt, "--output-format", "json"]
-        argv += ["--resume", session_id] if resume else ["--session-id", session_id]
-        if agent and not resume:
-            argv += ["--agent", agent]
-        if get(self.cfg, "copilot.allow_all_tools", True):
-            argv.append("--allow-all-tools")
-        if get(self.cfg, "copilot.allow_all_paths", False):
-            argv.append("--allow-all-paths")
-        for d in add_dirs:
-            argv += ["--add-dir", str(d)]
-        for rule in list(get(self.cfg, "copilot.deny_tools", [])) + list(deny):
-            argv += ["--deny-tool", rule]
-        model = model or get(self.cfg, "copilot.model")
-        if model:
-            argv += ["--model", model]
-        effort = effort or get(self.cfg, "copilot.reasoning_effort")
-        if effort:
-            argv += ["--reasoning-effort", effort]
-        credits = get(self.cfg, "copilot.max_ai_credits_per_phase")
-        if credits:
-            argv += ["--max-ai-credits", str(credits)]
-        if usage_path:
-            argv += ["--usage-output-file", str(usage_path)]
-        argv += list(get(self.cfg, "copilot.extra_args", []))
-        if is_batch:
-            argv = [argv[0]] + [self._safe_for_batch(a) for a in argv[1:]]
-        return argv
+        options = {"--resume" if resume else "--session-id": session_id, "--agent": None if resume else agent,
+                   "--model": model or cc["model"], "--reasoning-effort": reasoning_effort or cc["reasoning_effort"],
+                   "--max-ai-credits": cc["max_ai_credits_per_phase"], "--usage-output-file": usage_path}
+        switches = {"--allow-all-tools": cc["allow_all_tools"], "--allow-all-paths": cc["allow_all_paths"]}
+        argv += ["-p", prompt, "--output-format", "json", *(x for k, v in options.items() if v for x in (k, str(v))),
+                 *(k for k, on in switches.items() if on), *(x for d in add_dirs for x in ("--add-dir", str(d))),
+                 *(x for r in [*cc["deny_tools"], *deny] for x in ("--deny-tool", r)), *cc["extra_args"]]
+        return [argv[0], *map(self._safe_for_batch, argv[1:])] if is_batch else argv
 
     # ------------------------------------------------------------------ run
     def run(
@@ -175,35 +146,32 @@ class CopilotRunner:
         *,
         cwd: Path,
         log_path: Path,
-        agent: str | None = None,
-        session_id: str | None = None,
-        resume: bool = False,
+        session: str | None = None,
         add_dirs: Iterable[str] | None = None,
         deny: Iterable[str] = (),
         skill_dirs: list[str] | None = None,
+        agent: str | None = None,
         model: str | None = None,
-        effort: str | None = None,
+        reasoning_effort: str | None = None,
         timeout_min: float | None = None,
         env_extra: dict[str, str | None] | None = None,
         label: str = "",
     ) -> AgentResult:
-        session_id = session_id or str(uuid.uuid4())
+        """One Copilot call; with `session` it resumes that session, otherwise it starts a new one."""
+        session_id = session or str(uuid.uuid4())
         log_path.parent.mkdir(parents=True, exist_ok=True)
         usage_path = log_path.with_suffix(".usage.json")
-        if add_dirs is None:
-            add_dirs = [str(self.root), str(self.home)]
         argv = self.build_argv(
-            prompt, agent=agent, session_id=session_id, resume=resume, usage_path=usage_path,
-            add_dirs=add_dirs, deny=deny, model=model, effort=effort,
-        )
+            prompt, session_id=session_id, resume=bool(session), usage_path=usage_path,
+            add_dirs=[str(self.root), str(self.home)] if add_dirs is None else add_dirs, deny=deny, agent=agent,
+            model=model, reasoning_effort=reasoning_effort)
         dirs = self.default_skill_dirs() if skill_dirs is None else skill_dirs
-        existing = os.environ.get("COPILOT_SKILLS_DIRS")
-        skills_env = ",".join([d for d in dirs] + ([existing] if existing else []))
+        skills_env = ",".join([*dirs, *filter(None, [os.environ.get("COPILOT_SKILLS_DIRS")])])
         env = merged_env({**factory_env(self.cfg), "COPILOT_SKILLS_DIRS": skills_env or None,
                           "FACTORY_ACTIVE": "1", **(env_extra or {})})
-        timeout = 60 * float(timeout_min or get(self.cfg, "copilot.phase_timeout_min", 60))
-        echo = bool(get(self.cfg, "copilot.echo", True))
-        log(f"copilot {'resume' if resume else 'start'} {label or agent or ''} session={session_id[:8]}")
+        timeout = 60 * (timeout_min or self.cfg["copilot"]["phase_timeout_min"])
+        echo = self.cfg["copilot"]["echo"]
+        log(f"copilot {'resume' if session else 'start'} {label or agent or ''} session={session_id[:8]}")
 
         start = time.time()
         lines: list[str] = []

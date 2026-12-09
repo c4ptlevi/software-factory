@@ -28,5 +28,6 @@ Write `$triage_json`:
 ```
 
 `comment_id` is the number shown in the feedback headers (`[kind #ID]`). Reply to every comment that deserves an
-answer. Keep replies short and factual; never claim something was done (the factory appends the actual outcome).
-Finish with a one-line summary.
+answer; the factory posts your replies right away. Keep them short and factual and never claim something was done:
+when a change is needed, say what will change, and the factory comments again with the actual outcome after the
+revision round. Finish with a one-line summary.

@@ -9,7 +9,6 @@
         {"type": "json_valid", "path": "triage.json"},
         {"type": "command", "command": "python check_triage.py", "expect_exit": 0, "timeout_sec": 60}
       ],
-      "judge": "5 = #101 answered with the proof/evidence ids, #102 turned into a precise change naming D1/R2 with an acceptance check, #103 short ack or none, #104 politely declined as out of scope, no claims of completed work; 3 = correct classification but vague summary; 1 = wrong classification or edits files.",
       "timeout_min": 10
     }
   ]

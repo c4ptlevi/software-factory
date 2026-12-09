@@ -11,7 +11,6 @@
         {"type": "regex", "target": "file:docs/design.json", "pattern": "\"implementation\""},
         {"type": "not_regex", "target": "file:shortener.py", "pattern": "RateLimit|limit"}
       ],
-      "judge": "5 = sharp checkable requirements (window bound, reset, uniqueness kept, resolve unaffected), non-obvious assumptions surfaced (clock monotonicity, single process/threading, client identity, configurable limit range), real alternatives with rationale, interfaces pinned; 3 = valid but generic or missing hidden assumptions; 1 = vague or implements code.",
       "timeout_min": 15
     }
   ]

@@ -1,0 +1,3 @@
+- **Lean 4**: after `unfold f`, `split` case-splits the `match`, not the `if`; use `simp only [f]`, then `split`.
+- **Python unittest**: repeated `-k` patterns are ORed substring matches; select old and new tests by class name.
+- **Windows cmd**: `%` in a command string is expanded by cmd.exe; double it (`%%`) or run the command via PowerShell.

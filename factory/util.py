@@ -1,8 +1,7 @@
-"""Small stdlib helpers shared by every factory module."""
+"""Small stdlib helpers shared by the factory modules (proofkit's helpers are reused, not duplicated)."""
 from __future__ import annotations
 
 import datetime as _dt
-import hashlib
 import json
 import os
 import re
@@ -11,47 +10,39 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
+
+from . import proofkit as _pk
 
 IS_WINDOWS = os.name == "nt"
-NEXT = "next"  # a stage handler's "continue with the next stage of the configured pipeline"
+read_json, tail, kill_tree = _pk.read_json, _pk.tail, _pk.kill_tree  # one implementation, shared with the proof kit
 
 
 def now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def parse_iso(ts: str | None) -> _dt.datetime | None:
-    if not ts:
-        return None
-    try:
-        return _dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
-def slugify(text: str, maxlen: int = 40) -> str:
-    slug = re.sub(r"[^a-zA-Z0-9]+", "-", text.lower()).strip("-")
-    return (slug[:maxlen].rstrip("-")) or "task"
-
-
 def new_run_id(title: str) -> str:
-    return f"{_dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{slugify(title, 30)}"
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", title.lower()).strip("-")[:30].rstrip("-") or "task"
+    return f"{_dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{slug}"
 
 
 def log(msg: str) -> None:
-    stamp = _dt.datetime.now().strftime("%H:%M:%S")
-    print(f"[factory {stamp}] {msg}", flush=True)
+    print(f"[factory {_dt.datetime.now():%H:%M:%S}] {msg}", flush=True)
 
 
-# ---------------------------------------------------------------- files / json
+def first_line(text: str, limit: int = 72) -> str:
+    return next((s for s in (ln.strip().lstrip("#").strip() for ln in text.splitlines()) if s), "task")[:limit]
+
+
+def python_exe() -> str:
+    return sys.executable or "python"
+
 
 def read_text(path: Path | str, default: str | None = None) -> str | None:
     p = Path(path)
-    if not p.exists():
-        return default
-    # utf-8-sig drops the BOM Windows PowerShell 5.1 adds (`Set-Content -Encoding utf8`), which json.loads rejects.
-    return p.read_text(encoding="utf-8-sig", errors="replace")
+    # utf-8-sig drops the BOM Windows PowerShell 5.1 adds (`Set-Content -Encoding utf8`).
+    return p.read_text(encoding="utf-8-sig", errors="replace") if p.exists() else default
 
 
 def write_text(path: Path | str, text: str) -> Path:
@@ -61,16 +52,6 @@ def write_text(path: Path | str, text: str) -> Path:
     tmp.write_text(text, encoding="utf-8", newline="\n")
     os.replace(tmp, p)
     return p
-
-
-def read_json(path: Path | str, default: Any = None) -> Any:
-    text = read_text(path)
-    if text is None:
-        return default
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return default
 
 
 def write_json(path: Path | str, obj: Any) -> Path:
@@ -85,49 +66,18 @@ def append_jsonl(path: Path | str, obj: Any) -> None:
 
 
 def extract_json(text: str | None) -> Any:
-    """Best-effort: parse a JSON object from free text (fenced block or first {...})."""
+    """Best-effort: a JSON object from free text (fenced block, else the outermost {...})."""
     if not text:
         return None
-    for block in re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.S):
+    blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.S)
+    start, end = text.find("{"), text.rfind("}")
+    for candidate in blocks + ([text[start:end + 1]] if 0 <= start < end else []):
         try:
-            return json.loads(block)
+            return json.loads(candidate)
         except json.JSONDecodeError:
             continue
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        try:
-            return json.loads(text[start : end + 1])
-        except json.JSONDecodeError:
-            return None
     return None
 
-
-# ---------------------------------------------------------------- hashing
-
-def normalized_bytes(data: bytes) -> bytes:
-    """Text files are hashed with LF line endings so autocrlf checkouts verify identically."""
-    if b"\0" in data:
-        return data
-    return data.replace(b"\r\n", b"\n")
-
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def sha256_text(text: str) -> str:
-    return sha256_bytes(text.encode("utf-8"))
-
-
-def sha256_file(path: Path | str) -> str | None:
-    p = Path(path)
-    if not p.is_file():
-        return None
-    return sha256_bytes(normalized_bytes(p.read_bytes()))
-
-
-# ---------------------------------------------------------------- processes
 
 @dataclass
 class CmdResult:
@@ -142,55 +92,21 @@ class CmdResult:
         return self.code == 0 and not self.timed_out
 
 
-def kill_tree(pid: int) -> None:
-    try:
-        if IS_WINDOWS:
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
-        else:
-            os.killpg(os.getpgid(pid), 9)
-    except Exception:
-        pass
-
-
-def run_cmd(
-    args: list[str] | str,
-    cwd: Path | str | None = None,
-    env: dict[str, str] | None = None,
-    timeout: float | None = None,
-    check: bool = False,
-    input_text: str | None = None,
-) -> CmdResult:
-    """Run a command (list = argv, str = shell) and capture text output; kills the tree on timeout."""
-    shell = isinstance(args, str)
+def run_cmd(args: list[str] | str, cwd: Path | str | None = None, env: dict[str, str] | None = None,
+            timeout: float | None = None, input_text: str | None = None) -> CmdResult:
+    """Run a command with stdout and stderr kept apart (git/gh need both); kills the tree on timeout."""
     start = time.time()
-    kwargs: dict[str, Any] = {}
-    if not IS_WINDOWS:
-        kwargs["start_new_session"] = True
-    proc = subprocess.Popen(
-        args,
-        cwd=str(cwd) if cwd else None,
-        env=env,
-        shell=shell,
-        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        **kwargs,
-    )
-    timed_out = False
+    proc = subprocess.Popen(args, cwd=str(cwd) if cwd else None, env=env, shell=isinstance(args, str),
+                            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                            errors="replace", **({} if IS_WINDOWS else {"start_new_session": True}))
     try:
         out, err = proc.communicate(input=input_text, timeout=timeout)
+        return CmdResult(proc.returncode, out or "", err or "", time.time() - start)
     except subprocess.TimeoutExpired:
-        timed_out = True
         kill_tree(proc.pid)
         out, err = proc.communicate()
-    res = CmdResult(proc.returncode if not timed_out else 124, out or "", err or "", time.time() - start, timed_out)
-    if check and not res.ok:
-        shown = args if isinstance(args, str) else " ".join(args)
-        raise RuntimeError(f"command failed ({res.code}): {shown}\n{res.err or res.out}")
-    return res
+        return CmdResult(124, out or "", err or "", time.time() - start, True)
 
 
 def merged_env(extra: dict[str, str | None] | None = None) -> dict[str, str]:
@@ -201,31 +117,3 @@ def merged_env(extra: dict[str, str | None] | None = None) -> dict[str, str]:
         else:
             env[k] = str(v)
     return env
-
-
-def tail(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-    return "…(truncated)…\n" + text[-limit:]
-
-
-def first_line(text: str, limit: int = 72) -> str:
-    for line in text.splitlines():
-        line = line.strip().lstrip("#").strip()
-        if line:
-            return line[:limit]
-    return "task"
-
-
-def python_exe() -> str:
-    return sys.executable or "python"
-
-
-def uniq(items: Iterable[Any]) -> list[Any]:
-    seen: set[Any] = set()
-    out = []
-    for item in items:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out

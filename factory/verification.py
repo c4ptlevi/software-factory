@@ -1,46 +1,31 @@
-"""Verification orchestration around proofkit (Lean 4 + executable evidence).
+"""Run-level verification on top of proofkit (Lean 4 + executable evidence).
 
-  design phase  -> design.md + design.json: requirements R*, assumptions A*, decisions D*
-  verify phase  -> spec/Spec.lean (decisions = defs, assumptions = axioms, requirements = theorems)
-                   + verification-plan.json (lean_map, evidence, services) + the evidence tests
-  factory       -> check_plan (Lean kernel + traceability) -> freeze (hash lock + freeze commit) -> baseline
-  code/validate -> validate (lock restore, Lean re-check, evidence, mechanical statuses) -> proof.md
+  verify phase -> check_plan (Lean kernel + plan rules) -> freeze (hash lock) -> baseline
+  code phase   -> validate (Lean re-check, every evidence check, mechanical statuses) -> failure_report
+  publish      -> proof.json + the review (the PR description; also proof.md / verification-plan.md for the agents)
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from . import proofkit as pk
-from .config import get
-from .util import now_iso, read_json, read_text, run_cmd, sha256_text, write_text
+from .util import now_iso, read_json, read_text
 
-DESIGN_MD = "design.md"
-DESIGN_JSON = pk.DESIGN_FILE
-PLAN_FILE = pk.PLAN_FILE
-PLAN_MD = "verification-plan.md"
-LOCK_FILE = pk.LOCK_FILE
-BASELINE_FILE = "baseline.json"
-PROOF_JSON = pk.PROOF_JSON
-PROOF_MD = "proof.md"
-REPRODUCE = "reproduce_proof.py"
-SPEC_DIR = "spec"
-SPEC_MAIN = "Spec.lean"
-OK_REQ = {"proved", "proved-trusting", "tested"}
+DIR = ".factory"  # the factory's artifacts: committed in the worktree's own history, never in the PR
+DESIGN_MD, PLAN_MD, PROOF_MD, BASELINE_FILE = "design.md", "verification-plan.md", "proof.md", "baseline.json"
+KINDS = ("requirements", "assumptions", "decisions")
 
 
 @dataclass
 class Docs:
-    """Committed factory artifacts for one run inside the worktree."""
+    """Factory artifacts of one run inside the worktree."""
     worktree: Path
     run_id: str
-
-    @property
-    def rel(self) -> str:
-        return f"docs/factory/{self.run_id}"
+    rel = DIR
 
     @property
     def dir(self) -> Path:
@@ -54,424 +39,343 @@ class Docs:
 
 
 def load(docs: Docs) -> tuple[dict, dict]:
-    return read_json(docs.path(DESIGN_JSON), {}) or {}, read_json(docs.path(PLAN_FILE), {}) or {}
+    return read_json(docs.path(pk.DESIGN_FILE)) or {}, read_json(docs.path(pk.PLAN_FILE)) or {}
 
 
-def spec_location(plan: dict, docs: Docs) -> tuple[Path, str, list[str] | None, str]:
+def spec_of(plan: dict, docs: Docs) -> tuple[Path, str, str]:
+    """(spec dir, main file, repo-relative spec dir) from plan.spec."""
     spec = plan.get("spec") or {}
-    rel = str(spec.get("dir", SPEC_DIR)).replace("\\", "/").strip("/") or SPEC_DIR
-    if not pk._rel_ok(rel):
-        rel = SPEC_DIR
-    return docs.dir / rel, spec.get("main", SPEC_MAIN), spec.get("roots"), f"{docs.rel}/{rel}"
+    rel = str(spec.get("dir") or "spec").replace("\\", "/").strip("/")
+    rel = rel if pk.rel_ok(rel) else "spec"
+    return docs.dir / rel, str(spec.get("main") or "Spec.lean"), f"{docs.rel}/{rel}"
 
 
-def lean_kwargs(cfg: dict) -> dict:
-    return {"timeout": float(get(cfg, "lean.timeout_sec", 900)), "lean": get(cfg, "lean.lean"), "lake": get(cfg, "lean.lake")}
+def spec_text(plan: dict, docs: Docs) -> str:
+    spec_dir, main, _ = spec_of(plan, docs)
+    return read_text(spec_dir / main, "")
 
 
-def toolchain_id(cfg: dict) -> str | None:
-    if get(cfg, "lean.toolchain"):
-        return get(cfg, "lean.toolchain")
-    lean = pk.find_tool("lean", get(cfg, "lean.lean"))
-    if not lean:
-        return None
-    res = run_cmd([lean, "--version"], timeout=300)
-    m = re.search(r"version (\d+\.\d+\.\d+(?:-rc\d+)?)", res.out or "")
-    return f"leanprover/lean4:v{m.group(1)}" if m else None
-
-
-def ensure_toolchain(spec_dir: Path, cfg: dict) -> None:
-    """Pin the Lean version next to the spec so reviewers check with the same kernel."""
-    if spec_dir.is_dir() and not (spec_dir / "lean-toolchain").exists():
-        tc = toolchain_id(cfg)
-        if tc:
-            write_text(spec_dir / "lean-toolchain", tc + "\n")
-
-
-def policy(cfg: dict) -> dict:
-    return {
-        "allow_manual": bool(get(cfg, "validation.allow_manual_evidence", False)),
-        "allow_trusted": bool(get(cfg, "validation.allow_trusted_assumptions", True)),
-        "allow_native": bool(get(cfg, "lean.allow_native_decide", False)),
-        "require_theorem_for": tuple(get(cfg, "validation.require_theorem_for", ["must"])),
-        "extra_axioms": list(get(cfg, "lean.extra_axioms", [])),
-    }
-
-
-# ====================================================================== plan check
-
-@dataclass
-class PlanCheck:
-    errors: list[str]
-    warnings: list[str]
-    lean: dict
-    analysis: dict
-
-    @property
-    def ok(self) -> bool:
-        return not self.errors
-
-
-def check_plan(docs: Docs, cfg: dict, work_dir: Path) -> PlanCheck:
+def check_plan(docs: Docs, cfg: dict) -> dict:
     design, plan = load(docs)
-    spec_dir, main, roots, _ = spec_location(plan, docs)
-    ensure_toolchain(spec_dir, cfg)
-    lean = pk.lean_check(spec_dir, main, roots, work_dir=work_dir, **lean_kwargs(cfg))
-    errors, warnings, analysis = pk.validate_plan(design, plan, lean, docs.worktree, **policy(cfg))
+    spec_dir, main, _ = spec_of(plan, docs)
+    lean = pk.lean_check(spec_dir, main, pk.lean_names(plan), cfg["lean"]["timeout_sec"], cfg["lean"]["lean"])
+    vcfg = cfg["validation"]
+    errors, warnings, analysis = pk.validate_plan(
+        design, plan, lean, docs.worktree, allow_trusted=vcfg["allow_trusted_assumptions"],
+        require_theorem_for=tuple(vcfg["require_theorem_for"]))
     if not docs.path(DESIGN_MD).is_file():
         errors.insert(0, f"{docs.relpath(DESIGN_MD)} is missing")
-    return PlanCheck(errors, warnings, lean, analysis)
+    return {"ok": not errors, "errors": errors, "warnings": warnings, "lean": lean, "analysis": analysis}
 
 
-def format_plan_check(pc: PlanCheck) -> str:
-    lines = ["# Plan check", "", "PASS" if pc.ok else f"FAIL: {len(pc.errors)} error(s)", ""]
-    if pc.lean.get("version"):
-        lines.append(f"Lean: {pc.lean['version']} ({pc.lean.get('mode')}, {pc.lean.get('duration')}s)")
-    if pc.errors:
-        lines += ["", "## Errors"] + [f"- {e}" for e in pc.errors]
-    if pc.warnings:
-        lines += ["", "## Warnings"] + [f"- {w}" for w in pc.warnings]
-    if pc.analysis.get("theorems"):
-        lines += ["", "## Theorems (Lean-reported dependencies)"]
-        for name, t in pc.analysis["theorems"].items():
-            lines.append(f"- {'ok ' if t['ok'] else 'BAD'} `{name}` depends on assumptions: "
-                         f"{', '.join(t['assumptions']) or 'none'}" + (f"; problems: {'; '.join(t['problems'])}" if t['problems'] else ""))
+def format_check(pc: dict) -> str:
+    lines = ["# Plan check", "", "PASS" if pc["ok"] else f"FAIL: {len(pc['errors'])} error(s)", "",
+             f"Lean: {pc['lean'].get('version')} ({pc['lean'].get('duration')}s)"]
+    for title, items in (("Errors", pc["errors"]), ("Warnings", pc["warnings"])):
+        lines += ["", f"## {title}"] + [f"- {x}" for x in items] if items else []
+    lines += ["", "## Theorems (assumptions each one uses, as reported by Lean)"]
+    for name, t in (pc["analysis"].get("theorems") or {}).items():
+        lines.append(f"- {'ok ' if t['ok'] else 'BAD'} `{name}`: {', '.join(t['assumptions']) or 'no assumption'}"
+                     + (f"; {'; '.join(t['problems'])}" if t["problems"] else ""))
     return "\n".join(lines) + "\n"
 
 
-# ====================================================================== freeze & baseline
+# ====================================================================== freeze, baseline, validation
 
-def freeze(plan: dict, docs: Docs, lean_version: str | None = None) -> dict:
-    _, _, _, spec_rel = spec_location(plan, docs)
+def freeze(plan: dict, docs: Docs, lean_version: str | None) -> dict:
+    _, _, spec_rel = spec_of(plan, docs)
     files = {rel: pk.digest_file(docs.worktree / rel) for rel in pk.lock_targets(plan, docs.rel, spec_rel, docs.worktree)}
-    digest = sha256_text("\n".join(f"{k}:{v}" for k, v in sorted(files.items())))
-    return {"version": 2, "run_id": docs.run_id, "created": now_iso(), "algorithm": "sha256 over LF-normalized text",
-            "lean_version": lean_version, "files": files, "lock_digest": digest, "freeze_commit": None}
+    digest = hashlib.sha256("\n".join(f"{k}:{v}" for k, v in sorted(files.items())).encode()).hexdigest()
+    return {"run_id": docs.run_id, "created": now_iso(), "lean_version": lean_version, "files": files,
+            "lock_digest": digest, "freeze_commit": None}
 
 
-def run_evidence(plan: dict, docs: Docs, cfg: dict, sandbox_root: Path, log_dir: Path,
-                 only: list[str] | None = None, echo=None, working: bool = False) -> dict[str, dict]:
-    return pk.run_evidence(plan, docs.worktree, sandbox_root=sandbox_root, log_dir=log_dir,
-                           default_timeout=float(get(cfg, "validation.default_timeout_sec", 600)),
-                           tail_chars=int(get(cfg, "validation.output_tail_chars", 3000)), only=only,
-                           env=get(cfg, "validation.env", {}) or {}, echo=echo, working=working)
+def run_evidence(plan: dict, docs: Docs, cfg: dict, sandbox: Path, only=None, echo=None) -> dict[str, dict]:
+    v = cfg["validation"]
+    return pk.run_evidence(plan, docs.worktree, sandbox=sandbox, only=only, echo=echo, timeout=v["default_timeout_sec"],
+                           tail_chars=v["output_tail_chars"], env=v["env"])
 
 
-def evaluate_baseline(design: dict, plan: dict, results: dict[str, dict], require_non_vacuous: bool,
-                      guards: set[str] | None = None) -> tuple[dict, list[str], list[str], list[str]]:
-    """Before implementation: new-behaviour checks must fail, environment assumptions/regression guards must hold.
-    `guards` are evidence ids already validated in an earlier round (PR revisions): passing is expected for them."""
-    guards = guards or set()
-    cats = {a["id"]: a.get("category") for a in pk._ids(design, "assumptions")}
-    verdicts: dict[str, str] = {}
-    errors: list[str] = []
-    warnings: list[str] = []
-    falsified: list[str] = []
+def baseline(design: dict, plan: dict, results: dict, guards=()) -> tuple[dict, list[str], list[str]]:
+    """Before implementation, checks of new behaviour (expect_baseline "fail") must fail, or they prove nothing, and
+    guards ("pass") must hold; a failing guard of an environment/domain assumption falsifies that assumption.
+    `guards` are evidence ids validated in an earlier PR revision: they may pass. Returns (verdicts, errors, falsified)."""
+    cats = {a["id"]: a.get("category") for a in pk.ids(design, "assumptions")}
+    verdicts, errors, falsified = {}, [], []
     for e in plan.get("evidence") or []:
         r = results.get(e.get("id"))
         if r is None:
-            verdicts[e.get("id")] = "n/a"
             continue
         expect = e.get("expect_baseline", "fail")
-        if expect == "fail" and e.get("id") in guards and r["passed"]:
-            verdicts[e["id"]] = "guard (validated in an earlier round)"
-            continue
-        env_asms = [t for t in e.get("validates") or [] if cats.get(t) in ("environment", "domain")]
         if expect == "fail":
-            verdicts[e["id"]] = "vacuous" if r["passed"] else "non-vacuous"
-            if r["passed"]:
-                msg = (f"{e['id']} already passes before implementation: it cannot distinguish the new behaviour "
-                       f"(tighten it, or set expect_baseline 'pass'/'any' if it is a guard)")
-                (errors if require_non_vacuous else warnings).append(msg)
+            verdicts[e["id"]] = "guard" if r["passed"] and e["id"] in guards else "vacuous" if r["passed"] else "fails"
+            if verdicts[e["id"]] == "vacuous":
+                errors.append(f"{e['id']} already passes before implementation, so it cannot show the new behaviour "
+                              f"(tighten it, or set expect_baseline \"pass\" if it is a guard)")
         elif expect == "pass":
             verdicts[e["id"]] = "holds" if r["passed"] else "broken"
             if not r["passed"]:
-                if env_asms:
-                    falsified += env_asms
-                    errors.append(f"{e['id']} falsifies assumption(s) {', '.join(env_asms)} before any code was written: "
-                                  f"the design rests on something untrue\n{pk.tail(r['output_tail'], 1200)}")
-                else:
-                    errors.append(f"{e['id']} must hold before the change (guard) but fails at baseline\n"
-                                  f"{pk.tail(r['output_tail'], 1200)}")
+                env = [t for t in e.get("validates") or [] if cats.get(t) in ("environment", "domain")]
+                falsified += env
+                errors.append((f"{e['id']} falsifies assumption(s) {', '.join(env)}" if env else f"guard {e['id']} fails")
+                              + f" before any code was written\n{pk.tail(r['output_tail'], 1200)}")
         else:
             verdicts[e["id"]] = "recorded"
-    baseline = {"created": now_iso(), "verdicts": verdicts,
-                "results": {k: {x: y for x, y in v.items() if x != "output_tail"} for k, v in results.items()}}
-    return baseline, errors, warnings, sorted(set(falsified))
+    return verdicts, errors, sorted(set(falsified))
 
 
-# ====================================================================== validation
-
-@dataclass
-class ValidationResult:
-    passed: bool
-    results: dict[str, dict]
-    status: dict
-    lean: dict
-    analysis: dict
-    plan_errors: list[str] = field(default_factory=list)
-    lock_mismatches: list[dict] = field(default_factory=list)
-    restored: list[str] = field(default_factory=list)
-    unrestorable: list[dict] = field(default_factory=list)
-    falsified: list[str] = field(default_factory=list)
-    commit: str | None = None
-    duration: float = 0.0
-
-    def counts(self) -> tuple[int, int]:
-        return sum(1 for r in self.results.values() if r["passed"]), len(self.results)
-
-
-def validate(docs: Docs, lock: dict, git: Any, cfg: dict, work_dir: Path, sandbox_root: Path, log_dir: Path,
-             echo=None, on_restore=None) -> ValidationResult:
+def validate(docs: Docs, lock: dict, cfg: dict, sandbox: Path, echo=None) -> dict:
+    """Lean re-check, plan rules, every evidence check and the derived statuses for the current working tree."""
     start = time.time()
-    mismatches = pk.check_lock(lock, docs.worktree)
-    restored: list[str] = []
-    if mismatches and lock.get("freeze_commit"):
-        restored = [m["file"] for m in mismatches]
-        git.restore_files(lock["freeze_commit"], restored)
-        if on_restore:
-            on_restore(restored)
-    unrestorable = pk.check_lock(lock, docs.worktree)
+    tampered = pk.check_lock(lock, docs.worktree)
+    pc = check_plan(docs, cfg)
     design, plan = load(docs)
-    spec_dir, main, roots, _ = spec_location(plan, docs)
-    lean = pk.lean_check(spec_dir, main, roots, work_dir=work_dir, **lean_kwargs(cfg))
-    plan_errors, _w, analysis = pk.validate_plan(design, plan, lean, docs.worktree, **policy(cfg))
-    results = run_evidence(plan, docs, cfg, sandbox_root, log_dir, echo=echo)
-    status = pk.evaluate(design, plan, analysis, results, lean.get("ok", False))
-    passed = status["verdict"] == "pass" and not unrestorable and not plan_errors
-    return ValidationResult(passed, results, status, lean, analysis, plan_errors, mismatches, restored, unrestorable,
-                            pk.falsified_environment(design, status), duration=round(time.time() - start, 2))
+    results = run_evidence(plan, docs, cfg, sandbox, echo=echo)
+    status = pk.evaluate(design, plan, pc["analysis"], results, pc["lean"]["ok"])
+    return {"passed": status["verdict"] == "pass" and pc["ok"] and not tampered, "tampered": tampered,
+            "plan_errors": pc["errors"], "lean": pc["lean"], "analysis": pc["analysis"], "results": results,
+            "status": status, "falsified": pk.falsified_environment(status, plan, results),
+            "duration": round(time.time() - start, 2)}
 
 
-def _by_id(design: dict, key: str) -> dict[str, dict]:
-    return {x["id"]: x for x in pk._ids(design, key)}
+def counts(vr: dict) -> tuple[int, int]:
+    return sum(1 for r in vr["results"].values() if r["passed"]), len(vr["results"])
 
 
-def failure_report(design: dict, plan: dict, vr: ValidationResult) -> str:
-    ok, total = vr.counts()
+def failure_report(design: dict, plan: dict, vr: dict) -> str:
+    ok, total = counts(vr)
+    text = {x["id"]: x for k in ("requirements", "assumptions", "decisions") for x in pk.ids(design, k)}
+    st = vr["status"]
+    lines = ["# Validation failure report", "", f"{ok}/{total} evidence checks pass; Lean "
+             + ("ok" if vr["lean"].get("ok") else "FAILED") + "."]
+    if vr.get("restored"):
+        lines += ["", "## Frozen files you modified were RESTORED (fix the implementation instead)"]
+        lines += [f"- `{f}`" for f in vr["restored"]]
+    if vr["plan_errors"]:
+        lines += ["", "## Lean / plan errors"] + [f"- {e}" for e in vr["plan_errors"][:30]]
+    for group, bad in (("assumptions", {"violated"}), ("decisions", {"failed"}), ("requirements", {"failed", "unverified"})):
+        rows = [(i, v) for i, v in st[group].items() if v["status"] in bad]
+        if rows:
+            lines += ["", f"## {group.capitalize()} not upheld"]
+        for i, v in rows:
+            t = text.get(i, {})
+            why = (" (an environment/domain fact is false: the DESIGN is wrong, not the code)" if i in vr["falsified"]
+                   else "")
+            lines.append(f"- **{i}** {v['status']}: {t.get('statement') or t.get('text') or t.get('title') or ''}{why}; "
+                         f"evidence {', '.join(v.get('evidence') or []) or '-'}")
     items = {e.get("id"): e for e in plan.get("evidence") or [] if isinstance(e, dict)}
-    asms, decs, reqs = _by_id(design, "assumptions"), _by_id(design, "decisions"), _by_id(design, "requirements")
-    lines = ["# Validation failure report", "", f"{ok}/{total} evidence checks passed; Lean "
-             + ("ok" if vr.lean.get("ok") else "FAILED") + "."]
-    if vr.restored:
-        lines += ["", "## Frozen verification files were modified and have been RESTORED",
-                  "Do not edit them; fix the implementation instead:"] + [f"- `{f}`" for f in vr.restored]
-    if vr.plan_errors:
-        lines += ["", "## Plan / Lean errors"] + [f"- {e}" for e in vr.plan_errors[:30]]
-    violated = [a for a, v in vr.status.get("assumptions", {}).items() if v["status"] == "violated"]
-    if violated:
-        lines += ["", "## Violated assumptions"]
-        for a in violated:
-            info = asms.get(a, {})
-            note = (" (environment/domain fact: the DESIGN is wrong, not the code)" if a in vr.falsified
-                    else " (the implementation does not conform to the model)")
-            lines.append(f"- **{a}** [{info.get('category')}] {info.get('statement', '')}{note}; evidence "
-                         + ", ".join(vr.status['assumptions'][a]['evidence']))
-    bad_dec = [d for d, v in vr.status.get("decisions", {}).items() if v["status"] == "failed"]
-    if bad_dec:
-        lines += ["", "## Decisions not upheld"] + [f"- **{d}** {decs.get(d, {}).get('title', '')}" for d in bad_dec]
-    bad_req = [r for r, v in vr.status.get("requirements", {}).items() if v["status"] not in OK_REQ]
-    if bad_req:
-        lines += ["", "## Requirements not established"]
-        lines += [f"- **{r}** ({vr.status['requirements'][r]['status']}) {reqs.get(r, {}).get('text', '')}" for r in bad_req]
-    for eid, r in vr.results.items():
-        if r["passed"]:
-            continue
-        e = items.get(eid, {})
-        lines += ["", f"## {eid} FAILED [{e.get('kind')}] validates {', '.join(e.get('validates') or [])}",
-                  f"- {e.get('title', '')}", f"- command: `{r['command']}` in {r['location']} "
-                  f"(exit {r['exit_code']}{', timed out' if r['timed_out'] else ''})"]
-        if r.get("regex_ok") is False:
-            lines.append(f"- expected output to match: `{e.get('expect_output_regex')}`")
-        lines += ["", "```text", r["output_tail"].strip()[-2500:], "```"]
+    for eid, r in vr["results"].items():
+        if not r["passed"]:
+            e = items.get(eid, {})
+            lines += ["", f"## {eid} FAILED [{e.get('kind')}] validates {', '.join(e.get('validates') or [])}",
+                      f"`{r['command']}` in {r['location']}: exit {r['exit_code']}"
+                      + (", timed out" if r["timed_out"] else "")
+                      + (f", output did not match `{e.get('expect_output_regex')}`" if r["regex_ok"] is False else ""),
+                      "", "```text", r["output_tail"].strip()[-2500:], "```"]
     return "\n".join(lines) + "\n"
 
 
-# ====================================================================== rendering
-
-def _cell(text: Any, limit: int = 160) -> str:
-    s = str(text if text is not None else "").replace("\n", " ").replace("|", "\\|")
-    return s if len(s) <= limit else s[: limit - 1] + "…"
-
-
-def _cmd(e: dict) -> str:
-    c = e.get("command", "")
-    return c if isinstance(c, str) else " ".join(c)
+def baseline_report(plan: dict, verdicts: dict, errors: list[str], falsified: list[str]) -> str:
+    lines = ["# Baseline (before implementation)", "", "Checks of new behaviour must FAIL now; guards and environment "
+             "assumptions must PASS now.", "", "| Evidence | Expected | Verdict |", "|---|---|---|"]
+    lines += [f"| {e.get('id')} | {e.get('expect_baseline', 'fail')} | {verdicts.get(e.get('id'))} |"
+              for e in plan.get("evidence") or [] if isinstance(e, dict)]
+    if falsified:
+        lines += ["", f"## Falsified assumptions: {', '.join(falsified)}"]
+    return "\n".join(lines + (["", "## Errors"] + [f"- {x}" for x in errors] if errors else [])) + "\n"
 
 
-def _decls(lean: dict) -> dict[str, dict]:
-    return {d["name"]: d for d in lean.get("decls") or []}
+# ====================================================================== the review (PR description)
+# Depth follows the work: its kind decides what leads (examples, before/after, "behaviour unchanged"), its size
+# decides which sections are visible. The formal detail (checks, design, Lean) is always there, folded.
+
+WORK = {  # kind of change -> (badge, first column of the examples, what a check that failed on the old code shows)
+    "feature": ("✨ Feature", "Example", "failed before this change"),
+    "fix": ("🐛 Fix", "Case", "reproduced the bug before this change"),
+    "refactor": ("♻️ Refactor", "Case", "failed before this change"),
+    "perf": ("⚡ Performance", "Benchmark", "missed the target before this change"),
+    "docs": ("📝 Docs", "Example", "failed before this change"),
+    "chore": ("🔧 Chore", "Example", "failed before this change"),
+}
+SIZES = (("small", 150, 4), ("medium", 600, 15), ("large", float("inf"), float("inf")))  # (size, max lines, max files)
+LAYOUT = {  # the visible sections for each size; everything else is folded
+    "small": ("lead", "examples", "verdict", "choices", "gaps"),
+    "medium": ("lead", "examples", "verdict", "guarantees", "decisions", "files", "gaps"),
+    "large": ("lead", "diagram", "examples", "verdict", "guarantees", "decisions", "files", "gaps"),
+}
+PLAIN = {"proved": "proved for every input", "proved-trusting": "proved, trusting an unchecked assumption",
+         "tested": "tested", "failed": "failed", "unverified": "not verified", "planned": "planned",
+         "violated": "violated", "trusted": "trusted, not checked", "unvalidated": "not checked"}
+OK = {"proved", "tested", "validated", "defined"}
+ICON = {"ok": "✅", "warn": "⚠️", "bad": "❌", "plan": "▫️"}
 
 
-def render_plan_md(design: dict, plan: dict, pc: PlanCheck, lock: dict | None, spec_rel: str) -> str:
-    decls = _decls(pc.lean)
-    lmap = plan.get("lean_map") or {}
-    evidence = [e for e in plan.get("evidence") or [] if isinstance(e, dict)]
-    by_target: dict[str, list[dict]] = {}
-    for e in evidence:
-        for t in e.get("validates") or []:
-            by_target.setdefault(t, []).append(e)
-    ev_ref = lambda i: ", ".join(f"{e['id']} ({e.get('kind')})" for e in by_target.get(i, [])) or "—"
-    lines = [f"# Verification plan: {design.get('title', '')}", "",
-             "Frozen before implementation. The design argument is written in Lean 4 "
-             f"(`{spec_rel}`) and kernel-checked: requirements are theorems, decisions are definitions, "
-             "assumptions are axioms. Lean reports which assumptions each theorem depends on; executable "
-             "evidence then validates every assumption, decision and requirement against the implementation.", ""]
-    if lock:
-        lines += [f"Lock `{lock.get('lock_digest', '')[:16]}…` over {len(lock.get('files', {}))} files · "
-                  f"{pc.lean.get('version') or 'Lean ?'}", ""]
-    lines += ["## Assumptions (what must be true for the design to work)", "",
-              "| ID | Category | Statement | Lean axiom | Validated by | Baseline |", "|---|---|---|---|---|---|"]
-    for a in pk._ids(design, "assumptions"):
-        names = lmap.get(a["id"]) or []
-        base = ", ".join(sorted({e.get("expect_baseline", "fail") for e in by_target.get(a["id"], [])})) or "—"
-        trusted = (plan.get("trusted") or {}).get(a["id"])
-        lines.append(f"| {a['id']} | {a.get('category')} | {_cell(a.get('statement'), 220)} | "
-                     f"{', '.join(f'`{n}`' for n in names) or '—'} | {ev_ref(a['id'])}"
-                     f"{' · trusted: ' + _cell(trusted, 120) if trusted else ''} | {base} |")
-    lines += ["", "## Decisions", "", "| ID | Decision | Lean definition | Used by theorems | Validated by |", "|---|---|---|---|---|"]
-    for d in pk._ids(design, "decisions"):
-        info = pc.analysis.get("decisions", {}).get(d["id"], {})
-        lines.append(f"| {d['id']} | {_cell(d.get('title') or d.get('choice'), 160)} | "
-                     f"{', '.join(f'`{n}`' for n in lmap.get(d['id']) or []) or '—'} | "
-                     f"{', '.join(f'`{t}`' for t in info.get('theorems', [])) or '—'} | {ev_ref(d['id'])} |")
-    lines += ["", "## Requirements", "", "| ID | Priority | Requirement | Lean theorem | Depends on | Validated by |",
-              "|---|---|---|---|---|---|"]
-    for r in pk._ids(design, "requirements"):
-        info = pc.analysis.get("requirements", {}).get(r["id"], {})
-        waiver = (plan.get("waivers") or {}).get(r["id"])
-        thm = ", ".join(f"`{t}`" for t in info.get("theorems", [])) or (f"waived: {_cell(waiver, 100)}" if waiver else "—")
-        lines.append(f"| {r['id']} | {r.get('priority', 'must')} | {_cell(r.get('text'), 200)} | {thm} | "
-                     f"{', '.join(info.get('assumptions', [])) or '—'} | {ev_ref(r['id'])} |")
-    thms = pc.analysis.get("theorems") or {}
-    if thms or any(lmap.get(a["id"]) for a in pk._ids(design, "assumptions")):
-        lines += ["", "## Formal statements (from the Lean kernel)", "", "```lean"]
-        for a in pk._ids(design, "assumptions"):
-            for n in lmap.get(a["id"]) or []:
-                if n in decls:
-                    lines.append(f"axiom {n} : {decls[n]['type']}    -- {a['id']}")
-        for name, t in thms.items():
-            lines.append(f"theorem {name} : {t.get('type')}")
-            lines.append(f"  -- depends on: {', '.join(t['assumptions']) or 'no assumptions'}")
-        lines.append("```")
-    lines += ["", "## Evidence plan", "", "| ID | Kind | Validates | Title | Where | Services | Baseline | Command |",
-              "|---|---|---|---|---|---|---|---|"]
-    for e in evidence:
-        lines.append(f"| {e.get('id')} | {e.get('kind')} | {', '.join(e.get('validates') or [])} | {_cell(e.get('title'), 100)} | "
-                     f"{'sandbox' if e.get('sandbox') else 'repo'} | {', '.join(e.get('services') or []) or '—'} | "
-                     f"{e.get('expect_baseline', 'fail')} | `{_cell(_cmd(e), 110)}` |")
-    if plan.get("services"):
-        lines += ["", "## Services", ""] + [f"- **{s.get('id')}**: `{_cell(_cmd(s), 120)}` ready via "
-                                           f"{s.get('ready_url') or s.get('ready_port') or s.get('ready_regex') or 'warmup'}"
-                                           for s in plan["services"]]
-    for key, title in (("waivers", "Waivers (requirements without a theorem)"), ("trusted", "Trusted assumptions")):
-        if plan.get(key):
-            lines += ["", f"## {title}", ""] + [f"- **{k}**: {v}" for k, v in plan[key].items()]
-    if pc.warnings:
-        lines += ["", "## Plan-check warnings", ""] + [f"- {w}" for w in pc.warnings]
-    if design.get("out_of_scope") or plan.get("out_of_scope"):
-        lines += ["", "## Out of scope", ""] + [f"- {x}" for x in (design.get("out_of_scope") or []) + (plan.get("out_of_scope") or [])]
-    return "\n".join(lines) + "\n"
+def short(text, limit: int) -> str:
+    """One line of at most `limit` characters: the first sentence if it fits, else its leading clauses."""
+    s = " ".join(str(text or "").split())
+    first = re.split(r"(?<!e\.g)(?<!i\.e)\.\s+(?=[A-Z`])", s, maxsplit=1)[0].rstrip(".")
+    if len(s) <= limit or len(first) <= limit:
+        return s if len(s) <= limit else first
+    cut = max(first.rfind("; ", 0, limit), first.rfind(", ", 0, limit))
+    return first[:cut] if cut > limit // 2 else s[:limit - 1].rsplit(" ", 1)[0].rstrip(",;:.") + "…"
 
 
-def build_proof(meta: dict, design: dict, plan: dict, lock: dict, baseline: dict | None, vr: ValidationResult, cfg: dict) -> dict:
-    thms = {n: {k: t[k] for k in ("ok", "axioms", "assumptions", "problems", "type", "line")}
-            for n, t in (vr.analysis.get("theorems") or {}).items()}
-    return {
-        "version": 2, "generated": now_iso(), **meta, "verdict": "pass" if vr.passed else "fail",
-        "policy": {k: (list(v) if isinstance(v, tuple) else v) for k, v in policy(cfg).items()},
-        "lock": {"digest": lock.get("lock_digest"), "files": len(lock.get("files", {})),
-                 "freeze_commit": lock.get("freeze_commit"), "mismatches_found": vr.lock_mismatches,
-                 "restored": vr.restored, "unrestorable": vr.unrestorable},
-        "lean": {"ok": vr.lean.get("ok"), "version": vr.lean.get("version"), "mode": vr.lean.get("mode"),
-                 "duration": vr.lean.get("duration"), "theorems": thms, "decls": vr.lean.get("decls"),
-                 "errors": vr.lean.get("errors")},
-        "plan_errors": vr.plan_errors,
-        "baseline": (baseline or {}).get("verdicts", {}),
-        "status": vr.status,
-        "evidence": {k: {x: y for x, y in v.items() if x != "output_tail"} for k, v in vr.results.items()},
-        "design": {"requirements": pk._ids(design, "requirements"), "assumptions": pk._ids(design, "assumptions"),
-                   "decisions": pk._ids(design, "decisions")},
-    }
+def clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "\n\n…(truncated)"
 
 
-_MARK = {"proved": "✅ proved", "proved-trusting": "✅ proved (trusting)", "tested": "🧪 tested",
-         "validated": "✅ validated", "trusted": "⚠️ trusted", "violated": "❌ violated", "failed": "❌ failed",
-         "proved+tested": "✅ proved + tested", "unverified": "❔ unverified", "unvalidated": "❔ unvalidated",
-         "planned": "planned"}
+def more(items: list[str], n: int) -> str:
+    return ", ".join(items[:n]) + (f" +{len(items) - n} more" if len(items) > n else "")
 
 
-def render_proof_md(proof: dict, docs_rel: str, spec_rel: str) -> str:
-    st = proof["status"]
-    reqs, asms, decs = st["requirements"], st["assumptions"], st["decisions"]
-    design = proof["design"]
-    text = {x["id"]: x for x in design["requirements"] + design["assumptions"] + design["decisions"]}
-    ev = proof["evidence"]
-    n_ok = sum(1 for r in ev.values() if r["passed"])
-    proved = sum(1 for v in reqs.values() if v["status"].startswith("proved"))
-    verdict = ("✅ **Verified**" if proof["verdict"] == "pass" else "❌ **Not verified**")
-    lock = proof["lock"]
-    lean = proof["lean"]
-    lines = [
-        f"# Verification proof: {proof.get('title', '')}", "",
-        f"> software-factory run `{proof.get('run_id')}` · commit `{(proof.get('validated_commit') or 'n/a')[:12]}` · "
-        f"{lean.get('version') or 'Lean n/a'} · {proof['generated']}", "",
-        f"{verdict}: {proved}/{len(reqs)} requirements proved, "
-        f"{sum(1 for v in reqs.values() if v['status'] == 'tested')} tested; "
-        f"{sum(1 for v in asms.values() if v['status'] == 'validated')}/{len(asms)} assumptions validated; "
-        f"{n_ok}/{len(ev)} evidence checks pass; Lean kernel check {'✅' if lean.get('ok') else '❌'}.", "",
-        "**How to read this.** The design argument is machine-checked by Lean 4: each requirement is a theorem proved "
-        "from the design decisions (definitions) and explicitly stated assumptions (axioms), and Lean reports exactly "
-        "which assumptions each proof depends on. Executable evidence then validates those assumptions, decisions and "
-        "requirements against the real implementation. A requirement is *proved* when its theorem checks **and** every "
-        "assumption it depends on is validated by passing evidence.", "",
-        "## Requirements", "", "| ID | Requirement | Lean theorem | Depends on | Evidence | Status |", "|---|---|---|---|---|---|"]
-    for rid, v in reqs.items():
-        deps = ", ".join(f"{a} {'✅' if s == 'validated' else '⚠️' if s == 'trusted' else '❌'}" for a, s in v["assumptions"].items())
-        thm = ", ".join(f"`{t}`" for t in v["theorems"]) or (f"waived: {_cell(v.get('waiver'), 80)}" if v.get("waiver") else "—")
-        lines.append(f"| {rid} ({v['priority']}) | {_cell(text.get(rid, {}).get('text'), 160)} | {thm} | {deps or '—'} | "
-                     f"{', '.join(v['evidence']) or '—'} | {_MARK.get(v['status'], v['status'])} |")
-    lines += ["", "## Assumptions", "", "| ID | Category | Statement | Lean | Evidence | Status |", "|---|---|---|---|---|---|"]
-    for aid, v in asms.items():
-        lines.append(f"| {aid} | {v.get('category')} | {_cell(text.get(aid, {}).get('statement'), 180)} | "
-                     f"{', '.join(f'`{n}`' for n in v.get('lean') or []) or '—'} | "
-                     f"{', '.join(v['evidence']) or (('trusted: ' + _cell(v.get('trusted'), 80)) if v.get('trusted') else '—')} | "
-                     f"{_MARK.get(v['status'], v['status'])} |")
-    lines += ["", "## Decisions", "", "| ID | Decision | Lean | Used by theorems | Evidence | Status |", "|---|---|---|---|---|---|"]
-    for did, v in decs.items():
-        t = text.get(did, {})
-        lines.append(f"| {did} | {_cell(t.get('title') or t.get('choice'), 140)} | {', '.join(f'`{n}`' for n in v.get('lean') or []) or '—'} | "
-                     f"{', '.join(f'`{n}`' for n in v.get('theorems') or []) or '—'} | {', '.join(v['evidence']) or '—'} | "
-                     f"{_MARK.get(v['status'], v['status'])} |")
-    lines += ["", "## Evidence", "", "| ID | Kind | Where | Baseline | Result | Time | Output sha256 |", "|---|---|---|---|---|---|---|"]
-    for eid, r in ev.items():
-        lines.append(f"| {eid} | {r.get('kind')} | {r.get('location')} | {proof['baseline'].get(eid, 'n/a')} | "
-                     f"{'✅ pass' if r['passed'] else '❌ fail'} (exit {r['exit_code']}) | {r['duration']}s | `{r['output_sha256'][:12]}` |")
-    lines += ["", "## Lean theorems", "", f"Spec: `{spec_rel}` · {lean.get('mode')} mode · {lean.get('duration')}s", "", "```lean"]
-    for name, t in lean.get("theorems", {}).items():
-        lines.append(f"theorem {name} : {t.get('type')}")
-        lines.append(f"  -- axioms: {', '.join(t['axioms']) or 'none'}" + ("" if t["ok"] else f"  !! {'; '.join(t['problems'])}"))
-    lines.append("```")
-    if lean.get("errors"):
-        lines += ["", "Lean errors:"] + [f"- {e.get('file')}:{e.get('line')}: {_cell(e.get('message'), 300)}" for e in lean["errors"]]
-    base_counts: dict[str, int] = {}
-    for v in proof["baseline"].values():
-        base_counts[v] = base_counts.get(v, 0) + 1
-    lines += ["", "## Chain of custody", "", "| Step | Evidence |", "|---|---|",
-              f"| Design + spec + evidence frozen before implementation | freeze commit `{(lock.get('freeze_commit') or 'n/a')[:12]}` "
-              f"is an ancestor of the validated commit |",
-              f"| Frozen files unchanged | lock `{(lock.get('digest') or '')[:16]}…` over {lock.get('files')} files: "
-              + ("verified ✅" if not lock.get("mismatches_found") else
-                 f"{len(lock['mismatches_found'])} modified file(s) restored from the freeze commit before validation ⚠️") + " |",
-              f"| Baseline (before implementation) | " + (", ".join(f"{k}: {v}" for k, v in sorted(base_counts.items())) or "n/a") + " |",
-              f"| Final validation | Lean {'ok' if lean.get('ok') else 'FAILED'}, {n_ok}/{len(ev)} evidence checks |"]
-    if proof.get("plan_errors"):
-        lines += ["", "## Plan errors at validation", ""] + [f"- {_cell(e, 300)}" for e in proof["plan_errors"]]
-    lines += ["", "## Reproduce", "", "```bash", f"python {docs_rel}/{REPRODUCE}            # lock + Lean + evidence",
-              f"python {docs_rel}/{REPRODUCE} --no-evidence  # only the Lean kernel check", "```",
-              "", "Requires git, python 3.10+ and Lean 4 (elan) for the kernel check."]
-    return "\n".join(lines) + "\n"
+def table(head, rows, limit: int = 140) -> list[str]:
+    return (["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+            + ["| " + " | ".join(short(c, limit).replace("|", "\\|") for c in r) + " |" for r in rows])
 
 
-def reproduce_script() -> str:
-    return read_text(Path(pk.__file__)) or ""
+def tone(status: str) -> str:
+    return "ok" if status in OK else "bad" if status in ("failed", "violated") else "plan" if status == "planned" else "warn"
+
+
+def folded(summary: str, lines: list[str]) -> list[str]:
+    return ["", f"<details><summary>{summary}</summary>", "", *lines, "", "</details>"]
+
+
+def norm(path) -> str:
+    return str(path).replace("\\", "/").removeprefix("./")
+
+
+class Review:
+    """The reviewer's page. results=None renders the frozen plan (the coder's view); diff=None shows every section.
+    `diff` is [(path, added, deleted)] of the published change: its volume picks the layout."""
+
+    def __init__(self, docs: Docs, check: dict, status: dict, results: dict | None = None, before: dict | None = None,
+                 diff: list | None = None, rev: int = 0):
+        self.design, self.plan = load(docs)
+        self.check, self.status, self.results, self.before, self.diff, self.rev = check, status, results, before or {}, diff, rev
+        self.design_md, self.spec = read_text(docs.path(DESIGN_MD), ""), spec_text(self.plan, docs)
+        self.items = {x["id"]: x for k in KINDS for x in pk.ids(self.design, k)}
+        self.work = WORK[self.design["kind"]]
+        lines, files = sum(a + d for _, a, d in diff or []), len(diff or [])
+        self.size = "large" if diff is None else next(n for n, ml, mf in SIZES if lines <= ml and files <= mf)
+
+    def title(self, i: str) -> str:
+        x = self.items[i]
+        return x.get("title") or short(x.get("text") or x.get("statement") or x.get("choice"), 60)
+
+    # ---------------------------------------------------------------- visible sections
+    def lead(self) -> list[str]:
+        stat = (f" · {len(self.diff)} file{'s' * (len(self.diff) > 1)}, +{sum(a for _, a, _ in self.diff)} "
+                f"−{sum(d for _, _, d in self.diff)}") if self.diff else ""
+        again = f" · revision {self.rev}, after review feedback" if self.rev else ""
+        return [f"**{self.work[0]}**{stat}{again}", "", short(self.design["summary"], 400)]
+
+    def examples(self) -> list[str]:
+        ex = (self.design.get("examples") or [])[:5]
+        old = any(e.get("before") for e in ex)
+        return table([self.work[1], *(["Before", "After"] if old else ["Result"])],
+                     [[e["case"], *([e.get("before", "")] if old else []), e["after"]] for e in ex], 90) if ex else []
+
+    def verdict(self) -> list[str]:
+        ev, reqs = self.plan["evidence"], self.status["requirements"].values()
+        if self.results is None:
+            return [f"📋 **Plan** · {len(ev)} checks written and frozen before the code · "
+                    f"{sum(bool(v['theorems']) for v in reqs)} rules to prove in Lean"]
+        ok = [e["id"] for e in ev if self.results[e["id"]]["passed"]]
+        red = sum(self.before.get(e) == "fails" for e in ok)
+        kept = sum(self.before.get(e) in ("holds", "guard") for e in ok)
+        proved = sum(v["status"].startswith("proved") for v in reqs)
+        parts = ["✅ **Verified**" if self.status["verdict"] == "pass" else "❌ **Not verified**",
+                 f"{len(ok)}/{len(ev)} checks pass"]
+        parts += [text for n, text in ((red, f"{red} {self.work[2]}"), (kept, f"{kept} passed before and after"),
+                                       (proved, f"{proved} rules proved for every input")) if n]
+        return [" · ".join(parts)]
+
+    def guarantees(self) -> list[str]:
+        reqs = self.status["requirements"]
+        bridge = {e for v in reqs.values() if v["status"].startswith("proved") for a in v["assumptions"]
+                  for e in self.status["assumptions"][a]["evidence"]}
+        return (["**What is guaranteed**", ""]
+                + [f"- {ICON[tone(v['status'])]} {self.title(r)} — {PLAIN[v['status']]}" for r, v in reqs.items()]
+                + ([f"<sub>Proved = a Lean proof about a model of the code; {len(bridge)} checks confirm the code "
+                    "behaves like the model.</sub>"] if bridge else []))
+
+    def choices(self) -> list[str]:
+        decs = pk.ids(self.design, "decisions")
+        return (["**Decisions**", ""] + [f"- **{self.title(d['id'])}** — {short(d['rationale'], 140)}" for d in decs[:3]]
+                + ([f"- …and {len(decs) - 3} more in the design"] if len(decs) > 3 else []))
+
+    def decisions(self) -> list[str]:
+        alt = lambda a: short(a[0], 60) + (f" (+{len(a) - 1})" if len(a) > 1 else "") if a else "—"  # noqa: E731
+        return ["**Decisions**", ""] + table(("Decision", "Instead of", "Why"), [
+            (self.title(d["id"]), alt(d.get("alternatives") or []), d["rationale"]) for d in pk.ids(self.design, "decisions")])
+
+    def files(self) -> list[str]:
+        """Where to look, in reading order: the design's components, then the tests, then anything else changed."""
+        stat = {p: f"`{p}` +{a} −{d}" for p, a, d in self.diff or []}
+        groups = [(f"**{c['name']}** — {short(c.get('responsibility'), 80)}", [norm(f) for f in c.get("files") or []])
+                  for c in self.design.get("components") or []]
+        groups += [("**Tests**, written before the code", sorted({norm(f) for e in self.plan["evidence"]
+                                                                   for f in e.get("files") or []}))]
+        picked, seen = [], set()
+        for label, files in groups:
+            fs = [f for f in dict.fromkeys(files) if f not in seen and (f in stat or self.diff is None)]
+            seen.update(fs)
+            picked.append((label, fs))
+        picked.append(("Other", [f for f in stat if f not in seen]))
+        lines = [f"{label} · {more([stat.get(f, f'`{f}`') for f in fs], 4)}" for label, fs in picked if fs]
+        return ["**Where to look**", "", *(f"{i}. {line}" for i, line in enumerate(lines, 1))]
+
+    def gaps(self) -> list[str]:
+        """What a reviewer must take on trust: Lean errors, anything not proved/tested, trusted or waived items."""
+        out = [f"- ❌ Lean: {short(e, 200)}" for e in (self.check["lean"].get("errors") or [])[:3]]
+        out += [f"- {ICON[tone(v['status'])]} **{self.title(i)}**: {PLAIN.get(v['status'], v['status'])}"
+                + (f" — {short(v.get('trusted') or v.get('waiver'), 140)}" if v.get("trusted") or v.get("waiver") else "")
+                for k in KINDS for i, v in self.status[k].items() if v["status"] not in OK | {"planned"} or v.get("waiver")]
+        return ["**⚠️ Needs your judgement**", "", *out] if out else []
+
+    def diagram(self) -> list[str]:
+        m = re.search(r"```mermaid\n.*?```", self.design_md, re.S)
+        return [m.group(0)] if m else []
+
+    # ---------------------------------------------------------------- folded detail
+    def checks(self) -> list[str]:
+        icon = lambda bad: ICON["bad" if bad else "ok"]  # noqa: E731
+        rows = []
+        for e in self.plan["evidence"]:
+            cmd = e["command"] if isinstance(e["command"], str) else " ".join(e["command"])
+            run = "factory-only check (not in this PR)" if DIR in cmd else f"`{short(cmd, 90).replace('`', '')}`"
+            old = self.before.get(e["id"])
+            new = (self.results or {}).get(e["id"])
+            rows.append(f"| **{e['id']}** {short(e.get('title'), 70)} ({e['kind']})<br>{run} "
+                        f"| {'·' if old in (None, 'recorded') else icon(old in ('fails', 'broken'))} → "
+                        f"{'·' if new is None else icon(not new['passed'])} |")
+        return ["| Check | Old → new code |", "|---|---|", *rows]
+
+    def ledger(self) -> list[str]:
+        say = lambda x: x.get("text") or x.get("statement") or f"{x.get('choice') or x['title']} — {x['rationale']}"  # noqa: E731
+        return table(("", "Statement", "Status"), [(i, say(self.items[i]), f"{ICON[tone(v['status'])]} {v['status']}")
+                                                   for k in KINDS for i, v in self.status[k].items()], 300)
+
+    def render(self) -> str:
+        shown = LAYOUT[self.size]
+        sections = [s for s in (getattr(self, name)() for name in shown) if s]
+        out = "\n\n".join("\n".join(s) for s in sections).split("\n")
+        out += folded(f"🧪 How it was verified · {len(self.plan['evidence'])} checks",
+                      ([] if "guarantees" in shown else self.guarantees() + [""]) + self.checks())
+        out += folded("📐 Design", [clip(self.design_md.strip(), 15000), "", *self.ledger()])
+        out += folded("∎ Lean proof", ["```lean", clip(self.spec.strip(), 8000), "```"])
+        return "\n".join(out) + "\n"
+
+
+def review(docs: Docs, check: dict, status: dict, results: dict | None = None, before: dict | None = None, *,
+           diff: list | None = None, rev: int = 0) -> str:
+    return Review(docs, check, status, results, before, diff, rev).render()
+
+
+def build_proof(meta: dict, vr: dict, baseline_verdicts: dict, lock: dict) -> dict:
+    return {**meta, "generated": now_iso(), "verdict": "pass" if vr["passed"] else "fail",
+            "lean": {k: vr["lean"].get(k) for k in ("ok", "version", "duration", "errors")},
+            "theorems": vr["analysis"].get("theorems") or {}, "status": vr["status"], "plan_errors": vr["plan_errors"],
+            "evidence": {k: {x: y for x, y in r.items() if x != "output_tail"} for k, r in vr["results"].items()},
+            "baseline": baseline_verdicts, "lock": {k: lock.get(k) for k in ("lock_digest", "freeze_commit", "lean_version")}}

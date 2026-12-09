@@ -2,8 +2,8 @@
 
 A reusable, resumable loop that takes a task, designs a solution with **explicit assumptions and decisions**, writes a
 **formal (Lean 4) and executable validation plan before any code exists**, codes until the plan passes, publishes a
-PR with the design and the proofs, watches the PR for review comments, and turns everything the agents learned into
-an Obsidian vault and graded, self-curating Copilot skills.
+PR with the design and the proofs, watches the PR for review comments, and distills what the agents learned (only
+what the code does not show) into a small Obsidian lessons file and graded, self-curating Copilot skills.
 
 ```
  task (prompt | .txt/.md | issue | PR comments)
@@ -22,22 +22,23 @@ an Obsidian vault and graded, self-curating Copilot skills.
  baseline ───────► run evidence on the OLD code: new-behaviour checks must fail (non-vacuous),
    │               guards/environment checks must pass (else assumption falsified → re-plan)
    ▼
- code ◄──► validate     ≤ loop.max_code_iterations; tampered locked files are restored
+ code ◄──► validate     ≤ loop.tries.code; tampered locked files are restored
    │   exhausted / assumption falsified ──► re-plan (back to design, ≤ loop.max_replans)
    ▼
- publish ────────► PR: design.md, verification-plan.md, Spec.lean, proof.md (per requirement:
-   │               proved / proved-trusting / tested / failed), reproduce_proof.py
+ publish ────────► PR = only the change: commit 1 the tests (frozen before the code), commit 2 the code.
+   │               Description sized to the work: kind badge + examples, verdict, decisions, what needs judgement;
+   │               bigger diffs add guarantees, reading order, diagram. Checks, design, Lean folded.
    ▼
  watch ──────────► review comments → triage → answer, or a full revision round (design → … → validate)
    ▼
- wrapup ─────────► librarian: Obsidian vault + new skills · skills: scan, evals, grade, curate
+ wrapup ─────────► librarian: Lessons.md (few lessons, not visible in the code) + new skills · skills: grade, curate
 
  every agent phase ends with a retrospective written in the same Copilot call
-   → memory/<run>/<phase>.json (learned, reusable, undocumented, pitfalls, skills used + notes)
+   → memory/<run>/<phase>.json (≤2 lessons, skills used + notes, skills wished for)
 ```
 
-The stage order is the `pipeline` list in `factory.json`; extra stages can be added (see
-[Pipeline](#pipeline-and-custom-stages)).
+The stage order and every retry / re-plan / give-up decision come from one small controller that is proved in Lean
+(see [Control loop](#control-loop-proved-in-lean)).
 
 ## What "proved" means
 
@@ -53,12 +54,12 @@ environment checks, e2e/api/browser/usage tests). The proof report shows, per re
 | `tested` | no theorem (e.g. a `should` UI requirement), validated by passing evidence |
 | `failed` / `unverified` | a check failed / nothing validates it |
 
-The factory appends a small Lean meta-program to the spec that reports, via the kernel's `collectAxioms`, which
-axioms each theorem actually depends on, so the dependency analysis is done by Lean, not by trusting the agent.
-`sorry`, `native_decide` and axioms that are not declared assumptions are rejected.
+The factory asks Lean itself about every name in the plan's `lean_map` (`#print axioms N`, `#check @N`, and whether
+`N` is a proof), so the dependency analysis is done by the kernel, not by trusting the agent. `sorry` and axioms that
+are not declared assumptions (including the one `native_decide` adds) are rejected.
 
-What Lean cannot check is whether a theorem *means* what the requirement says. `proof.md` lists each requirement's
-text next to its theorem name and the PR includes `Spec.lean`, so a reviewer can make that judgement.
+What Lean cannot check is whether a theorem *means* what the requirement says. The PR description lists each
+requirement's text and folds the Lean spec, so a reviewer can make that judgement.
 
 **Frozen files.** After the plan check, the design, spec, plan and tests are hash-locked and the coder runs with
 `--deny-tool write(<file>)` rules. With Copilot CLI 1.0.123 these rules block the file-edit tool but **not** shell
@@ -96,7 +97,7 @@ cd D:\src\my-repo
 python E:\projects\software-factory\sf.py run "Add a --json flag to the report command"
 sf run --task-file D:\specs\rate-limit.md --draft
 sf run --issue 42
-sf run --pr 17                       # address the PR description and its review comments
+sf run --pr 17                       # address PR 17's description + comments in a new PR stacked on its branch
 sf run "..." --no-publish --no-watch # local only: result stays on the run's branch/worktree
 ```
 
@@ -108,101 +109,109 @@ sf run "..." --no-publish --no-watch # local only: result stays on the run's bra
 | `status [RUN] [--json]` | list runs / show one |
 | `reproduce [--run-id] [--no-evidence]` | re-run the Lean check and evidence of a run |
 | `plan-check`, `evidence [--only E1,E2]` | used by agents to self-check; also handy for debugging |
-| `librarian [RUN]` | rebuild vault notes and skills from a run's memories |
-| `skills list|scan|grade|eval|curate|apply` | skill ledger, evals, curation, seed-skill proposals (see below) |
+| `librarian [RUN]` | redo a run's wrapup: Lessons.md and skills from its retrospectives |
+| `skills list|scan|grade|eval|curate` | skill ledger, evals, grading, curation (see below) |
 | `doctor`, `config`, `install-skill`, `clean RUN` | tools check, merged config, integration skill, remove worktree |
 
 `RUN` is a run id, a unique part of it, or `latest`.
 
-Each run works in its own git worktree (`<home>/worktrees/<run>`) on branch `factory/<run>`; your checkout is not
-touched. Run records: `<home>/runs/<run>/` (state.json, events.jsonl, history.md, briefs, agent logs, reports).
+Each run works in its own detached git worktree (`<home>/worktrees/<run>`); your checkout is not touched. The
+factory's artifacts (design, spec, plan, lock, proof) are committed under `.factory/` in the worktree's own history,
+which the freeze, tamper-restore and re-plan steps use. At publish the factory writes branch `factory/<run>` with two
+clean commits, tests then code, and no `.factory/` files; reviewers get the design and proof in the PR description.
+Run records: `<home>/runs/<run>/` (state.json, events.jsonl, history.md, briefs, agent logs, reports).
 Failures in the bookkeeping steps (retrospectives, librarian, skills maintenance) do not stop a run, but they are
-recorded in `state.json` → `maintenance_errors` and printed by `sf status <run>`.
+recorded in `state.json` → `maintenance_errors` and printed by `sf status <run>`. A run ends `verified` or `failed`;
+a failed run still publishes an honest proof report (draft PR) so the attempt can be reviewed.
 
-## Pipeline and custom stages
+## Control loop (proved in Lean)
 
-`pipeline` in the config is the stage order. It must start with `design, verify, code`; `publish`, `watch` and
-`wrapup` are optional but keep that order (`watch` needs `publish`). Custom stages go between `code` and the rest:
+`verification/spec/Factory.lean` is the controller: a pure `step : limits → state → outcome → state × effect`.
+`factory/control.py` is its line-by-line Python port, and `tests/test_control.py` runs both on every small state and
+outcome (`lean --run`) and fails on any difference. The orchestrator only executes stages and the effect the
+controller returns (`none | replan | abandon_revision | fail_run`); it makes no retry or limit decisions itself.
 
-```json
-{"pipeline": ["design", "verify", "code", "changelog", "publish", "watch", "wrapup"],
- "phases": {"changelog": {"brief": "docs/factory-changelog-brief.md", "agent": null, "model": null}}}
-```
+| theorem | guarantee |
+|---|---|
+| `run_ends_done`, `step_decreases` | every run reaches `done`, whatever the agents do |
+| `fail_retries` | a failed stage is retried (resuming the same agent session) while `loop.tries.<stage>` allows |
+| `failure_replans` | after the tries (or a falsified assumption): back to design while `loop.max_replans` allows |
+| `give_up` | the factory gives up only when the replan budget is spent: a revision round is abandoned, only the original round fails the run |
+| `publish_verified` | a result is published as verified exactly when the code stage just passed validation |
+| `unverified_publish_fails_run` | unverified code is published only when the original round fails; a revision never puts unverified code on the PR |
+| `revision_from_feedback` | only PR feedback starts a revision round, and it starts from a fresh design |
+| `inv_start`, `inv_step` | attempts, replans and revisions stay within their limits; the PR is watched only while another revision is allowed |
 
-A custom stage runs one agent call with its brief (absolute, repo-relative, or a file in `factory/templates/`;
-`$run_id`, `$worktree`, `$docs_dir`, `$design_md`, `$stage` and the other brief variables are substituted), under
-the same frozen-file rules as the coder. If it changed anything, the frozen plan is re-validated: the change is kept
-only if validation still passes, otherwise it is reverted with a failure report and the run carries on. Leaving a
-stage out skips it (e.g. no `publish` = local only; wrapup still writes `proof.md`).
+A revision that cannot be verified is abandoned: the branch goes back to the last published commit, the PR keeps its
+verified state, and the factory says so in a PR comment.
 
 ## Knowledge and skills
 
-- **Memory:** each phase agent's call ends with a retrospective (what it learned, what is reusable, what was
-  undocumented, pitfalls, which skills it used and what was wrong with them, skills it wished for) →
-  `<home>/memory/<run>/*.json` and `<home>/vault/Memory/`. It costs no extra Copilot call; only if the agent skipped
-  it does the factory resume that session once to ask for it.
-- **Vault:** `<home>/vault` is an Obsidian vault: `Runs/`, `Memory/`, `Learnings/`, `Patterns/`, `Pitfalls/`, `Gaps/`,
-  `Repos/`, `Skills/` and `00 Index.md`, maintained by the librarian agent with wikilinks and front matter.
+- **Memory:** each phase agent's call ends with a retrospective: at most 2 proposed lessons (none is the usual
+  answer), the skills it used with what was wrong with them, and skills it wished for →
+  `<home>/memory/<run>/*.json`, raw input for the librarian. It costs no extra Copilot call; a missing retrospective
+  is recorded as a maintenance error.
+- **Lessons:** `<home>/vault/Lessons.md` is the factory's memory, bounded like Hermes' agent memory: at most
+  2,500 characters, included in every design, verify and code brief. The librarian keeps only lessons that are
+  **not visible from a glance at the code** (tool quirks, why an approach failed, a hidden constraint) and would
+  change how an agent works on a different task; it merges or drops entries instead of growing the file. The factory
+  checks the size and that no other notes were written, and resumes the librarian once to fix either.
+  The rest of the vault is factory-written: `Runs/<run>.md` and `Skills/Skills Report.md`. A skill is created
+  only when a procedure recurs across runs or an agent asked for it.
 - **Skills:** seed skills in `.github/skills/` (design-doc, lean-design-spec, verification-evidence-plan,
   pr-feedback-triage, obsidian-knowledge-vault, skill-authoring); generated skills in `<home>/skills/`.
 - **Tracking:** `sf skills scan` reads every Copilot session's `events.jsonl` under `COPILOT_HOME/session-state`
   (interactive sessions too) and records which skills were loaded, in which session and with which outcome. This
   format is internal to the Copilot CLI and may change; the factory's own runs are tracked from the CLI's JSON
-  output regardless, and `skills.auto_scan: false` turns the scan off.
+  output regardless.
 - **Grading** (`sf skills grade`): score = mean of **phase success** (share of the factory phases that used the
   skill and reached their goal) and the **eval pass rate** (latest eval batch). Agents' self-ratings are shown but
   not scored: they are almost always high. With at least `min_evidence` phases + eval cases: score ≥ 0.7 → `keep`
   (a new candidate skill is `promote`d), ≥ 0.45 → `update`, below → `discard`; otherwise `observe`.
   Report: `vault/Skills/Skills Report.md`.
-- **Evals** (`sf skills eval [names] [--ab]`): each skill's `evals.json` cases run in a fresh repo (+ fixture) with
-  the skill available; checks: `skill_invoked` (did the description trigger it), `file_exists`, `regex`,
-  `not_regex`, `json_valid`, `command`, plus an optional LLM judge rubric. `--ab` (or `skills.eval_ab`) also runs
-  each case without the skill and reports when the skill gives no lift.
-- **Curation** (`sf skills curate --apply`): the curator agent reads the catalog and proposes merges of overlapping
-  skills, then rewrites (`update`) or merges skills from the evidence; discarded and replaced versions are archived
-  in `<home>/skills-archive`. **Seed skills** (this repository's `.github/skills`) are never edited in place: an
-  update of a seed skill, or a merge into one, is written to `<home>/curation/proposals/<name>/`;
-  `sf skills apply` lists them and `sf skills apply <name>` copies one over the seed skill (review with `git diff`)
-  and retires the generated skills it absorbed. Version/status bookkeeping lives in `meta.json` (generated skills)
-  or `<home>/skills-meta/<name>.json` (seed skills).
+- **Evals** (`sf skills eval [names]`): each skill's `evals.json` cases run in a fresh repo (+ fixture) with the
+  skill available; checks: `skill_invoked` (did the description trigger it), `file_exists`, `regex`, `not_regex`,
+  `json_valid`, `command`. Wrapup evaluates up to `skills.max_evals_per_run` skills whose current version has no
+  result yet (generated skills first).
+- **Curation** (wrapup, or `sf skills curate`): generated skills graded `discard` are archived and removed, `promote`d
+  ones become active; then one curator agent call rewrites the `update` ones and merges overlapping generated skills
+  (deleting the absorbed folders). The call is skipped while nothing needs an update and the generated catalog is
+  unchanged. Previous versions go to `<home>/skills-archive`. **Seed skills** (this repository's `.github/skills`)
+  are never edited by the factory: their grades in the Skills Report tell a human what to change. Version/status
+  bookkeeping lives in `meta.json` (generated skills) or `<home>/skills-meta/<name>.json` (seed skills).
 
 ## Configuration
 
-`factory.json` (defaults) ← `factory.local.json` ← `<repo>/.factory.json` ← `$FACTORY_CONFIG` ← `--set` / flags.
+`factory.json` (all defaults, nothing else has any) ← `factory.local.json` ← `<repo>/.factory.json` ← `--set` / flags.
 
 | key | default | meaning |
 |---|---|---|
 | `home` | `./home` | runs, worktrees, memory, vault, skills, ledger (`FACTORY_HOME` overrides) |
-| `pipeline` | design … wrapup | stage order; custom stages need `phases.<stage>.brief` (see [Pipeline](#pipeline-and-custom-stages)) |
 | `env`, `path_prepend` | | environment for agents and evidence (`ELAN_HOME/bin` is added to PATH) |
-| `copilot.model`, `phases.<phase>.model` | CLI default | model per run / per phase |
+| `copilot.model`, `phases.<phase>.model`/`agent`/`reasoning_effort` | CLI default | per run / per phase |
 | `copilot.deny_tools` | git push/commit/reset…, gh pr… | agents cannot publish or rewrite history; the factory does |
 | `copilot.phase_timeout_min` | 60 | per agent call |
-| `loop.max_code_iterations` | 3 | code ↔ validate rounds per plan |
-| `loop.max_replans` | 2 | returns to design before giving up |
-| `loop.max_plan_fixes` | 2 | verifier retries when plan-check fails |
-| `validation.require_non_vacuous` | true | new-behaviour evidence must fail on the old code |
+| `loop.tries.design`/`verify`/`code` | 3 | attempts per stage before re-planning (`--max-iterations` sets `code`) |
+| `loop.max_replans` | 2 | returns to design before the run fails |
 | `validation.allow_trusted_assumptions` | true | allow documented, untested assumptions (shown as proved-trusting) |
 | `validation.require_theorem_for` | `["must"]` | priorities that need a Lean theorem |
-| `validation.replan_on_falsified_assumption` | true | failing guard at baseline → back to design |
-| `lean.lean`, `lean.lake`, `lean.timeout_sec` | PATH, 900 | Lean tools; a `lakefile.toml`/`lakefile.lean` in the spec folder switches to `lake build` |
-| `publish.enabled`, `draft`, `base`, `branch_prefix`, `publish_on_failure`, `labels` | | PR creation |
+| `lean.lean`, `lean.timeout_sec` | PATH, 900 | Lean binary and kernel-check timeout |
+| `publish.remote`, `base`, `branch_prefix`, `draft` | origin, default branch, `factory/`, false | PR creation |
 | `watch.interval_sec`, `timeout_hours`, `max_rounds`, `allowed_associations` | 120, 24, 10, owner/member/collab | PR watch |
-| `memory.retro_after_each_phase` | true | ask every phase agent for its retrospective |
-| `skills.auto_scan`, `auto_grade`, `auto_curate`, `auto_eval` | true, true, true, `generated` | wrapup automation (`auto_eval`: none / generated / all) |
 | `skills.keep_threshold`, `update_threshold`, `min_evidence` | 0.7, 0.45, 3 | grading |
-| `skills.protect_seed` | true | seed skills change only through proposals (`sf skills apply`) |
-| `skills.eval_ab`, `max_evals_per_run` | false, 2 | also run evals without the skill; evals per wrapup |
+| `skills.max_evals_per_run` | 2 | evals per wrapup |
 
 ## Layout
 
 ```
 sf.py, sf.cmd                  entry points
 factory.json                   defaults
-factory/                       orchestrator, proofkit (Lean + evidence core, shipped in PRs as reproduce_proof.py),
-                               verification, copilot runner, git, github (gh api), intake, watch, memory, skills, cli
-factory/templates/             phase briefs (design, verify, code, respond, retro, librarian, judge, curate): the
-                               complete instructions for each step
+factory/                       orchestrator (runs stages + effects), control (Python port of Factory.lean), proofkit
+                               (Lean + evidence core), verification (+ the PR review renderer), copilot
+                               runner, git, github (gh api), intake, memory, skills, cli
+factory/templates/             phase briefs (design, verify, code, respond, librarian, curate): the complete
+                               instructions for each step
+verification/spec/Factory.lean the proved controller; tests/test_control.py checks control.py against it
 .github/agents/                factory-* custom agents (one-line personas; the brief carries the instructions)
 .github/skills/                seed skills (+ evals.json and fixtures)
 integration/skills/            personal skill for interactive Copilot (sf install-skill)

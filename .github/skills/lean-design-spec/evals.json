@@ -11,7 +11,6 @@
         {"type": "regex", "target": "file:Spec.lean", "pattern": "^\\s*axiom\\s+\\w+"},
         {"type": "regex", "target": "file:Spec.lean", "pattern": "^\\s*opaque\\s+\\w+"}
       ],
-      "judge": "5 = clean model: decision as def, code as opaque, a conformance axiom, and the requirement theorem proved about the opaque code through the axiom; 3 = compiles but proves only facts about the model or uses an axiom for data; 1 = does not compile or uses sorry.",
       "timeout_min": 20
     }
   ]
