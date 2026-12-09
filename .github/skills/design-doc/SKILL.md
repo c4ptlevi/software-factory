@@ -9,8 +9,14 @@ evidence plan tests every assumption/decision, and the PR shows which ones held.
 
 ## Steps
 
-1. Read the task fully, then the code it touches, its tests and build files. Run the cheap existing tests once so
-   environment assumptions are facts, not guesses.
+1. Read the task fully, then the relevant code, docs, tests and build files. Before proposing changes, investigate
+   existing behavior when warranted by uncertainty and risk. Use judgment, not a mandatory checklist or `kind` gate:
+   bugs, ambiguous behavior, integration, concurrency and performance often need runtime evidence beyond reading.
+   Reuse existing repros/environments; choose reproduction, focused existing tests, runtime probes, logs, and current
+   issue discussions/docs for status and known solutions. Straightforward changes can skip unnecessary setup and
+   research; live services/network access are not required. Ground environment assumptions in actual checks.
+   Use bounded, non-destructive checks; do not mutate shared/live state or modify implementation during design.
+   Record blocked attempts and actual reasons; never claim reproduction succeeded when blocked.
 2. Write requirements as **observable behaviour** with an acceptance example. `must` = will get a Lean theorem, so
    phrase it as an invariant over a tiny model (bound, ordering, round-trip, idempotence, uniqueness, no lost update,
    permission rule, state-machine safety). UI/IO behaviour that cannot be modelled → `should`, tested e2e/api/browser.
@@ -19,6 +25,26 @@ evidence plan tests every assumption/decision, and the PR shows which ones held.
    `satisfies` (R ids). If you could not name an alternative, it is not a decision.
 5. Pin `interfaces` (exact module/function signatures, endpoints, CLI flags) so tests can be written before code.
 6. Write design.md with the same ids, then validate design.json parses.
+
+## Optional investigation reporting
+
+When useful, add an optional **Investigation** section to design.md, outside the ordinary short-design line budget.
+Separate confirmed facts from hypotheses. Record exact commands with working directories (cwd) and results, or
+reference locations and current status; include environment constraints, blockers and remaining uncertainty.
+Summarize large logs without sensitive output. Explain how findings inform requirements, assumptions and decisions,
+and the verifier's independent checks. Exploration is historical context, not passing frozen verification evidence;
+never automatically execute recorded actions or promote exploratory checks to frozen tests.
+
+The optional top-level design.json `investigation` object has five required fields when present:
+`status` (`performed | blocked | not_needed`), nonblank string `rationale`, list `observations`, and lists
+`constraints` and `uncertainty` of nonblank strings. Each observation is an object with `kind`
+(`confirmed | hypothesis | blocked`) and nonblank string `action` and `result`; action describes the exact command
+and cwd or source/reference, and result records the actual outcome, including failures.
+`performed` needs a confirmed observation; mixed findings may include blocked observations.
+Completely `blocked` work needs a blocked observation naming the attempted action and actual reason (such as an
+unavailable service), without claiming success. `not_needed` may have empty lists and a skip rationale but is never
+required. Omission is valid; explicit null, false, empty containers and malformed nested fields are invalid.
+Extra fields are allowed. Shape validation cannot establish factual truth.
 
 ## Assumption checklist (find the hidden ones)
 

@@ -25,6 +25,11 @@ $lessons
 **Do not implement the feature.** You may add minimal interface stubs (e.g. a function that raises
 `NotImplementedError`) only when tests could not even be collected otherwise.
 
+Read any investigation findings, constraints and remaining uncertainty as historical context to choose independent
+checks. They are not passing evidence or verification results. Do not automatically execute or replay investigation
+actions, or freeze exploratory checks merely because they were run. Independently author tests before implementation;
+the existing plan checks, freeze, baseline and implementation validation still determine verification status.
+
 ## Part 1 — Lean specification: `$spec_dir/$spec_main`
 
 Lean 4 core only (no Mathlib: it is not available). Any `import` lines must come first in the file. Convention:
