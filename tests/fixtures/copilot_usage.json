@@ -1,0 +1,35 @@
+{
+  "totalPremiumRequestCost": 1,
+  "totalNanoAiu": 44985310000,
+  "aiCreditsStatus": "complete",
+  "tokenDetails": {"input": {"tokenCount": 57}},
+  "modelMetrics": {
+    "gpt-6.1-sol": {
+      "requests": {"count": 19, "cost": 1},
+      "usage": {
+        "inputTokens": 1146404,
+        "outputTokens": 15821,
+        "cacheReadTokens": 1072641,
+        "cacheWriteTokens": 73706,
+        "reasoningTokens": 3714
+      },
+      "totalNanoAiu": 44985310000,
+      "aiCreditsStatus": "complete"
+    }
+  },
+  "agentMetrics": {
+    "main": {
+      "modelMetrics": {
+        "gpt-6.1-sol": {
+          "usage": {
+            "inputTokens": 1146404,
+            "outputTokens": 15821,
+            "cacheReadTokens": 1072641,
+            "cacheWriteTokens": 73706,
+            "reasoningTokens": 3714
+          }
+        }
+      }
+    }
+  }
+}
