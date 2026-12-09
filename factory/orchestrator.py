@@ -248,6 +248,7 @@ class Factory:
         log_path = self.run_dir / "logs" / f"{len(self.state['attempts']) + 1:02d}-{phase}-{att}.jsonl"
         context = f"{phase} [{att}; {self.progress_label()}]"
         res = self.runner.run(prompt, cwd=cwd or self.worktree, log_path=log_path, session=session, deny=deny,
+                              worktree=self.worktree, run_dir=self.run_dir,
                               env_extra={"FACTORY_HOME": str(self.home), "FACTORY_RUN_ID": self.run_id},
                               label=context, **self.cfg["phases"][phase])
         self.ledger.record_agent_result(res, self.run_id, phase)

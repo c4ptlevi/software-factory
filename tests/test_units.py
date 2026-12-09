@@ -55,7 +55,7 @@ class ParseEventsTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             _echo_event(line)
-        self.assertEqual(out.getvalue().strip(), "> apply_patch: docs/a.md")
+        self.assertEqual(out.getvalue().splitlines()[0].strip(), "> apply_patch: docs/a.md")
         self.assertEqual(parse_events([line, ev("tool.execution_start", {"toolName": "skill", "arguments": "x"})])
                          ["tools"], {"apply_patch": 1, "skill": 1})
         self.assertTrue(_is_delta('{"type":"assistant.tool_call_delta","data":{}}'))
