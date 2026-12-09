@@ -6,9 +6,11 @@ import json
 import os
 import shutil
 import sys
+import time
+from functools import wraps
 from pathlib import Path
 
-from . import control, intake, skills
+from . import control, intake, skills, metrics
 from . import proofkit as pk
 from . import verification as vf
 from .config import FACTORY_ROOT, apply_env, copilot_home, factory_home, load_config
@@ -122,6 +124,8 @@ def cmd_status(args, cfg, home) -> int:
             if state:
                 print(summarize(state))
         return 0
+
+
     run_id = _resolve_run(home, args.run_id)
     state = read_json(home / "runs" / run_id / "state.json")
     if args.json:
@@ -138,8 +142,97 @@ def cmd_status(args, cfg, home) -> int:
     return 0
 
 
+def cmd_metrics(args, cfg, home) -> int:
+    recorder = metrics.MetricsRecorder(home)
+    try:
+        report = recorder.report()
+        if args.run_id:
+            names = sorted(r["run_id"] for r in report["runs"])
+            selector = args.run_id
+            hits = (names[-1:] if selector == "latest" else [selector] if selector in names else
+                    [name for name in names if selector in name])
+            if len(hits) != 1:
+                print(f"metrics: run '{selector}' not found" if not hits else
+                      f"metrics: ambiguous run id: {', '.join(hits)}", file=sys.stderr)
+                return 2
+            report = recorder.report(hits)
+        report["selection"]["scope"] = "run" if args.run_id else "all_local"
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            def display(value):
+                return f"{value['known']:g}" + (f" + unknown ({value['unknown']})" if value["unknown"] else "")
+
+            print("Local factory metrics" + (" (degraded)" if not report["coverage"]["storage_available"] else ""))
+            for run in report["runs"]:
+                print(f"{run['run_id']}  {run['metadata'].get('status', 'unknown')}")
+                print(f"  input: {display(run['totals']['input_tokens'])}; "
+                      f"output: {display(run['totals']['output_tokens'])}; "
+                      f"active seconds: {display(run['totals']['active_seconds'])}")
+                for phase, values in run["by_phase"].items():
+                    print(f"  {phase}: input {display(values['input_tokens'])}, "
+                          f"active seconds {display(values['active_seconds'])}")
+                print("  models: " + (", ".join(run["by_model"]) or "unknown"))
+                for cost, values in run["overhead"].items():
+                    print(f"  {cost}: input {display(values['input_tokens'])}, "
+                          f"active seconds {display(values['active_seconds'])}")
+                first = run["first_pass"]
+                print(f"  first pass: {first['success'] if first['eligible'] else 'unknown'}; "
+                      f"validation failures: {len(run['validation_failures'])}")
+                for failure in run["validation_failures"]:
+                    print(f"    {failure['step']} {failure.get('attempt')}: "
+                          f"{', '.join(failure.get('causes', [])) or 'unknown'}")
+                for batch in run["evals"]:
+                    rate = batch["pass_rate"]
+                    print(f"  eval {batch['skill']} v{batch['version']} {batch['batch']}: "
+                          f"{display(rate['numerator'])}/{display(rate['denominator'])}"
+                          + (" (latest)" if batch["latest"] else ""))
+            print(f"Unassigned maintenance: {len(report['unassigned']['operations'])} operations")
+            print(f"All-local input: {display(report['totals']['input_tokens'])}; "
+                  f"output: {display(report['totals']['output_tokens'])}; "
+                  f"cache read/write: {display(report['totals']['cache_read_tokens'])}/"
+                  f"{display(report['totals']['cache_write_tokens'])}")
+            credits = report["totals"]["nano_ai_credits"]
+            print(f"Reported credits: {credits['known'] / 1_000_000_000:g}"
+                  + (f" + unknown ({credits['unknown']})" if credits["unknown"] else ""))
+            for name, value in report["rates"].items():
+                if name in ("first_pass", "input_tokens_per_verified_run", "active_seconds_per_verified_run"):
+                    print(f"{name}: {value['value'] if value['value'] is not None else 'unknown'} "
+                          f"({display(value['numerator'])}/{display(value['denominator'])})")
+            print("Resumed usage is unknown_scope; shared work and nested durations are non-additive.")
+            if not report["coverage"]["history_complete"]:
+                print("Coverage is incomplete; known subtotals are not complete costs.")
+        return 0
+    finally:
+        recorder.close()
+
+
 # ---------------------------------------------------------------------- agent tools
 
+def observed_command(phase: str, step: str):
+    def decorate(handler):
+        @wraps(handler)
+        def wrapped(args, cfg, home):
+            run_id = _resolve_run(home, getattr(args, "run_id", None) or os.environ.get("FACTORY_RUN_ID"))
+            state = read_json(home / "runs" / run_id / "state.json")
+            ctl = state.get("ctl", {})
+            recorder = metrics.MetricsRecorder(home)
+            try:
+                context = {"run_id": run_id, "phase": phase, "step": step,
+                           "revision": ctl.get("rev"), "replan": ctl.get("replans"),
+                           "parent_id": os.environ.get("FACTORY_METRICS_PARENT"),
+                           "attempt": "r{rev}p{replans}i{iter}".format(**ctl) if ctl else None}
+                with recorder.span(context) as (_, result):
+                    code = handler(args, cfg, home)
+                    result.update(outcome="ok" if not code else "fail", causes=[] if not code else [step])
+                    return code
+            finally:
+                recorder.close()
+        return wrapped
+    return decorate
+
+
+@observed_command("verify", "plan_check")
 def cmd_plan_check(args, cfg, home) -> int:
     state, docs, run_dir = _run_ctx(args, home)
     cfg = load_config(docs.worktree, _overrides(args))
@@ -155,6 +248,7 @@ def cmd_plan_check(args, cfg, home) -> int:
     return 0 if not errors else 1
 
 
+@observed_command("code", "evidence")
 def cmd_evidence(args, cfg, home) -> int:
     _, docs, run_dir = _run_ctx(args, home)
     cfg = load_config(docs.worktree, _overrides(args))
@@ -170,6 +264,7 @@ def cmd_evidence(args, cfg, home) -> int:
     return 0 if not failed else 1
 
 
+@observed_command("verify", "reproduce")
 def cmd_reproduce(args, cfg, home) -> int:
     _, docs, _ = _run_ctx(args, home)
     return pk.main(["--dir", str(docs.dir), *(["--no-evidence"] if args.no_evidence else [])])
@@ -188,6 +283,9 @@ def cmd_librarian(args, cfg, home) -> int:
 
 def cmd_skills(args, cfg, home) -> int:
     ledger = skills.Ledger(home / "skills.db")
+    recorder = metrics.MetricsRecorder(home)
+    oid = recorder.start({"phase": args.action, "step": args.action})
+    started = time.monotonic()
     try:
         cat = skills.catalog(home)
         skills.ensure_meta(cat)
@@ -204,12 +302,18 @@ def cmd_skills(args, cfg, home) -> int:
             print(f"\nreport: {skills.write_report(home / 'vault', grades)}")
         elif args.action == "eval":
             names = args.names or skills.needs_eval(ledger, cat)
-            print(json.dumps(skills.run_evals(CopilotRunner(cfg, home), ledger, cat, home, names), indent=2))
+            print(json.dumps(skills.run_evals(CopilotRunner(cfg, home), ledger, cat, home, names,
+                                              metrics_context={"parent_id": oid}), indent=2))
         elif args.action == "curate":
             grades = skills.grade_all(ledger, cat, scfg)
-            actions = skills.curate(CopilotRunner(cfg, home), ledger, cat, grades, home, cfg, home / "curation")
+            actions = skills.curate(CopilotRunner(cfg, home), ledger, cat, grades, home, cfg, home / "curation",
+                                    metrics_context={"parent_id": oid})
             print(json.dumps(actions, indent=2) if actions else "nothing to curate")
     finally:
+        recorder.finish(oid, {"outcome": "fail" if sys.exc_info()[0] else "ok",
+                              "duration_seconds": time.monotonic() - started,
+                              "causes": ["maintenance_error"] if sys.exc_info()[0] else []})
+        recorder.close()
         ledger.close()
     return 0
 
@@ -308,6 +412,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmd("resume", cmd_resume, "continue an interrupted run", "positional").add_argument("--no-watch", action="store_true")
     cmd("watch", cmd_watch, "watch a run's PR for review comments", "positional")
     cmd("status", cmd_status, "list runs or show one", "positional").add_argument("--json", action="store_true")
+    cmd("metrics", cmd_metrics, "local usage, work and outcome summaries", "positional").add_argument(
+        "--json", action="store_true")
     cmd("plan-check", cmd_plan_check, "(agents) Lean + plan rules check of the verification plan", "option"
         ).add_argument("--baseline", action="store_true", help="also preview the baseline on the working tree")
     cmd("evidence", cmd_evidence, "(agents) run evidence checks on the working tree", "option"

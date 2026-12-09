@@ -16,6 +16,7 @@ import json
 import re
 import shutil
 import sqlite3
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +26,7 @@ from . import proofkit as pk
 from .config import FACTORY_ROOT, copilot_home, seed_skills_dir
 from .copilot import parse_events
 from .memory import _fm, render
+from .metrics import MetricsRecorder, finish_result
 from .util import log, now_iso, read_json, read_text, write_json, write_text
 
 SCHEMA = """
@@ -329,26 +331,31 @@ def needs_eval(ledger: Ledger, cat: dict[str, SkillInfo]) -> list[str]:
     return [i.name for i in sorted(todo, key=lambda i: (i.origin != "generated", i.name))]
 
 
-def run_evals(runner: Any, ledger: Ledger, cat: dict[str, SkillInfo], home: Path, names: list[str]) -> list[dict]:
-    batch, results = now_iso(), []
+def run_evals(runner: Any, ledger: Ledger, cat: dict[str, SkillInfo], home: Path, names: list[str], *,
+              metrics_context: dict | None = None) -> list[dict]:
+    batch, results = datetime.now().strftime("%Y%m%d%H%M%S%f") + "-" + uuid.uuid4().hex, []
     targets = [cat[n] for n in names if n in cat and cat[n].dir and load_cases(cat[n].dir)]
     log(f"skills: running evals for {', '.join(i.name for i in targets) or 'none'}")
     for info in targets:
-        skillset = home / "evals" / "skillsets" / info.name
-        shutil.rmtree(skillset, ignore_errors=True)
+        skillset = home / "evals" / batch / "skillsets" / info.name
         shutil.copytree(info.dir, skillset / info.name, ignore=shutil.ignore_patterns("evals.json", "meta.json", "fixtures"))
         for case in load_cases(info.dir):
-            sandbox = home / "evals" / "runs" / info.name / case["id"] / "work"
-            shutil.rmtree(sandbox, ignore_errors=True)
+            sandbox = home / "evals" / batch / "runs" / info.name / case["id"] / "work"
             sandbox.mkdir(parents=True)
             if case.get("fixture") and (info.dir / case["fixture"]).is_dir():
                 shutil.copytree(info.dir / case["fixture"], sandbox, dirs_exist_ok=True)
             pk.run(["git", "init", "-q"], sandbox)  # own git root: no other project skills leak in
             res = runner.run(case["prompt"], cwd=sandbox, log_path=sandbox.parent / "eval.jsonl", add_dirs=[],
                              skill_dirs=[str(skillset)], label=f"eval {info.name}/{case['id']}",
+                             metrics_context={**(metrics_context or {}), "phase": "eval", "skill": info.name,
+                                              "version": int(info.meta.get("version", 1)),
+                                              "case": case["id"], "batch": batch},
                              timeout_min=float(case.get("timeout_min", 15)))
             invoked = info.name in res.skill_names
             failed = evaluate_checks(case.get("checks", []), sandbox, res.final_message, invoked)
+            finish_result(home, res, {"outcome": "fail" if failed else "ok",
+                                      "causes": ["evidence_failed"] if failed else [],
+                                      "failed_checks": failed, "invoked": invoked})
             ledger.add("eval_results", {"ts": now_iso(), "batch": batch, "skill": info.name,
                                         "version": int(info.meta.get("version", 1)), "case_id": case["id"],
                                         "passed": int(not failed), "invoked": int(invoked), "detail": json.dumps(
@@ -363,7 +370,7 @@ def run_evals(runner: Any, ledger: Ledger, cat: dict[str, SkillInfo], home: Path
 # ====================================================================== curation
 
 def curate(runner: Any, ledger: Ledger, cat: dict[str, SkillInfo], grades: list[Grade], home: Path, cfg: dict,
-           work_dir: Path) -> list[dict]:
+           work_dir: Path, *, metrics_context: dict | None = None) -> list[dict]:
     """Discard/promote generated skills by grade, then one curator call fixes the `update` ones and merges overlaps.
     The call is skipped while nothing needs an update and the generated catalog is unchanged since the last one."""
     by = {g.skill: g for g in grades}
@@ -395,7 +402,8 @@ def curate(runner: Any, ledger: Ledger, cat: dict[str, SkillInfo], grades: list[
         "curate.md", skills_home=home / "skills", generated="\n".join(fmt(i) for i in gen.values()),
         seeds="\n".join(fmt(i) for i in cat.values() if i.origin == "seed") or "- (none)", updates=upd))
     res = runner.run(f"Read the skill curation brief at {brief} and carry it out.", cwd=home,
-                     log_path=work_dir / "logs" / "curate.jsonl", label="curate skills", **cfg["phases"]["curate"])
+                     log_path=work_dir / "logs" / "curate.jsonl", label="curate skills",
+                     metrics_context={**(metrics_context or {}), "phase": "curate"}, **cfg["phases"]["curate"])
     after = {n: i for n, i in catalog(home).items() if i.origin == "generated"}
     ensure_meta(after)
     for name, info in gen.items():
@@ -406,6 +414,17 @@ def curate(runner: Any, ledger: Ledger, cat: dict[str, SkillInfo], grades: list[
                                                 session=res.session_id))
     for name in sorted(set(after) - set(gen)):
         actions.append(ledger.record_action(name, "created", session=res.session_id))
+    finish_result(home, res, {"outcome": "ok" if res.ok else "fail",
+                              "causes": [] if res.ok else ["agent_exit"], "actions": actions})
+    recorder = MetricsRecorder(home)
+    try:
+        for action in actions:
+            recorder.start({**(metrics_context or {}), "phase": "curate", "step": "skill_action",
+                            "parent_id": res.operation_id, "shared_cost_owner": res.operation_id,
+                            "skill": action["skill"], "duration_basis": "shared_maintenance",
+                            "outcome": "ok", "action": action["action"]})
+    finally:
+        recorder.close()
     if res.ok:
         write_json(state_path, {n: i.meta.get("digest") for n, i in sorted(after.items())})
     else:

@@ -19,10 +19,12 @@ import json
 import platform
 import shutil
 import time
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
 from . import control, memory, skills
+from . import metrics
 from . import proofkit as pk
 from . import verification as vf
 from .config import FACTORY_ROOT
@@ -66,6 +68,43 @@ def sf_command() -> str:
     return f'{"& " if IS_WINDOWS else ""}"{python_exe()}" "{FACTORY_ROOT / "sf.py"}"'
 
 
+def observed(phase: str | None = None, step: str = "stage"):
+    """Keep local timing outside the handler's control and exception paths."""
+    def decorate(handler):
+        @wraps(handler)
+        def wrapped(self, *args, **kwargs):
+            context = self.metrics_context(phase or self.ctl["stage"])
+            with self.metrics.span({**context, "step": step}) as (oid, result):
+                parent = self._metrics_parent
+                self._metrics_parent = oid
+                try:
+                    value = handler(self, *args, **kwargs)
+                    outcome = value[0] if isinstance(value, tuple) and value else value
+                    if isinstance(outcome, str) and outcome in ("ok", "fail", "redesign", "feedback"):
+                        result["outcome"] = outcome
+                        if outcome in ("fail", "redesign"):
+                            result["causes"] = ["assumption_falsified" if outcome == "redesign" else
+                                                step if step != "stage" else "unknown"]
+                        if isinstance(value, tuple):
+                            result.update(detail=value[1], report_path=value[2])
+                    if step == "validate":
+                        tag = args[0] if args else kwargs["tag"]
+                        result.update(outcome="ok" if value["passed"] else "fail",
+                                      causes=[] if value["passed"] else (
+                                          ["lean_failed"] if not value["lean"]["ok"] else ["evidence_failed"]),
+                                      failed_evidence=[k for k, v in value["results"].items() if not v["passed"]],
+                                      report_path=str(self.run_dir / "validation" / f"{tag}.json"))
+                    if step == "baseline":
+                        result.update(outcome="fail" if value[0] else "ok",
+                                      causes=["baseline_mismatch"] if value[0] else [],
+                                      report_path=value[2])
+                    return value
+                finally:
+                    self._metrics_parent = parent
+        return wrapped
+    return decorate
+
+
 class Factory:
     def __init__(self, cfg: dict, home: Path, state: dict):
         self.cfg, self.home, self.state = cfg, home, state
@@ -82,6 +121,13 @@ class Factory:
         self.memory_dir = home / "memory" / self.run_id
         self.last_vr: dict | None = None
         self.sleep = time.sleep
+        self.metrics = metrics.MetricsRecorder(home)
+        self._metrics_parent: str | None = None
+
+    def metrics_context(self, phase: str) -> dict:
+        return {"run_id": self.run_id, "revision": self.ctl["rev"], "replan": self.ctl["replans"],
+                "phase": phase, "attempt": self.label(), "parent_id": self._metrics_parent,
+                "repeated_execution": bool(self.ctl["iter"]) if phase in ("design", "verify", "code") else False}
 
     # ================================================================== lifecycle
     @classmethod
@@ -155,6 +201,7 @@ class Factory:
 
     def close(self) -> None:
         self.ledger.close()
+        self.metrics.close()
 
     def report(self, kind: str, text: str) -> str:
         return str(write_text(self.run_dir / "reports" / f"{kind}-{self.label()}.md", text))
@@ -241,12 +288,13 @@ class Factory:
         log_path = self.run_dir / "logs" / f"{len(self.state['attempts']) + 1:02d}-{phase}-{att}.jsonl"
         res = self.runner.run(prompt, cwd=cwd or self.worktree, log_path=log_path, session=session, deny=deny,
                               env_extra={"FACTORY_HOME": str(self.home), "FACTORY_RUN_ID": self.run_id},
-                              label=f"{phase} {att}", **self.cfg["phases"][phase])
+                              label=f"{phase} {att}", metrics_context={**self.metrics_context(phase), "attempt": att},
+                              **self.cfg["phases"][phase])
         self.ledger.record_agent_result(res, self.run_id, phase)
         self.state["attempts"].append({
             "phase": phase, "attempt": att, "session_id": res.session_id, "resumed": bool(session),
             "exit_code": res.exit_code, "timed_out": res.timed_out, "duration": round(res.duration, 1),
-            "skills": res.skill_names, "success": None, "log": str(log_path), "ts": now_iso()})
+            "skills": res.skill_names, "success": None, "log": str(res.log_path), "ts": now_iso()})
         log(f"{phase} {att}: copilot exited with {res.exit_code} after {res.duration:.0f}s")
         self.save()
         return res
@@ -258,6 +306,7 @@ class Factory:
                                      memory_dir=self.memory_dir)
         return self.call(phase, att, f"{prompt} {retro}", session=session, deny=deny)
 
+    @observed()
     def agent_stage(self) -> str:
         """design / verify / code: brief -> agent -> factory check (`check_<stage>`)."""
         c, stage, att = self.ctl, self.ctl["stage"], self.label()
@@ -286,12 +335,29 @@ class Factory:
         a.update(success=ok, detail=reason[:300])
         self.state.update(reason=reason, report=report)
         self.ledger.record_outcome(res.session_id, self.run_id, a["phase"], a["attempt"], ok, reason[:2000])
+        causes = []
+        if not ok:
+            causes = (["assumption_falsified"] if outcome == "redesign" else
+                      ["design_check"] if a["phase"] == "design" else
+                      ["plan_check"] if a["phase"] == "verify" else ["evidence_failed"])
+        if res.timed_out:
+            causes.append("timeout")
+        elif not res.ok:
+            causes.append("agent_exit")
+        metrics.finish_result(self.home, res, {"outcome": outcome, "causes": causes,
+                                               "report_path": report, "detail": reason[:2000]})
+        shared = self.metrics.start({
+            **self.metrics_context("retro"), "step": "retrospective", "parent_id": res.operation_id,
+            "shared_cost_owner": res.operation_id, "duration_basis": "shared_phase"})
         try:
             self.ledger.record_feedback(memory.collect_retro(
                 run_id=self.run_id, phase=a["phase"], attempt=a["attempt"], memory_dir=self.memory_dir,
                 result=res, outcome=f"{outcome.upper()}: {reason[:500]}"))
         except Exception as exc:  # memory upkeep never breaks the loop, but stays visible
+            self.metrics.finish(shared, {"outcome": "fail", "causes": ["maintenance_error"]})
             self.maintenance_error(f"retrospective {a['phase']} {a['attempt']}", exc)
+        else:
+            self.metrics.finish(shared, {"outcome": "ok"})
         log(f"{a['phase']} {a['attempt']}: {outcome}: {reason[:300]}")
         self.save()
         return outcome
@@ -303,6 +369,7 @@ class Factory:
         self.event("maintenance_error", error=msg)
 
     # ================================================================== checks (the factory's, not the agent's)
+    @observed("design", "design_check")
     def check_design(self) -> tuple[str, str, str | None]:
         d = self.docs
         design = read_json(d.path(pk.DESIGN_FILE))
@@ -320,7 +387,9 @@ class Factory:
             rpt = self.report("design-feedback", read_text(d.path(FEEDBACK)))
             d.path(FEEDBACK).unlink()
             return "redesign", "the verifier found the design unverifiable (see the report for its reasons)", rpt
-        pc = vf.check_plan(d, self.cfg)
+        with self.metrics.span({**self.metrics_context("verify"), "step": "plan_check"}) as (_, result):
+            pc = vf.check_plan(d, self.cfg)
+            result.update(outcome="ok" if pc["ok"] else "fail", causes=[] if pc["ok"] else ["plan_check"])
         if not pc["ok"]:
             return "fail", "the verification plan check failed", self.report("plan-check", vf.format_check(pc))
         log("plan check passed (Lean kernel + plan rules); freezing and running the baseline")
@@ -342,6 +411,7 @@ class Factory:
             return "redesign", f"validation falsified assumption(s) {', '.join(vr['falsified'])}", rpt
         return "fail", f"validation failed: Lean {'ok' if vr['lean']['ok'] else 'FAILED'}, {ok}/{total} evidence", rpt
 
+    @observed("verify", "baseline")
     def freeze_and_baseline(self, pc: dict) -> tuple[list[str], list[str], str]:
         d, att = self.docs, self.label()
         design, plan = vf.load(d)
@@ -360,6 +430,7 @@ class Factory:
         log(f"baseline: {len(errors)} error(s)")
         return errors, falsified, self.report("baseline", vf.baseline_report(plan, verdicts, errors, falsified))
 
+    @observed("code", "validate")
     def validate(self, tag: str) -> dict:
         d, lock = self.docs, self.lock()
         tampered = pk.check_lock(lock, self.worktree)
@@ -402,6 +473,7 @@ class Factory:
         self.save()
         return vr, review
 
+    @observed("publish")
     def publish(self) -> str:
         vr, review = self.prove()
         passed = self.ctl["verified"] and vr["passed"]
@@ -460,6 +532,7 @@ class Factory:
                           "_Comment to request changes: the factory updates the design, re-verifies and replies here._"])
 
     # ================================================================== watch the PR
+    @observed("watch", "watch")
     def watch(self) -> str:
         """Poll until the PR closes or the time budget ends; feedback that needs a change starts a revision round."""
         pr, wcfg, w = self.state["pr"], self.cfg["watch"], self.state["watch"]
@@ -486,6 +559,7 @@ class Factory:
         w["ended"] = "timeout"
         return "ok"
 
+    @observed("respond", "triage")
     def triage(self, items: list[dict]) -> bool:
         """The responder answers every comment; a change request becomes the next revision round."""
         k = sum(a["phase"] == "respond" for a in self.state["attempts"]) + 1
@@ -520,6 +594,7 @@ class Factory:
                 self.comment(quote + body)
 
     # ================================================================== knowledge + skills
+    @observed("wrapup")
     def wrapup(self) -> str:
         for name, step in (("librarian", self.librarian), ("skills maintenance", self.skills_maintenance)):
             try:
@@ -532,6 +607,7 @@ class Factory:
             f"{len(self.state['maintenance_errors'])} memory/skills error(s) (see `sf status {self.run_id}`)")
         return "ok"
 
+    @observed("librarian")
     def librarian(self) -> None:
         inputs = memory.librarian_inputs(self.home / "memory", self.run_id, self.run_dir)
         cat = skills.catalog(self.home)
@@ -543,30 +619,55 @@ class Factory:
         att = f"r{self.ctl['rev']}"
         res = self.call("librarian", att, BRIEF.format(phase="librarian", run_id=self.run_id, brief=brief),
                         cwd=self.home)
-        errors = memory.vault_errors(self.vault)
+        with self.metrics.span({**self.metrics_context("librarian"), "step": "vault_check",
+                                "parent_id": res.operation_id}) as (_, result):
+            errors = memory.vault_errors(self.vault)
+            result.update(outcome="fail" if errors else "ok", causes=["maintenance_error"] if errors else [])
+        metrics.finish_result(self.home, res, {"outcome": "ok" if res.ok and not errors else "fail",
+                                               "causes": ["maintenance_error"] if errors else
+                                               [] if res.ok else ["agent_exit"], "detail": errors})
         if errors and res.ok:  # like an overflowing memory write: the agent makes room itself, once
             res = self.call("librarian", att, VAULT_FIX.format(errors=errors, brief=brief), session=res.session_id,
                             cwd=self.home)
-            errors = memory.vault_errors(self.vault)
+            with self.metrics.span({**self.metrics_context("librarian"), "step": "vault_check",
+                                    "parent_id": res.operation_id}) as (_, result):
+                errors = memory.vault_errors(self.vault)
+                result.update(outcome="fail" if errors else "ok", causes=["maintenance_error"] if errors else [])
+            metrics.finish_result(self.home, res, {"outcome": "ok" if res.ok and not errors else "fail",
+                                                   "causes": ["maintenance_error"] if errors else
+                                                   [] if res.ok else ["agent_exit"], "detail": errors})
         self.ledger.record_outcome(res.session_id, self.run_id, "librarian", att, res.ok and not errors,
                                    errors or f"exit {res.exit_code}")
         skills.ensure_meta(skills.catalog(self.home))
+        for name, info in skills.catalog(self.home).items():
+            if info.origin == "generated":
+                self.metrics.start({**self.metrics_context("skill_generation"), "step": "skill_generation",
+                                    "skill": name, "version": info.meta.get("version"), "parent_id": res.operation_id,
+                                    "shared_cost_owner": res.operation_id, "duration_basis": "shared_maintenance",
+                                    "outcome": "ok"})
+        self.metrics.start({**self.metrics_context("librarian"), "step": "lessons", "parent_id": res.operation_id,
+                            "shared_cost_owner": res.operation_id, "duration_basis": "shared_maintenance",
+                            "outcome": "ok" if res.ok and not errors else "fail"})
         if not res.ok or errors:
             raise FactoryError(errors or f"the librarian agent exited with code {res.exit_code}")
 
+    @observed("skills")
     def skills_maintenance(self) -> None:
         scfg = self.cfg["skills"]
-        stats = skills.scan_sessions(self.ledger)
+        with self.metrics.span({**self.metrics_context("scan"), "step": "scan"}):
+            stats = skills.scan_sessions(self.ledger)
         log(f"skills: scanned {stats['scanned']}/{stats['sessions']} Copilot sessions, "
             f"{stats['invocations']} new invocations")
         cat = skills.catalog(self.home)
         skills.ensure_meta(cat)
         skills.run_evals(self.runner, self.ledger, cat, self.home,
-                         skills.needs_eval(self.ledger, cat)[: scfg["max_evals_per_run"]])
-        grades = skills.grade_all(self.ledger, cat, scfg)
+                         skills.needs_eval(self.ledger, cat)[: scfg["max_evals_per_run"]],
+                         metrics_context=self.metrics_context("eval"))
+        with self.metrics.span({**self.metrics_context("grade"), "step": "grade"}):
+            grades = skills.grade_all(self.ledger, cat, scfg)
         skills.write_report(self.vault, grades)
         self.state["skill_actions"] = skills.curate(self.runner, self.ledger, cat, grades, self.home, self.cfg,
-                                                    self.run_dir)
+                                                    self.run_dir, metrics_context=self.metrics_context("curate"))
 
 
 def summarize(s: dict) -> str:

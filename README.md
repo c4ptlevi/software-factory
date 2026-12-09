@@ -107,6 +107,7 @@ sf run "..." --no-publish --no-watch # local only: result stays on the run's bra
 | `resume [RUN]` | continue after Ctrl+C / crash (state is saved after every step) |
 | `watch [RUN]` | (re)start watching the run's PR |
 | `status [RUN] [--json]` | list runs / show one |
+| `metrics [RUN] [--json]` | local usage, durations, outcomes and overhead; omitted RUN selects all runs |
 | `reproduce [--run-id] [--no-evidence]` | re-run the Lean check and evidence of a run |
 | `plan-check`, `evidence [--only E1,E2]` | used by agents to self-check; also handy for debugging |
 | `librarian [RUN]` | redo a run's wrapup: Lessons.md and skills from its retrospectives |
@@ -123,6 +124,44 @@ Run records: `<home>/runs/<run>/` (state.json, events.jsonl, history.md, briefs,
 Failures in the bookkeeping steps (retrospectives, librarian, skills maintenance) do not stop a run, but they are
 recorded in `state.json` → `maintenance_errors` and printed by `sf status <run>`. A run ends `verified` or `failed`;
 a failed run still publishes an honest proof report (draft PR) so the attempt can be reviewed.
+
+## Local metrics
+
+`sf metrics latest` shows a saved run without needing its worktree. `sf metrics --json` emits one
+`schema_version: 1` object with selection, runs, unassigned maintenance, totals, rates, coverage and diagnostics.
+Use an exact run id or a unique substring for per-run reports. Existing `status --json` stays unchanged.
+
+Usage comes from existing Copilot exports, not pricing estimates or unrelated interactive sessions. The supported
+CLI 1.0.123 adapter charges **fresh invocations only**: input, output, cache-read, cache-write and reasoning counters
+remain separate (they may overlap). Reported AI credits are integer nano credits divided by 1,000,000,000 for display,
+and require complete credit status; premium requests are a different measure. Resumed or ambiguous exports are
+`unknown_scope`, regardless of whether counters increased or decreased. Re-importing a source never charges it twice.
+Every measurement contains `known`, `unknown` and `complete`; known zero differs from missing data. Incomplete
+ratios or zero denominators have `value: null`, not a fabricated zero.
+
+Per-run JSON includes operation/attempt identities, requested/reported models, phase/model breakdowns, process
+results, independently checked outcomes, causes, validation failures, eval batches and exclusive cost classes.
+Maintenance takes precedence over replan, then repeated delivery attempts are retry overhead; other work is delivery.
+Embedded retrospectives are `shared_phase`; librarian-produced lessons/skills are `shared_maintenance`, with no
+invented per-item token split. Active seconds sum outermost monotonic non-watch spans, including responder work
+inside watch, not nested timers. Interrupted owner durations remain unknown. Watch seconds and end-to-end UTC wall
+time are separate views; waiting and resume downtime are not active work.
+
+First-pass phase histories group design/verify/code across replans within each review revision: exactly one checked
+successful execution at replan zero qualifies. Finished-run first-pass success additionally requires a verified run
+without repairs/replans. Known failed histories remain in the denominator; running or unknown histories are excluded
+with explicit eligibility coverage. Tokens/time per verified run divide **all selected finished-run costs**, including
+failed runs and associated maintenance, by finished verified runs. Unassigned standalone maintenance is excluded from
+that numerator and shown separately in all-local totals. Eval rates use existing checked-case semantics by
+skill/version/batch, with latest-batch context; they do not change skill grades. Expected red baselines are not
+validation failures.
+
+The local `<home>\metrics.db` sidecar and atomic adjacent `.metrics.json` invocation receipts survive controller
+checkpoints and reconcile idempotently. Log collisions and eval batches retain earlier artifacts. Legacy history is
+imported conservatively without changing state or skill grades; lost/overwritten sources remain unknown. Storage
+failures warn on stderr and expose degraded coverage without changing controller results. No telemetry leaves the
+machine; the database stores usage/context, not prompts or tool payloads. Normal single-driver-per-run rules still
+apply; separate runs can write the sidecar concurrently. No configuration migration or paid discovery call is needed.
 
 ## Control loop (proved in Lean)
 

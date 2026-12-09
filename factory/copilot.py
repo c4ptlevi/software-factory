@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import shutil
@@ -14,7 +15,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .config import FACTORY_ROOT, factory_env
-from .util import IS_WINDOWS, kill_tree, log, merged_env, read_json
+from .metrics import MetricsRecorder, IO_ERRORS
+from .util import IS_WINDOWS, kill_tree, log, merged_env
 
 SKILL_EVENT_TYPES = ("skill.invoked",)  # observed in session-state logs; -p json output reports the skill tool call
 
@@ -31,6 +33,7 @@ class AgentResult:
     tools_used: dict[str, int] = field(default_factory=dict)
     duration: float = 0.0
     timed_out: bool = False
+    operation_id: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -156,10 +159,24 @@ class CopilotRunner:
         timeout_min: float | None = None,
         env_extra: dict[str, str | None] | None = None,
         label: str = "",
+        metrics_context: dict | None = None,
     ) -> AgentResult:
         """One Copilot call; with `session` it resumes that session, otherwise it starts a new one."""
         session_id = session or str(uuid.uuid4())
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        candidate = log_path
+        while True:
+            if candidate.exists() or any(candidate.with_suffix(suffix).exists()
+                                         for suffix in (".usage.json", ".metrics.json")):
+                candidate = log_path.with_name(log_path.stem + "-" + str(uuid.uuid4())[:12] + log_path.suffix)
+                continue
+            try:
+                with candidate.open("x", encoding="utf-8"):
+                    pass
+                break
+            except FileExistsError:
+                continue
+        log_path = candidate
         usage_path = log_path.with_suffix(".usage.json")
         argv = self.build_argv(
             prompt, session_id=session_id, resume=bool(session), usage_path=usage_path,
@@ -173,15 +190,30 @@ class CopilotRunner:
         echo = self.cfg["copilot"]["echo"]
         log(f"copilot {'resume' if session else 'start'} {label or agent or ''} session={session_id[:8]}")
 
-        start = time.time()
+        start = time.monotonic()
+        recorder = MetricsRecorder(self.home)
+        operation_id = recorder.start({
+            **(metrics_context or {}), "step": "invocation", "session_id": session_id,
+            "resumed": bool(session), "log_path": str(log_path), "usage_path": str(usage_path),
+            "requested_model": model or self.cfg["copilot"]["model"],
+            "maintenance": not (metrics_context or {}).get("run_id"),
+        })
+        recorder.receipt(operation_id)
+        env["FACTORY_METRICS_PARENT"] = operation_id
         lines: list[str] = []
         kwargs: dict[str, Any] = {}
         if not IS_WINDOWS:
             kwargs["start_new_session"] = True
-        proc = subprocess.Popen(
-            argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1, **kwargs,
-        )
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1, **kwargs,
+            )
+        except BaseException:
+            recorder.finish(operation_id, {"outcome": "interrupted", "causes": ["agent_exit"],
+                                           "duration_seconds": time.monotonic() - start})
+            recorder.close()
+            raise
 
         def pump() -> None:
             assert proc.stdout is not None
@@ -211,6 +243,9 @@ class CopilotRunner:
             log(f"phase timed out after {timeout / 60:.0f} min; killing copilot")
             kill_tree(proc.pid)
             proc.wait()
+        except BaseException:
+            recorder.close()
+            raise
         reader.join(timeout=30)
         if not reader.is_alive() and proc.stdout is not None:
             proc.stdout.close()
@@ -219,10 +254,27 @@ class CopilotRunner:
         code = info["exit_code"] if info["exit_code"] is not None else proc.returncode
         if timed_out:
             code = 124
+        usage = None
+        usage_digest = None
+        try:
+            if usage_path.exists():
+                data = usage_path.read_bytes()
+                usage_digest = hashlib.sha256(data).hexdigest()
+                usage = json.loads(data.decode("utf-8-sig"))
+        except IO_ERRORS as exc:
+            recorder.warn(f"{usage_path}: {exc}")
+        duration = time.monotonic() - start
+        recorder.observe(operation_id, {"source_kind": "usage", "source_identity": str(usage_path),
+                                        "raw_usage": usage})
+        recorder.finish(operation_id, {"process_exit": int(code or 0), "timed_out": timed_out,
+                                       "duration_seconds": duration, "usage_observed": True,
+                                       "usage_sha256": usage_digest,
+                                       "causes": ["timeout"] if timed_out else ["agent_exit"] if code else []})
+        recorder.close()
         return AgentResult(
             session_id=session_id, exit_code=int(code or 0), final_message=info["final"], log_path=log_path,
-            usage=read_json(usage_path), skills_invoked=info["skills_invoked"], skills_loaded=info["skills_loaded"],
-            tools_used=info["tools"], duration=time.time() - start, timed_out=timed_out,
+            usage=usage, skills_invoked=info["skills_invoked"], skills_loaded=info["skills_loaded"],
+            tools_used=info["tools"], duration=duration, timed_out=timed_out, operation_id=operation_id,
         )
 
 
