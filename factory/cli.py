@@ -12,6 +12,7 @@ from . import control, intake, skills
 from . import proofkit as pk
 from . import verification as vf
 from .config import FACTORY_ROOT, apply_env, copilot_home, factory_home, load_config
+from .console import Role, color_enabled, style
 from .copilot import CopilotRunner
 from .git import Git
 from .github import GitHub
@@ -62,16 +63,21 @@ def _run_ctx(args, home: Path) -> tuple[dict, vf.Docs, Path]:
     return state, vf.Docs(Path(state["worktree"]), run_id), home / "runs" / run_id
 
 
+def _print_summary(state: dict) -> None:
+    role: Role = {"running": "info", "verified": "success", "failed": "error"}[state["status"]]
+    print(style(summarize(state), role, enabled=color_enabled()))
+
+
 def _finish(f: Factory) -> int:
     try:
         f.run()
     except KeyboardInterrupt:
         f.save()
-        log(f"interrupted; continue with: sf resume {f.run_id}")
+        log(f"interrupted; continue with: sf resume {f.run_id}", level="warning")
         return 130
     finally:
         f.close()
-    print(summarize(f.state))
+    _print_summary(f.state)
     return 0 if f.state["status"] == "verified" else 1
 
 
@@ -100,7 +106,7 @@ def cmd_resume(args, cfg, home) -> int:
             f.ctl["stage"] = control.after_publish(f.limits(), f.ctl)
     if f.ctl["stage"] == "done":
         log("run already finished")
-        print(summarize(f.state))
+        _print_summary(f.state)
         return 0
     return _finish(f)
 
@@ -120,20 +126,22 @@ def cmd_status(args, cfg, home) -> int:
         for p in sorted((home / "runs").glob("*/state.json")):
             state = read_json(p)
             if state:
-                print(summarize(state))
+                _print_summary(state)
         return 0
     run_id = _resolve_run(home, args.run_id)
     state = read_json(home / "runs" / run_id / "state.json")
     if args.json:
         print(json.dumps(state, indent=2))
         return 0
-    print(summarize(state))
+    _print_summary(state)
+    enabled = color_enabled()
     for a in state["attempts"]:
         ok = {True: "ok", False: "FAIL", None: "-"}[a["success"]]
-        print(f"  {a['phase']:9} {a['attempt']:10} {(a['session_id'] or '')[:8]:8} {ok:4} {a['duration']:>7}s "
-              f"skills={','.join(a['skills']) or '-'}")
+        role: Role = {True: "success", False: "error", None: "muted"}[a["success"]]
+        print(style(f"  {a['phase']:9} {a['attempt']:10} {(a['session_id'] or '')[:8]:8} {ok:4} {a['duration']:>7}s "
+                    f"skills={','.join(a['skills']) or '-'}", role, enabled=enabled))
     for e in state["maintenance_errors"]:
-        print(f"  ! {e['error']}")
+        print(style(f"  ! {e['error']}", "warning", enabled=enabled))
     print(f"  run dir:  {home / 'runs' / run_id}\n  worktree: {state['worktree']}")
     return 0
 
@@ -162,11 +170,14 @@ def cmd_evidence(args, cfg, home) -> int:
     only = [x.strip() for x in args.only.split(",")] if args.only else None
     results = vf.run_evidence(plan, docs, cfg, run_dir / "sandbox-check", only=only, echo=print)
     failed = [r for r in results.values() if not r["passed"]]
+    enabled = color_enabled()
     for r in failed:
-        print(f"\n----- {r['id']} FAILED (exit {r['exit_code']}{', timed out' if r['timed_out'] else ''}"
-              f"{', output regex not matched' if r.get('regex_ok') is False else ''}) -----")
+        print("\n" + style(f"----- {r['id']} FAILED (exit {r['exit_code']}{', timed out' if r['timed_out'] else ''}"
+                           f"{', output regex not matched' if r.get('regex_ok') is False else ''}) -----",
+                           "error", enabled=enabled))
         print(r["output_tail"][-2500:])
-    print(f"\n{len(results) - len(failed)}/{len(results)} evidence checks pass")
+    print("\n" + style(f"{len(results) - len(failed)}/{len(results)} evidence checks pass",
+                       "error" if failed else "success", enabled=enabled))
     return 0 if not failed else 1
 
 
@@ -222,7 +233,9 @@ def cmd_doctor(args, cfg, home) -> int:
     def check(name: str, good: bool, detail: str, required: bool = True) -> None:
         nonlocal ok
         ok &= good or not required
-        print(f"[{'ok' if good else ('!!' if required else '--')}] {name:14} {detail}")
+        role: Role = "success" if good else ("error" if required else "warning")
+        print(style(f"[{'ok' if good else ('!!' if required else '--')}] {name:14} {detail}",
+                    role, enabled=color_enabled()))
 
     def version(argv: list[str], timeout: float = 60) -> tuple[bool, str]:
         res = pk.run(argv, Path.cwd(), timeout=timeout)
@@ -341,5 +354,5 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args, cfg, home) or 0)
     except FactoryError as exc:
-        log(f"error: {exc}")
+        log(f"error: {exc}", level="error")
         return 2

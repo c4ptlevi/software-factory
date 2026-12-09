@@ -103,7 +103,8 @@ class Factory:
         except GitError:
             raise FactoryError("the repository has no commits yet; commit something first") from None
         if not rgit.is_clean():
-            log("warning: uncommitted changes in the repository are NOT included (the factory works from HEAD)")
+            log("warning: uncommitted changes in the repository are NOT included (the factory works from HEAD)",
+                level="warning")
         pcfg, run_id = cfg["publish"], new_run_id(task.title)
         remote = pcfg["remote"]
         has_remote = rgit.has_remote(remote)
@@ -185,7 +186,7 @@ class Factory:
         try:
             while self.ctl["stage"] != "done":
                 stage = self.ctl["stage"]
-                log(f"===== {stage} [{self.label()}; {self.progress_label()}] =====")
+                log(f"===== {stage} [{self.label()}; {self.progress_label()}] =====", level="stage")
                 outcome = handlers[stage]()
                 new, effect = control.step(self.limits(), self.ctl, outcome)
                 self.event("step", stage=stage, outcome=outcome, effect=effect, to=new["stage"])
@@ -210,21 +211,21 @@ class Factory:
         return reason
 
     def replan(self) -> None:
-        log(f"REPLAN: {self.archive()}")
+        log(f"REPLAN: {self.archive()}", level="warning")
         self.git.reset_hard(self.state["round_base"])
         self.state["replans_total"] += 1
 
     def abandon_revision(self) -> None:
         """A revision round could not be verified: the PR keeps its last verified state."""
         reason = self.archive()
-        log(f"revision {self.ctl['rev']} abandoned: {reason}")
+        log(f"revision {self.ctl['rev']} abandoned: {reason}", level="warning")
         self.git.reset_hard(self.state["round_base"])
         self.comment(f"⚠️ I attempted this change but could not verify it ({reason}). The PR is unchanged; details "
                      f"are in the factory run `{self.run_id}`.")
 
     def fail_run(self) -> None:
         reason = self.archive()
-        log(f"run failed: {reason}")
+        log(f"run failed: {reason}", level="error")
         self.state.update(status="failed", failure_reason=reason)
 
     # ================================================================== agents
@@ -267,7 +268,8 @@ class Factory:
         self.ledger.record_agent_result(res, self.run_id, phase)
         a.update(exit_code=res.exit_code, timed_out=res.timed_out, duration=round(res.duration, 1),
                  skills=res.skill_names)
-        log(f"{context}: copilot exited with {res.exit_code} after {res.duration:.0f}s")
+        log(f"{context}: copilot exited with {res.exit_code} after {res.duration:.0f}s",
+            level="info" if res.ok else "error")
         self.save()
         return res
 
@@ -321,13 +323,14 @@ class Factory:
                 result=res, outcome=f"{outcome.upper()}: {reason[:500]}"))
         except Exception as exc:  # memory upkeep never breaks the loop, but stays visible
             self.maintenance_error(f"retrospective {a['phase']} {a['attempt']}", exc)
-        log(f"{a['phase']} [{a['attempt']}; {self.progress_label()}]: {outcome}: {reason[:300]}")
+        log(f"{a['phase']} [{a['attempt']}; {self.progress_label()}]: {outcome}: {reason[:300]}",
+            level={"ok": "success", "fail": "error", "redesign": "warning"}[outcome])
         self.save()
         return outcome
 
     def maintenance_error(self, what: str, error: BaseException) -> None:
         msg = f"{what}: {type(error).__name__}: {error}"[:500]
-        log(f"WARNING {msg}")
+        log(f"WARNING {msg}", level="warning")
         self.state["maintenance_errors"].append({"ts": now_iso(), "error": msg})
         self.event("maintenance_error", error=msg)
 
@@ -351,7 +354,7 @@ class Factory:
         pc = vf.check_plan(d, self.cfg)
         if not pc["ok"]:
             return "fail", "the verification plan check failed", self.report("plan-check", vf.format_check(pc))
-        log("plan check passed (Lean kernel + plan rules); freezing and running the baseline")
+        log("plan check passed (Lean kernel + plan rules); freezing and running the baseline", level="success")
         errors, falsified, rpt = self.freeze_and_baseline(pc)
         if falsified:
             return "redesign", f"baseline falsified assumption(s) {', '.join(falsified)} before any code", rpt
@@ -384,14 +387,15 @@ class Factory:
         write_json(d.path(vf.BASELINE_FILE), verdicts)
         self.git.commit_all(f"factory: verification lock + baseline ({att})")
         self.state["freeze_commit"] = lock["freeze_commit"]
-        log(f"baseline: {len(errors)} error(s)")
+        log(f"baseline: {len(errors)} error(s)", level="error" if errors else "success")
         return errors, falsified, self.report("baseline", vf.baseline_report(plan, verdicts, errors, falsified))
 
     def validate(self, tag: str) -> dict:
         d, lock = self.docs, self.lock()
         tampered = pk.check_lock(lock, self.worktree)
         if tampered:  # file-edit deny rules do not cover shell writes; restoring is the real guarantee
-            log(f"frozen files were modified and are restored from the freeze commit: {', '.join(tampered)}")
+            log(f"frozen files were modified and are restored from the freeze commit: {', '.join(tampered)}",
+                level="warning")
             self.git.restore_files(lock["freeze_commit"], tampered)
             self.git.commit_all("factory: restore frozen verification files")
         log("validating: lock, Lean kernel check, evidence")
@@ -406,7 +410,8 @@ class Factory:
             k: vr[k] for k in ("status", "plan_errors", "restored", "tampered", "falsified", "results")}})
         self.last_vr = vr
         self.save()
-        log(f"validation {'PASSED' if vr['passed'] else 'FAILED'}: {ok}/{total} evidence, verdict {vr['status']['verdict']}")
+        log(f"validation {'PASSED' if vr['passed'] else 'FAILED'}: {ok}/{total} evidence, verdict {vr['status']['verdict']}",
+            level="success" if vr["passed"] else "error")
         return vr
 
     # ================================================================== proof + publish
@@ -557,7 +562,8 @@ class Factory:
         self.state["finished"] = now_iso()
         memory.write_run_note(self.vault, self.state)
         log(f"run {self.run_id} finished: {self.state['status']}, "
-            f"{len(self.state['maintenance_errors'])} memory/skills error(s) (see `sf status {self.run_id}`)")
+            f"{len(self.state['maintenance_errors'])} memory/skills error(s) (see `sf status {self.run_id}`)",
+            level={"verified": "success", "failed": "error", "running": "info"}[self.state["status"]])
         return "ok"
 
     def librarian(self) -> None:

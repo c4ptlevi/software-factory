@@ -151,6 +151,17 @@ lossless instead. Redirected output has no width-based wrapping or display abbre
 explicitly labeled as an argument summary with a log reference. Preview control characters such as newlines and
 tabs are shown as `\n` and `\t`; strict column bounds assume single-column characters, not every Unicode glyph.
 
+Lifecycle lines carry ASCII severity labels: `[INFO]` (blue), `[STAGE]` (bold cyan), `[OK]` (green),
+`[WARN]` (yellow), and `[FAIL]` (bold red). Agent tool previews are magenta, assistant previews cyan,
+loaded skills green, and omission notices yellow; references and roots are dim. Human status summaries
+and diagnostics use the same semantic palette. Labels and existing preview prefixes remain readable
+without color; output is append-only, with no animations or cursor movement.
+
+Color is automatic on supported terminals, including Windows consoles with virtual-terminal processing.
+Redirected output, unsupported consoles, and `TERM=dumb` (case-insensitive) stay plain. Set a nonempty
+`NO_COLOR` value (including `0`) to disable color; an empty value does not disable it. `FORCE_COLOR` is
+ignored. JSON serialization, saved records, reports, and captured child output are not decorated.
+
 Agent logs are `<home>\runs\<run>\logs\<call>-<phase>-<attempt>.jsonl`, distinct from the run-level `events.jsonl`.
 They retain complete received non-delta events, including tool arguments, available result fields, and shell
 chunks, before console rendering. Existing streaming token-delta events remain excluded. Echo off, display
