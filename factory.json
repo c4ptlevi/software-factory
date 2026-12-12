@@ -2,13 +2,28 @@
   "home": null,
   "memory": {
     "dir": null,
-    "max_chars": 2200,
+    "classes": ["setup", "domain", "code", "workflow"],
+    "stage_classes": {
+      "design": ["domain", "code", "setup"],
+      "acceptance": ["setup", "workflow", "domain"],
+      "code": ["domain", "code", "setup"],
+      "compact-pr": ["domain", "code"],
+      "respond": ["domain", "code"]
+    },
+    "max_chars": 1500,
     "max_repo_chars": 1500
   },
   "ui": {
     "heartbeat_min": 10,
-    "summary_max_lines": 14,
-    "summary_max_chars": 1200
+    "summary_max_lines": 200,
+    "summary_max_chars": 24000,
+    "design_summary_max_lines": 200,
+    "design_summary_max_chars": 24000,
+    "design_html": true,
+    "design_html_open": false,
+    "mmdc": null,
+    "review_summary_max_lines": 250,
+    "review_summary_max_chars": 30000
   },
   "env": {},
   "path_prepend": [],
@@ -16,7 +31,8 @@
     "tries": {
       "design": 3,
       "acceptance": 3,
-      "code": 4
+      "code": 4,
+      "compact-pr": 1
     },
     "max_review_loops": 2,
     "max_replans": 2,
@@ -61,18 +77,6 @@
           "guardrails": ["freeze", "protect_existing_tests", "diff_budget", "commands"]
         },
         {
-          "name": "swarm",
-          "enabled": true,
-          "kind": "agent",
-          "brief": "swarm.md",
-          "agent": "factory-reviewer",
-          "model": null,
-          "reasoning_effort": null,
-          "timeout_min": 15,
-          "clean_worktree": true,
-          "guardrails": ["files_exist:swarm"]
-        },
-        {
           "name": "review",
           "enabled": true,
           "kind": "agent",
@@ -80,11 +84,21 @@
           "agent": "factory-reviewer",
           "model": null,
           "reasoning_effort": null,
-          "timeout_min": 15,
+          "timeout_min": 20,
           "clean_worktree": true,
           "guardrails": ["review_verdict"]
         }
       ]
+    },
+    "compact-pr": {
+      "enabled": true,
+      "brief": "compact-pr.md",
+      "agent": "factory-coder",
+      "model": null,
+      "reasoning_effort": null,
+      "timeout_min": 15,
+      "min_prod_lines": 40,
+      "guardrails": ["plan_valid", "compact_pr_plan", "protect_existing_tests", "diff_budget", "commands"]
     },
     "respond": {
       "enabled": true,
@@ -105,8 +119,7 @@
   },
   "guardrails": {
     "files_exist": {
-      "design": [".factory/design.md"],
-      "swarm": [".factory/swarm.md"]
+      "design": [".factory/design.md"]
     },
     "plan_valid": {
       "enabled": true,
@@ -142,7 +155,9 @@
     "diff_budget": {
       "enabled": true,
       "max_files": 40,
-      "max_lines": 2500
+      "max_lines": 2500,
+      "max_prod_files": 15,
+      "max_prod_lines": 800
     },
     "review_verdict": {
       "enabled": true,
@@ -152,7 +167,8 @@
         "coding_standards",
         "repo_guidelines",
         "predefined_validations",
-        "stress_and_shared_paths"
+        "stress_and_shared_paths",
+        "docs_and_claims"
       ]
     },
     "lean_check": {

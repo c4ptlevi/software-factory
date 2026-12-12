@@ -1,22 +1,27 @@
 """Thin declarative stage engine driven by `factory.json` and proved by `verification/spec/Factory.lean`."""
 from __future__ import annotations
 
+import base64
 import json
+import os
 import re
 import shutil
 import time
+import webbrowser
+from contextlib import suppress
 from pathlib import Path
 
-from . import control, ui
+from . import control, metrics, ui
 from .config import FACTORY_ROOT, TEMPLATES_DIR, apply_env, factory_home, seed_skills_dir
 from .copilot import AgentResult, run_agent
-from .guardrails import GuardrailContext, GuardrailResult, evidence_digest, evidence_lines, render_pr_body, run_guardrails
+from .design_html import render_design_html
+from .guardrails import GuardrailContext, GuardrailResult, evidence_digest, render_pr_body, run_guardrails
 from .skills import catalog_text
 from .util import (
-    append_jsonl, extract_json, log, new_run_id, now_iso, read_json, read_text,
+    IS_WINDOWS, append_jsonl, extract_json, log, new_run_id, now_iso, read_json, read_text,
     render, write_json, write_text,
 )
-from .vcs import Git, GitHub, Task, acquire_repo, fence_untrusted, load_task
+from .vcs import TEST_PATH_RE, Git, GitHub, Task, acquire_repo, fence_untrusted, load_task
 
 
 def _limits(cfg: dict) -> dict:
@@ -100,9 +105,10 @@ class Factory:
             "ctl": control.start(), "pr": None, "seen_comments": [], "history": [],
         }
 
-    def _save(self) -> None:
+    def _save(self, *, duration_sec: float | None = None, finished: bool = False) -> None:
         self.state["updated_at"] = now_iso()
         write_json(self.run_dir / "state.json", self.state)
+        metrics.record_run(self.cfg, self.state, duration_sec=duration_sec, finished=finished)
 
     def _remaining_sec(self) -> float:
         return self.deadline - time.monotonic()
@@ -112,21 +118,24 @@ class Factory:
         root = Path(mcfg["dir"]) if mcfg["dir"] else self.home / "memory"
         raw_slug = (self.state.get("repo") or self.repo_dir.name).replace("/", "__")
         slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_slug).strip("_") or "repo"
-        return root, root / "Lessons.md", root / "repos" / f"{slug}.md"
+        return root, root / "global", root / "repos" / slug
 
-    def _load_lessons(self) -> tuple[str, str, str]:
+    def _load_lessons(self, stage: str | None = None) -> tuple[str, str, str]:
         mcfg = self.cfg["memory"]
-        _, gpath, rpath = self._memory_paths()
-        gtxt = (read_text(gpath, "") or "")[: int(mcfg["max_chars"])].strip()
-        rtxt = (read_text(rpath, "") or "")[: int(mcfg["max_repo_chars"])].strip()
-        parts = [p for p in (f"### Global\n{gtxt}" if gtxt else "", f"### Repo\n{rtxt}" if rtxt else "") if p]
-        return gtxt, rtxt, ("\n\n".join(parts) if parts else "(none yet)")
+        _, gdir, rdir = self._memory_paths()
+        wanted = mcfg["stage_classes"].get((stage or "").split(".")[0], mcfg["classes"])
+        read = lambda d, lim, lbl: "\n\n".join(
+            f"#### {lbl} / {c}\n{t}" for c in wanted
+            if (t := (read_text(d / f"{c}.md", "") or "")[:lim].strip()))
+        g, r = read(gdir, int(mcfg["max_chars"]), "Global"), read(rdir, int(mcfg["max_repo_chars"]), "Repo")
+        return g, r, ("\n\n".join(p for p in (g, r) if p) or "(none yet)")
 
     def _brief_vars(self, stage: str, needed: set[str] | None = None) -> dict[str, str]:
         fdir, base = self.repo_dir / ".factory", self.state["base_sha"]
         def _feedback() -> str:
             fb, notes = (read_text(fdir / "feedback.md", "") or "").strip(), list(self.state.get("notes") or [])[-8:]
-            if notes and (fb or self.state["ctl"]["iter"] > 0 or self.state["ctl"]["replans"] > 0):
+            ctl = self.state["ctl"]
+            if notes and (fb or ctl["iter"] > 0 or ctl.get("review_loops", 0) > 0 or ctl["replans"] > 0):
                 fb = "\n\n".join(p for p in (fb, "### Prior attempts\n" + "\n".join(f"- {n}" for n in notes)) if p)
             return fb or "(none)"
         builders = {
@@ -135,11 +144,10 @@ class Factory:
             "design": lambda: read_text(fdir / "design.md", "(not written yet)") or "(not written yet)",
             "plan": lambda: read_text(fdir / "plan.json", "(not written yet)") or "(not written yet)",
             "evidence": lambda: evidence_digest(fdir / "state/evidence.json"),
-            "swarm": lambda: read_text(fdir / "swarm.md", "(not run yet)") or "(not run yet)",
             "review": lambda: read_text(fdir / "review.json", "(not run yet)") or "(not run yet)",
             "feedback": _feedback,
             "skills": lambda: catalog_text(seed_skills_dir(FACTORY_ROOT), self.repo_dir / ".github" / "skills"),
-            "lessons": lambda: self._load_lessons()[2],
+            "lessons": lambda: self._load_lessons(stage)[2],
             "changed_files": lambda: "\n".join(f"- {f}" for f in self.git.changed_files(base)) or "(none yet)",
             "diff_stat": lambda: self.git.diff_stat(base) or "(no diff)",
             "diff": lambda: self.git.diff_text(base) or "(no diff)",
@@ -160,18 +168,50 @@ class Factory:
         bvars = {**self._brief_vars(label, needed), **(extra_vars or {})}
         prompt = render(tpl, **bvars)
         ev_path = self.run_dir / f"{label}-{len(self.state['history'])}.jsonl"
+        started_at = now_iso()
+        extra_dirs = ([FACTORY_ROOT] if FACTORY_ROOT != self.repo_dir else []) + ([self.run_dir] if label == "learn" else [])
         res = run_agent(prompt, self.cfg, self.repo_dir, agent=spec.get("agent"), model=spec.get("model"),
                         reasoning_effort=spec.get("reasoning_effort"), timeout_sec=timeout, events_path=ev_path,
-                        extra_dirs=[FACTORY_ROOT] if FACTORY_ROOT != self.repo_dir else None, stage_label=label,
+                        extra_dirs=extra_dirs or None, stage_label=label,
                         heartbeat_sec=float(self.cfg["ui"]["heartbeat_min"]) * 60.0,
                         remaining_fn=self._remaining_sec)
+        metrics.record_session(self.cfg, self.run_id, label, spec.get("agent"), res, started_at=started_at)
         if res.cheat_hits:
             log(f"Anti-cheat violation in {label}: {'; '.join(res.cheat_hits)}", level="error")
             self.state.setdefault("cheat_violations", []).append({"stage": label, "hits": res.cheat_hits})
         return res, (res.timed_out or self._remaining_sec() <= 0)
 
-    def _done_stages(self) -> set[str]:
-        return {h["stage"] for h in self.state["history"] if h.get("outcome") == "ok"}
+    def _done_stages(self, current: str | None = None) -> set[str]:
+        order = ("design", "acceptance", "code", "verify", "compact-pr", "publish")
+        done: set[str] = set()
+        for h in self.state["history"]:
+            st, nxt = h.get("stage"), h.get("next")
+            if h.get("outcome") == "ok" and st in order:
+                done.add(st)
+            if nxt in order:
+                idx = order.index(nxt)
+                done = {s for s in done if order.index(s) < idx}
+        if current:
+            base = current.split(".")[0]
+            if base in order:
+                idx = order.index(base)
+                done = {s for s in done if order.index(s) < idx}
+        return done
+
+    def _iter_tag(self, stage: str) -> str:
+        ctl, lim = self.state["ctl"], self.cfg["limits"]
+        base = stage.split(".")[0]
+        budget = control.BUDGET.get(base, base)
+        parts: list[str] = []
+        if budget in lim["tries"]:
+            parts.append(f"try {int(ctl['iter']) + 1}/{int(lim['tries'][budget])}")
+        if base in ("code", "verify") and int(ctl.get("review_loops", 0)) > 0:
+            parts.append(f"loop {int(ctl['review_loops'])}/{int(lim['max_review_loops'])}")
+        if int(ctl.get("replans", 0)) > 0:
+            parts.append(f"replan {int(ctl['replans'])}/{int(lim['max_replans'])}")
+        if int(ctl.get("rev", 0)) > 0:
+            parts.append(f"rev {int(ctl['rev'])}/{int(lim['max_rounds'])}")
+        return f" {ui.glyph('·', '|')} ".join(parts)
 
     def _model_tag(self, spec: dict | None = None) -> str:
         cop = self.cfg["copilot"]
@@ -181,22 +221,54 @@ class Factory:
 
     def _emit_stage_summary(self, label: str, outcome: str, last_msg: str = "",
                             results: list[GuardrailResult] | None = None) -> None:
-        ucfg, arr, f = self.cfg["ui"], ui.glyph("→", "->"), self.repo_dir / ".factory"
-        max_l, max_c, lines = int(ucfg["summary_max_lines"]), int(ucfg["summary_max_chars"]), []
-        if label in ("design", "verify.swarm"):
-            doc = "design.md" if label == "design" else "swarm.md"
-            lines = ui.extract_md_summary(read_text(f / doc, "") or "", max_lines=max_l)
+        ucfg, f = self.cfg["ui"], self.repo_dir / ".factory"
+        pfx = "design_" if label == "design" else ("review_" if label == "verify.review" else "")
+        max_l, max_c, lines = int(ucfg[f"{pfx}summary_max_lines"]), int(ucfg[f"{pfx}summary_max_chars"]), []
+        if label == "design":
+            md = read_text(f / "design.md", "") or ""
+            html_info: dict | None = None
+            if ucfg["design_html"] and md.strip():
+                with suppress(Exception):
+                    html_info = render_design_html(
+                        md,
+                        self.run_dir / "design.html",
+                        mmdc_path=ucfg["mmdc"],
+                        meta={"run": self.run_id, "stage": f"design ({outcome})"},
+                    )
+                if html_info and ucfg["design_html_open"] and ui._tty():
+                    with suppress(Exception):
+                        webbrowser.open(html_info["path"].resolve().as_uri())
+            lines = ui.extract_md_summary(
+                md,
+                max_lines=max_l,
+                ascii_diagrams=(html_info is None),
+                html_path=(html_info["path"] if html_info else None),
+                svg_count=(int(html_info["svg_rendered"]) if html_info else 0),
+            )
         elif label == "acceptance":
             plan = read_json(f / "plan.json", {}) or {}
             base = {r["id"]: r for r in (read_json(f / "state/baseline.json", {}) or {}).get("checks", [])}
             chks = plan.get("checks", [])
-            lines = [f"[Plan Flow] {len(chks)} check(s) {arr} {len(plan.get('freeze_paths', []))} frozen"] + [
-                f"- {c['id']} (baseline: {'PASS' if base.get(c['id'], {}).get('passed') else 'FAIL'}, expect {c.get('expect_baseline', 'fail')})"
-                for c in chks]
-        elif label == "code":
+            is_goal = lambda c: bool(c.get("goal") or c.get("from_goal") or c.get("kind") == "goal")
+            frozen = [p for p in plan.get("freeze_paths", []) if p != ".factory/plan.json"]
+            ng = sum(is_goal(c) for c in chks)
+            frz = f" {ui.glyph('·', '|')} frozen: {', '.join(frozen[:12])}" + (f" (+{len(frozen) - 12})" if len(frozen) > 12 else "") if frozen else ""
+            lines = [f"[Acceptance Plan] {len(chks)} check(s) ({ng} goal, {len(chks) - ng} guard){frz}"]
+            for c in chks:
+                row = base.get(c["id"], {})
+                bstat = "SKIP" if row.get("skipped") else ("PASS" if row.get("passed") else "FAIL")
+                role = "goal" if is_goal(c) else ("guard" if (c.get("guard") or c.get("kind") == "regression") else "check")
+                lines.append(f"- [{role}/{str(c.get('tier', 'fast')).lower()}] {c['id']} (baseline {bstat}, expect {c.get('expect_baseline', 'fail')})")
+                if gist := " ".join(str(c.get("description") or c.get("what") or c.get("summary") or c.get("cmd") or "").split()):
+                    lines.append(f"    {gist}")
+        elif label in ("code", "compact-pr"):
             stat = [ln.strip() for ln in self.git.diff_stat(self.state["base_sha"]).splitlines() if ln.strip()]
-            msg = [f"- {ln.strip()}" for ln in (last_msg or "").splitlines() if ln.strip() and not ln.strip().startswith(("{", "```"))][:2]
-            lines = (["[Changes]", *stat[: max(2, max_l - 4)]] if stat else []) + (["[Summary]", *msg] if msg else [])
+            msg = [f"- {ln.strip()}" for ln in (last_msg or "").splitlines() if ln.strip() and not ln.strip().startswith(("{", "```"))][:12]
+            head: list[str] = []
+            if label == "compact-pr" and (cp := self.state.get("compact_pr")):
+                icon = {"compacted": ui.glyph("✓", "+"), "rolled_back": "!"}.get(cp.get("status", ""), ui.glyph("·", "-"))
+                head = ["[Compaction]", f"{icon} {self._compact_line(cp)}"]
+            lines = head + (["[Changes]", *stat[: max(2, max_l - 14)]] if stat else []) + (["[Summary]", *msg] if msg else [])
         elif label == "verify.validate":
             if bad := [r for r in (results or []) if not r.ok and r.name != "commands"]:
                 lines = ["[Gate Failed]"] + [f"- {r.name}: {r.summary}" for r in bad]
@@ -207,11 +279,39 @@ class Factory:
                           (sum(bool(r.get("cached")) for r in rows), "cached")]
                 stat = f" {ui.glyph('·', '|')} ".join(f"{n} {k}" for n, k in counts if n or k == "pass")
                 tot = ui.fmt_dur(sum(float(r.get("duration_sec", 0)) for r in rows))
-                lines = [f"[Validation Flow] fast {arr} full | {stat} ({tot})"] + evidence_lines(f / "state/evidence.json", fail_lines=1, with_logs=False)
+                ok_all = outcome == "ok"
+                sym = ui.style(ui.glyph("✓", "+") if ok_all else ui.glyph("✗", "x"), "green" if ok_all else "red")
+                ui.emit(f"  {sym} {ui.style('validate', 'bold')}: {stat} {ui.style(f'({tot})', 'gray')}")
+                return
         elif label == "verify.review" and (rev := read_json(f / "review.json", {}) or {}):
-            lines = ([f"[Verdict] {rev.get('verdict', '?')} {arr} {rev.get('summary', '')}"]
-                     + [f"- {k}: {v}" for k, v in (rev.get("checks") or {}).items()]
-                     + [f"- CRITICAL {i.get('location', '')}: {i.get('detail', '')}" for i in (rev.get("critical") or [])[:4]])
+            ok_g, bad_g, dot_g, sep = ui.glyph("✓", "+"), ui.glyph("✗", "x"), ui.glyph("·", "-"), ui.glyph("·", "|")
+            one = lambda x: " ".join(str(x or "").split())
+            crits = rev.get("critical") or rev.get("issues") or []
+            comms = list(rev.get("minor") or []) + list(rev.get("comments") or [])
+            lines = [f"[Verdict] {str(rev.get('verdict', '?')).upper()} {sep} {len(crits)} critical, {len(comms)} comment(s)"]
+            if s := one(rev.get("summary")):
+                lines.append(f"  {s}")
+            for d in (rev.get("diagrams") or []):
+                if isinstance(d, str) and d.strip():
+                    body = [ln for ln in d.splitlines() if not ln.strip().startswith("```")]
+                    lines += ["[Diagram]", *ui.render_mermaid(body)]
+            if checks := (rev.get("checks") or {}):
+                lines += ["[Areas]"] + [
+                    f"  {bad_g if (sv := one(v)).lower().startswith(('critical', 'fail', 'redesign')) else ('!' if sv.lower().startswith(('minor', 'warn')) else ok_g)} {k}: {sv}"
+                    for k, v in checks.items()]
+            if crits:
+                lines.append("[Critical]")
+                for i in crits:
+                    if isinstance(i, dict):
+                        loc = " ".join(x for x in (f"[{i['area']}]" if i.get("area") else "", one(i.get("location"))) if x)
+                        lines.append(f"  {bad_g} {loc or 'issue'}")
+                        if det := one(i.get("detail") or i.get("message")):
+                            lines.append(f"      {det}")
+                    elif txt := one(i):
+                        lines.append(f"  {bad_g} {txt}")
+            if comms:
+                lines += ["[Comments]"] + [f"  {dot_g} {txt}" for c in comms if (txt := one(
+                    f"{c.get('location', '')}: {c.get('detail') or c.get('message', '')}".strip(": ") if isinstance(c, dict) else c))]
         if lines:
             ui.stage_summary(f"{label} summary ({outcome})", lines, max_lines=max_l, max_chars=max_c)
 
@@ -224,9 +324,15 @@ class Factory:
             return "ok"
         if stage == "verify":
             return self._run_verify(spec)
+        snap = None
+        if stage == "compact-pr":
+            if (snap := self._compact_snap(spec)) is None:
+                return "ok"
         rem, sep = ui.fmt_dur(self._remaining_sec()), ui.glyph("·", "|")
-        ui.stage_header(stage, done=self._done_stages(),
-                        meta=f"{self._model_tag(spec)} {sep} iter {self.state['ctl']['iter']} {sep} {rem} left")
+        it = self._iter_tag(stage)
+        extra = f"prod {snap['pf']}f/{snap['pl']}L" if snap else ""
+        meta = f" {sep} ".join(p for p in (self._model_tag(spec), it, extra, f"{rem} left") if p)
+        ui.stage_header(stage, done=self._done_stages(stage), meta=meta)
         res, timed_out = self._run_agent_spec(stage, spec)
         if timed_out:
             return "timeout"
@@ -234,22 +340,61 @@ class Factory:
         if not res.ok:
             write_text(self.repo_dir / ".factory/feedback.md", f"# {stage} agent failed (exit {res.exit_code})\n\n{res.stderr}\n")
             self._note_attempt(stage, "fail", f"agent exit {res.exit_code}: {res.stderr}")
+            if snap is not None:
+                self._set_compact("rolled_back", snap, reason=f"agent exit {res.exit_code}")
+                self._emit_stage_summary(stage, "fail", res.last_message)
             return "fail"
+        if snap is not None:
+            cur_wt = {k: (base64.b64encode(v).decode("ascii") if v is not None else None) for k, v in self.git.snapshot_worktree().items()}
+            if cur_wt == snap["worktree"] and (read_text(self.repo_dir / snap["plan_path"], "") or "") == snap["plan_raw"]:
+                self._compact_snap_path().unlink(missing_ok=True)
+                self._set_compact("unchanged", snap, reason="already minimal")
+                self._note_attempt("compact-pr", "ok", "already compact")
+                self._emit_stage_summary(stage, "ok", res.last_message)
+                return "ok"
+            apf, apl, atf, atl = self._diff_counts()
+            if apl >= snap["pl"] and apf >= snap["pf"]:
+                msg = f"prod diff did not shrink ({snap['pf']}f/{snap['pl']}L -> {apf}f/{apl}L)"
+                write_text(self.repo_dir / ".factory/feedback.md", f"# compact-pr rejected\n\n- {msg}\n")
+                self._set_compact("rolled_back", snap, reason=msg)
+                self._note_attempt("compact-pr", "fail", msg)
+                self._emit_stage_summary(stage, "fail", res.last_message)
+                return "fail"
+        ctl = self.state["ctl"]
         ctx = GuardrailContext(self.repo_dir, self.git, self.state["base_sha"], self.cfg, stage,
-                               remaining_fn=self._remaining_sec, last_message=res.last_message)
+                               step="validate" if stage == "compact-pr" else None,
+                               remaining_fn=self._remaining_sec, last_message=res.last_message,
+                               replan=bool(ctl.get("replans") or ctl.get("rev")))
         outcome, results = run_guardrails(spec.get("guardrails", []), ctx)
-        if outcome != "ok":
+        final = "timeout" if self._remaining_sec() <= 0 else outcome
+        if final != "ok":
             _record_feedback(self.repo_dir, f"{stage} guardrails failed", results)
-            self._note_attempt(stage, outcome, "; ".join(f"{r.name}: {r.summary}" for r in results if not r.ok))
+            why = "; ".join(f"{r.name}: {r.summary}" for r in results if not r.ok)
+            self._note_attempt(stage, final, why)
+            if snap is not None:
+                self._set_compact("rolled_back", snap, reason=why or final)
         else:
             (self.repo_dir / ".factory/feedback.md").unlink(missing_ok=True)
-            self._note_attempt(stage, "ok", (res.last_message or "").splitlines()[0] if res.last_message else "")
-        final = "timeout" if self._remaining_sec() <= 0 else outcome
+            if snap is not None:
+                after = self._diff_counts()
+                self._compact_snap_path().unlink(missing_ok=True)
+                cp = self._set_compact("compacted", snap, after)
+                self._note_attempt("compact-pr", "ok", self._compact_line(cp))
+            else:
+                self._note_attempt(stage, "ok", (res.last_message or "").splitlines()[0] if res.last_message else "")
+        if stage == "design" and final == "ok":
+            dp = self.repo_dir / ".factory/design.md"
+            design_md = read_text(dp, "") or ""
+            updated, n = re.subn(r"(?im)^(\s*reset[_ -]?worktree\s*:\s*)(?:true|yes)\s*$", r"\1applied", design_md)
+            if n:
+                log("Design requested worktree reset to base", level="warning")
+                self.git.reset_hard(self.state["base_sha"])
+                write_text(dp, updated)
         self._emit_stage_summary(stage, final, res.last_message, results=results)
         return final
 
     def _run_verify(self, spec: dict) -> str:
-        """Converged verify stage: deterministic validation -> adversarial swarm -> multi-aspect review."""
+        """Converged verify stage: deterministic validation -> adversarial stress-test & multi-aspect review."""
         sep = ui.glyph("·", "|")
         for step_cfg in spec.get("steps", []):
             name = step_cfg["name"]
@@ -259,8 +404,9 @@ class Factory:
             if self._remaining_sec() <= 0:
                 return "timeout"
             tag = self._model_tag(step_cfg) if step_cfg.get("kind") == "agent" else "deterministic"
-            ui.stage_header(f"verify.{name}", done=self._done_stages(),
-                            meta=f"{tag} {sep} {ui.fmt_dur(self._remaining_sec())} left")
+            it = self._iter_tag(f"verify.{name}")
+            meta = f" {sep} ".join(p for p in (tag, it, f"{ui.fmt_dur(self._remaining_sec())} left") if p)
+            ui.stage_header(f"verify.{name}", done=self._done_stages("verify"), meta=meta)
             last_msg = ""
             if step_cfg.get("kind") == "agent":
                 snap = self.git.snapshot_worktree() if step_cfg.get("clean_worktree", False) else None
@@ -286,21 +432,91 @@ class Factory:
                     _record_feedback(self.repo_dir, f"verify.{name} failed", results)
                 self._note_attempt(f"verify.{name}", outcome, "; ".join(f"{r.name}: {r.summary}" for r in results if not r.ok))
                 return final
-            # If swarm found critical issues and review step is disabled, surface critical directly
-            if name == "swarm" and not any(s.get("name") == "review" and s.get("enabled", True) for s in spec.get("steps", [])):
-                sdata = read_json(self.repo_dir / ".factory/state/swarm.json")
-                if isinstance(sdata, dict) and str(sdata.get("verdict", "")).lower() == "critical":
-                    write_text(self.repo_dir / ".factory/feedback.md", read_text(self.repo_dir / ".factory/swarm.md", "") or "")
-                    self._note_attempt("verify.swarm", "critical", str(sdata.get("findings") or ""))
-                    return "critical"
         (self.repo_dir / ".factory/feedback.md").unlink(missing_ok=True)
         self._note_attempt("verify", "ok", "all verification steps passed")
         return "ok"
 
+    def _diff_counts(self) -> tuple[int, int, int, int]:
+        rows = self.git.diff_numstat(self.state["base_sha"])
+        prod = [(a, d) for a, d, p in rows if not TEST_PATH_RE.search(p)]
+        return len(prod), sum(a + d for a, d in prod), len(rows), sum(a + d for a, d, _ in rows)
+
+    def _set_compact(self, status: str, snap: dict, after: tuple[int, int, int, int] | None = None, *, reason: str = "") -> dict:
+        bpf, bpl = int(snap.get("pf", 0)), int(snap.get("pl", 0))
+        btf, btl = int(snap.get("tf", bpf)), int(snap.get("tl", bpl))
+        apf, apl, atf, atl = after if after is not None else (bpf, bpl, btf, btl)
+        cp = {
+            "status": status, "worked": status == "compacted",
+            "before_prod_files": bpf, "before_prod_lines": bpl,
+            "after_prod_files": apf, "after_prod_lines": apl,
+            "net_prod_files": bpf - apf, "net_prod_lines": bpl - apl,
+            "before_total_lines": btl, "after_total_lines": atl,
+            "net_total_lines": btl - atl, "reason": reason,
+        }
+        self.state["compact_pr"] = cp
+        return cp
+
+    @staticmethod
+    def _compact_line(cp: dict) -> str:
+        st, arr, sep = cp.get("status", ""), ui.glyph("→", "->"), ui.glyph("·", "|")
+        bpf, bpl = int(cp.get("before_prod_files", 0)), int(cp.get("before_prod_lines", 0))
+        apf, apl = int(cp.get("after_prod_files", bpf)), int(cp.get("after_prod_lines", bpl))
+        nf, nl, ntl = int(cp.get("net_prod_files", 0)), int(cp.get("net_prod_lines", 0)), int(cp.get("net_total_lines", 0))
+        if st == "compacted":
+            pct = f" / -{round(100 * nl / bpl)}%" if bpl > 0 and nl > 0 else ""
+            fpart = f"-{nf}f, " if nf > 0 else (f"+{-nf}f, " if nf < 0 else "")
+            tpart = f"; total -{ntl}L" if ntl > 0 and ntl != nl else ""
+            return f"compacted {sep} prod {bpf}f/{bpl}L {arr} {apf}f/{apl}L (net {fpart}-{nl}L{pct}{tpart})"
+        if st == "unchanged":
+            return f"unchanged {sep} prod {bpf}f/{bpl}L (already minimal, net 0L)"
+        if st == "rolled_back":
+            why = f" — {cp['reason']}" if cp.get("reason") else ""
+            return f"rolled back {sep} kept verified prod {bpf}f/{bpl}L (net 0L){why}"
+        return f"skipped {sep} prod {bpf}f/{bpl}L ({cp.get('reason') or 'below threshold'})"
+
+    def _compact_snap_path(self) -> Path:
+        return self.repo_dir / ".factory/state/compact_pr_snap.json"
+
+    def _compact_snap(self, spec: dict) -> dict | None:
+        sp = self._compact_snap_path()
+        if sp.is_file():
+            return read_json(sp, {}) or {}
+        pf, pl, tf, tl = self._diff_counts()
+        min_l = int(spec.get("min_prod_lines", 0))
+        if pl <= min_l:
+            self._set_compact("skipped", {"pf": pf, "pl": pl, "tf": tf, "tl": tl}, reason=f"<= {min_l} prod lines")
+            log(f"compact-pr: prod diff already compact ({pf}f/{pl}L) -- skipping")
+            return None
+        fdir, pp = self.repo_dir / ".factory", self.cfg["guardrails"]["plan_valid"]["plan_path"]
+        snap = {
+            "pf": pf, "pl": pl, "tf": tf, "tl": tl, "plan_path": pp,
+            "plan": read_json(self.repo_dir / pp, {}) or {}, "plan_raw": read_text(self.repo_dir / pp, "") or "",
+            "frozen": read_json(fdir / "state/frozen.json", {}) or {}, "evidence": read_json(fdir / "state/evidence.json"),
+            "worktree": {k: (base64.b64encode(v).decode("ascii") if v is not None else None) for k, v in self.git.snapshot_worktree().items()},
+        }
+        write_json(sp, snap)
+        return snap
+
     def _apply_effect(self, effect: str) -> None:
         if effect == "none":
             return
+        if effect == "rollback":
+            log("Controller effect: rollback (restoring verified snapshot)", level="warning")
+            if isinstance(snap := read_json(self._compact_snap_path()), dict):
+                self.git.restore_worktree({k: (base64.b64decode(v) if v is not None else None) for k, v in (snap.get("worktree") or {}).items()})
+                if snap.get("plan_path") and snap.get("plan_raw"):
+                    write_text(self.repo_dir / snap["plan_path"], snap["plan_raw"])
+                if isinstance(snap.get("frozen"), dict):
+                    write_json(self.repo_dir / ".factory/state/frozen.json", snap["frozen"])
+                if snap.get("evidence") is not None:
+                    write_json(self.repo_dir / ".factory/state/evidence.json", snap["evidence"])
+                if (self.state.get("compact_pr") or {}).get("status") != "rolled_back":
+                    self._set_compact("rolled_back", snap, reason="timeout or rollback")
+            if self.state["ctl"]["stage"] != "compact-pr":
+                self._compact_snap_path().unlink(missing_ok=True)
+            return
         log(f"Controller effect: {effect}", level="warning")
+        self._compact_snap_path().unlink(missing_ok=True)
         arch = self.run_dir / f"archive-{len(self.state['history'])}"
         fdir = self.repo_dir / ".factory"
         if fdir.exists():
@@ -308,10 +524,9 @@ class Factory:
                 fdir, arch, dirs_exist_ok=True,
                 ignore=shutil.ignore_patterns("scratch", "venv", ".venv", "node_modules", "__pycache__", "*cache*"),
             )
-        if effect in ("replan", "abandon_revision"):
+        if effect == "abandon_revision":
             self.git.reset_hard(self.state["base_sha"])
-            for rel in ("plan.json", "swarm.md", "review.json"):
-                (fdir / rel).unlink(missing_ok=True)
+        if effect in ("replan", "abandon_revision"):
             for rel in ("state", "logs"):
                 shutil.rmtree(fdir / rel, ignore_errors=True)
         if effect == "fail_run":
@@ -393,10 +608,87 @@ class Factory:
             time.sleep(sleep_s)
         return "timeout" if self._remaining_sec() <= 0 else "ok"
 
+    def _learn_artifacts(self) -> dict[str, str]:
+        """Collect design/markdown notes, prior-replan archives, compaction outcome, and useful external research."""
+        fdir, md_chunks, arch_fb, arch_rev, research = self.repo_dir / ".factory", [], [], [], []
+        cands = [(f".factory/{p.relative_to(fdir).as_posix()}", p, 1600) for p in (sorted(fdir.rglob("*.md")) if fdir.is_dir() else [])
+                 if not p.relative_to(fdir).as_posix().startswith("scratch/") and p.relative_to(fdir).as_posix() not in ("design.md", "feedback.md")]
+        for ad in sorted(self.run_dir.glob("archive-*")):
+            if not ad.is_dir():
+                continue
+            for p in sorted(ad.glob("*.md")):
+                if p.name == "feedback.md" and (t := (read_text(p, "") or "").strip()):
+                    arch_fb.append(f"### {ad.name}/feedback.md\n{t[:1200]}")
+                elif p.name != "feedback.md":
+                    cands.append((f"{ad.name}/{p.name}", p, 1200))
+            if isinstance(rv := read_json(ad / "review.json"), dict) and rv.get("critical"):
+                crits = "; ".join(f"{c.get('location', '?')}: {c.get('detail', '')}" for c in rv["critical"][:5] if isinstance(c, dict))
+                arch_rev.append(f"- {ad.name} ({rv.get('verdict', '')}): {rv.get('summary', '')} [{crits}]")
+        cands.append(("pr_body.md", self.run_dir / "pr_body.md", 1200))
+        used_md = 0
+        for lbl, p, cap in cands:
+            if used_md < 5000 and p.is_file() and (txt := (read_text(p, "") or "").strip()):
+                take = min(cap, 5000 - used_md)
+                md_chunks.append(f"### {lbl}\n{txt[:take]}{'...' if len(txt) > take else ''}")
+                used_md += take
+        res_re, used_r = re.compile(r"^(?:web_search|web_fetch|mcp__|context7|github-mcp-server)", re.I), 0
+        for jf in sorted(self.run_dir.glob("*.jsonl")):
+            if jf.name == "events.jsonl" or jf.stem.startswith("learn-") or used_r >= 3500:
+                continue
+            pending, stg = {}, jf.stem.rsplit("-", 1)[0]
+            for ln in (read_text(jf, "") or "").splitlines():
+                with suppress(ValueError):
+                    ev = json.loads(ln)
+                    et, d = (ev.get("type", ""), ev.get("data") or {}) if isinstance(ev, dict) else ("", {})
+                    cid = str(d.get("toolCallId") or "")
+                    if et == "tool.execution_start" and cid:
+                        name = str(d.get("toolName") or d.get("name") or "")
+                        if res_re.search(name) or d.get("mcpServerName"):
+                            a = d.get("arguments") if isinstance(d.get("arguments"), dict) else {}
+                            q = str(a.get("query") or a.get("url") or a.get("topic") or a.get("libraryName") or json.dumps(a, ensure_ascii=False)[:140])
+                            pending[cid] = (name, " ".join(q.split())[:180])
+                    elif et == "tool.execution_complete" and cid in pending:
+                        name, q = pending.pop(cid)
+                        if d.get("success", True):
+                            raw = d.get("result")
+                            ex = " ".join(str(raw.get("content", "") if isinstance(raw, dict) else raw or "").split())[:320]
+                            entry = f"- [{stg}] {name}({q})" + (f" => {ex}" if ex else "")
+                            research.append(entry); used_r += len(entry)
+                            if used_r >= 3500:
+                                break
+        base = self._brief_vars("learn", {"feedback", "review"})
+        fb = ([base["feedback"]] if base["feedback"] != "(none)" else []) + arch_fb
+        rv = ([base["review"]] if base["review"] != "(not run yet)" else []) + (["### Prior Replan Review Criticals\n" + "\n".join(arch_rev)] if arch_rev else [])
+        cp = self.state.get("compact_pr")
+        return {
+            "md_artifacts": "\n\n".join(md_chunks) or "(none)",
+            "compact_summary": f"Compaction: {self._compact_line(cp)}" if isinstance(cp, dict) else "(not run)",
+            "feedback": "\n\n".join(fb) or "(none)", "review": "\n\n".join(rv) or "(not run yet)",
+            "research": "\n".join(research) or "(none)",
+        }
+
+    def _finalize_usage(self, t0: float, base_elapsed: float, *, finished: bool) -> tuple[dict, str]:
+        sess_el = time.monotonic() - t0
+        total_el = round(base_elapsed + sess_el, 2)
+        self.state["elapsed_sec"] = total_el
+        try:
+            usage = metrics.run_usage(self.cfg, self.run_id, total_elapsed_sec=total_el)
+        except Exception:
+            usage = {}
+        tot = usage.get("total") or {}
+        if tot.get("sessions"):
+            self.state["usage"] = usage
+        self._save(duration_sec=total_el, finished=finished)
+        sep = ui.glyph("·", "|")
+        time_s = f"total {ui.fmt_dur(total_el)}" + (f" (this resume {ui.fmt_dur(sess_el)})" if base_elapsed > 0 else "")
+        if tot.get("duration_sec"):
+            time_s += f" {sep} agent {ui.fmt_dur(float(tot['duration_sec']))}"
+        return usage, time_s
+
     def _learn(self) -> None:
         """Record deterministic run telemetry and apply optional LLM memory deltas without touching the repo."""
         mcfg = self.cfg["memory"]
-        root, gpath, rpath = self._memory_paths()
+        root, gdir, rdir = self._memory_paths()
         rows = (read_json(self.repo_dir / ".factory/state/evidence.json") or {}).get("checks", [])
         append_jsonl(root / "runs.jsonl", {
             "ts": now_iso(), "run_id": self.run_id, "repo": self.state.get("repo") or self.repo_dir.name,
@@ -411,10 +703,14 @@ class Factory:
             return
         log(f"Running post-run learn ({self._model_tag(spec)})", level="stage")
         gtxt, rtxt, _ = self._load_lessons()
+        arts = self._learn_artifacts()
         snap = self.git.snapshot_worktree()
         try:
+            classes = mcfg["classes"]
             res, timed_out = self._run_agent_spec("learn", spec, {
+                **arts,
                 "history": json.dumps(self.state["history"], indent=2),
+                "classes": ", ".join(classes),
                 "global_lessons": gtxt or "(empty)", "repo_lessons": rtxt or "(empty)",
                 "max_chars": str(int(mcfg["max_chars"])), "max_repo_chars": str(int(mcfg["max_repo_chars"])),
             })
@@ -422,9 +718,11 @@ class Factory:
                 read_json(self.repo_dir / ".factory/state/learn.json") or extract_json(res.last_message))
             if not isinstance(data, dict):
                 return
-            updated = {
-                "global": _apply_delta(gpath, data.get("global_add"), data.get("global_remove"), int(mcfg["max_chars"])),
-                "repo": _apply_delta(rpath, data.get("repo_add"), data.get("repo_remove"), int(mcfg["max_repo_chars"])),
+            apply = lambda d, add, rem, lim: [c for c in classes if _apply_delta(
+                d / f"{c}.md", add.get(c) if isinstance(add, dict) else None, rem.get(c) if isinstance(rem, dict) else None, lim)]
+            updated: dict[str, object] = {
+                "global": apply(gdir, data.get("global_add"), data.get("global_remove"), int(mcfg["max_chars"])),
+                "repo": apply(rdir, data.get("repo_add"), data.get("repo_remove"), int(mcfg["max_repo_chars"])),
             }
             if isinstance(data.get("harness_idea"), str) and data["harness_idea"].strip():
                 updated["harness_idea"] = _apply_delta(root / "improvements.md", f"[{self.run_id}] {data['harness_idea']}", None, 8000)
@@ -436,6 +734,7 @@ class Factory:
 
     def run(self) -> dict:
         t0 = time.monotonic()
+        base_elapsed = float(self.state.get("elapsed_sec") or 0.0)
         lim = _limits(self.cfg)
         if self.no_watch:
             lim["max_rounds"] = 0
@@ -450,38 +749,74 @@ class Factory:
                 ("model", f"{self._model_tag()} {sep} heartbeat {self.cfg['ui']['heartbeat_min']}m"),
                 ("log", str(log_path)),
             ])
+            ctl, resuming = self.state["ctl"], bool(self.state["history"]) or self.state["ctl"]["stage"] != "design"
+            goal_lines = ui.extract_goal_summary(self.task.goal, max_lines=6 if resuming else 8)
+            if resuming:
+                it = self._iter_tag(ctl["stage"])
+                done_list = ", ".join(sorted(self._done_stages(ctl["stage"]))) or "none"
+                box = [f"[Status] next: {ctl['stage']}" + (f" ({it})" if it else "") + f" {sep} done: {done_list}"]
+                box += [f"- last: {self.state['notes'][-1]}"] if self.state.get("notes") else []
+                ui.stage_summary(f"resuming {sep} {ctl['stage']}", box + (["[Goal]", *goal_lines] if goal_lines else []), max_lines=10, max_chars=1100)
+            elif goal_lines:
+                ui.stage_summary("goal", goal_lines, max_lines=8, max_chars=900)
             while self.state["ctl"]["stage"] != "done":
-                stage = self.state["ctl"]["stage"]
-                if stage in ("design", "acceptance", "code", "verify"):
+                stage, st_t0 = self.state["ctl"]["stage"], time.monotonic()
+                if stage in ("design", "acceptance", "code", "verify", "compact-pr"):
                     outcome = self._run_stage(stage)
                 elif stage == "publish":
-                    ui.stage_header("publish", done=self._done_stages())
+                    self._compact_snap_path().unlink(missing_ok=True)
+                    ui.stage_header("publish", done=self._done_stages("publish"))
                     outcome = self._publish()
                 elif stage == "watch":
                     outcome = self._watch()
                 else:
                     break
-                nxt, effect = control.step(lim, self.state["ctl"], outcome)
-                rec = {"ts": now_iso(), "stage": stage, "outcome": outcome, "next": nxt["stage"], "effect": effect}
+                cur_ctl = self.state["ctl"]
+                nxt, effect = control.step(lim, cur_ctl, outcome)
+                rec = {"ts": now_iso(), "stage": stage, "outcome": outcome, "next": nxt["stage"], "effect": effect,
+                       "iter": cur_ctl["iter"], "review_loops": cur_ctl.get("review_loops", 0), "replans": cur_ctl["replans"]}
                 self.state["history"].append(rec)
                 append_jsonl(self.run_dir / "events.jsonl", rec)
+                metrics.record_stage(self.cfg, self.run_id, stage, outcome, nxt["stage"], effect,
+                                     duration_sec=time.monotonic() - st_t0, ts=rec["ts"])
                 self.state["ctl"] = nxt
                 self._apply_effect(effect)
+                self.state["elapsed_sec"] = round(base_elapsed + (time.monotonic() - t0), 2)
                 self._save()
             if self.state["status"] == "running":
                 self.state["status"] = "completed" if self.state["ctl"]["verified"] else "failed"
             self._learn()
-            self._save()
+            usage, time_s = self._finalize_usage(t0, base_elapsed, finished=True)
             ok = bool(self.state["ctl"]["verified"])
-            rows = [
-                ("run_id", self.run_id),
-                ("status", f"{self.state['status']} (verified={ok}) {sep} elapsed {ui.fmt_dur(time.monotonic() - t0)}"),
-                ("branch", self.state["branch"]),
-                ("log", str(log_path)),
-            ]
+            rows = [("run_id", self.run_id), ("status", f"{self.state['status']} (verified={ok})"),
+                    ("time", time_s), ("branch", self.state["branch"]), ("log", str(log_path))]
+            if uline := ui.fmt_usage_line(usage.get("total") or {}):
+                rows.append(("usage", uline))
+            if cp := self.state.get("compact_pr"):
+                rows.append(("compact", self._compact_line(cp)))
             if self.state.get("pr"):
                 rows.append(("pr", str(self.state["pr"].get("url") or "")))
             ui.banner("Run Complete" if ok else "Run Failed", rows)
+            ui.usage_summary(usage)
+            return self.state
+        except KeyboardInterrupt:
+            self.state["status"] = "stopped"
+            usage, time_s = self._finalize_usage(t0, base_elapsed, finished=False)
+            ctl = self.state["ctl"]
+            flags = (" --no-push" if self.no_push else "") + (" --no-watch" if self.no_watch else "")
+            fh = os.environ.get("FACTORY_HOME")
+            prefix = (f"$env:FACTORY_HOME = '{fh}'; " if IS_WINDOWS else f"FACTORY_HOME={fh} ") if fh else ""
+            stop_rows = [
+                ("run_id", self.run_id),
+                ("task", f"{self.task.source} {dash} {self.task.title}" if self.task.source != "inline" else self.task.title),
+                ("stage", f"{ctl['stage']}" + (f" ({self._iter_tag(ctl['stage'])})" if self._iter_tag(ctl["stage"]) else "")),
+                ("time", time_s),
+                *( [("usage", uline)] if (uline := ui.fmt_usage_line(usage.get("total") or {})) else [] ),
+                ("repo", str(self.repo_dir)), ("branch", self.state["branch"]), ("log", str(log_path)),
+                ("resume", f"{prefix}python sf.py resume {self.run_id}{flags}"),
+            ]
+            ui.banner("Run Stopped (Ctrl+C)", stop_rows)
+            ui.usage_summary(usage)
             return self.state
         finally:
             ui.set_log_file(None)
@@ -499,6 +834,7 @@ def resume_run(run_id: str, cfg: dict, *, no_push: bool = False, no_watch: bool 
     state = read_json(sfile)
     if not state:
         raise FileNotFoundError(f"run not found: {run_id}")
+    state["status"] = "running"
     state.setdefault("ctl", control.start()).setdefault("review_loops", 0)
     t = state["task"]
     task = Task(title=t["title"], goal=t["goal"], source=t["source"],

@@ -25,14 +25,14 @@ class ControlMirrorTest(unittest.TestCase):
             lhs, rhs = line.split(" -> ")
             toks = lhs.split()
             if toks[0] == "step":
-                td, ta, tc, mrl, mr, mo = map(int, toks[1:7])
+                td, ta, tc, tm, mrl, mr, mo = map(int, toks[1:8])
                 st = {
-                    "stage": toks[7], "iter": int(toks[8]), "review_loops": int(toks[9]),
-                    "replans": int(toks[10]), "rev": int(toks[11]), "verified": toks[12] == "true",
+                    "stage": toks[8], "iter": int(toks[9]), "review_loops": int(toks[10]),
+                    "replans": int(toks[11]), "rev": int(toks[12]), "verified": toks[13] == "true",
                 }
-                lim = {"tries": {"design": td, "acceptance": ta, "code": tc},
+                lim = {"tries": {"design": td, "acceptance": ta, "code": tc, "compact-pr": tm},
                        "max_review_loops": mrl, "max_replans": mr, "max_rounds": mo}
-                nxt, eff = control.step(lim, st, toks[13])
+                nxt, eff = control.step(lim, st, toks[14])
                 got = f"{nxt['stage']} {nxt['iter']} {nxt['review_loops']} {nxt['replans']} {nxt['rev']} {str(nxt['verified']).lower()} {eff}"
                 self.assertEqual(got, rhs, f"Mismatch on {line}")
                 step_count += 1
@@ -44,7 +44,7 @@ class ControlMirrorTest(unittest.TestCase):
         self.assertEqual(baseline_count, 12)
 
     def test_verify_critical_loops_back_bounded_and_timeout_exits(self) -> None:
-        lim = {"tries": {"design": 2, "acceptance": 2, "code": 2},
+        lim = {"tries": {"design": 2, "acceptance": 2, "code": 2, "compact-pr": 2},
                "max_review_loops": 2, "max_replans": 1, "max_rounds": 1}
         s = {"stage": "verify", "iter": 0, "review_loops": 0, "replans": 0, "rev": 0, "verified": False}
         s1, e1 = control.step(lim, s, "critical")
@@ -54,6 +54,15 @@ class ControlMirrorTest(unittest.TestCase):
         self.assertEqual((s2["stage"], s2["replans"], e2), ("design", 1, "replan"))
         st, et = control.step(lim, s, "timeout")
         self.assertEqual((st["stage"], st["verified"], et), ("publish", False, "fail_run"))
+        # verify.ok -> compact-pr (verified=True); compact-pr fail/timeout rolls back and preserves verified=True
+        sm, em = control.step(lim, s, "ok")
+        self.assertEqual((sm["stage"], sm["verified"], em), ("compact-pr", True, "none"))
+        sm1, em1 = control.step(lim, sm, "fail")
+        self.assertEqual((sm1["stage"], sm1["iter"], sm1["verified"], em1), ("compact-pr", 1, True, "rollback"))
+        sm2, em2 = control.step(lim, sm1, "fail")
+        self.assertEqual((sm2["stage"], sm2["verified"], em2), ("publish", True, "rollback"))
+        smt, emt = control.step(lim, sm, "timeout")
+        self.assertEqual((smt["stage"], smt["verified"], emt), ("publish", True, "rollback"))
 
 
 if __name__ == "__main__":

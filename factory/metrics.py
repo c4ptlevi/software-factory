@@ -1,0 +1,258 @@
+"""Stdlib SQLite telemetry store for factory runs, agent sessions, stage outcomes, skills, and MCPs."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections import Counter
+from contextlib import contextmanager, suppress
+from pathlib import Path
+from typing import Any, Iterator
+
+from .config import factory_env, factory_home
+from .util import now_iso, read_json
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY, repo TEXT, source TEXT, title TEXT, branch TEXT,
+    status TEXT, verified INTEGER, stage TEXT, iters INTEGER, replans INTEGER,
+    review_loops INTEGER, pr_url TEXT, duration_sec REAL,
+    started_at TEXT, updated_at TEXT, finished_at TEXT,
+    compact_status TEXT, compact_before_lines INTEGER, compact_after_lines INTEGER, compact_net_lines INTEGER);
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, session_id TEXT,
+    stage TEXT, agent TEXT, model TEXT, effort TEXT, exit_code INTEGER, timed_out INTEGER,
+    ok INTEGER, duration_sec REAL, api_duration_ms INTEGER, premium_requests REAL,
+    tool_count INTEGER, skills_json TEXT, mcps_json TEXT,
+    lines_added INTEGER, lines_removed INTEGER, files_modified INTEGER,
+    events_path TEXT UNIQUE, started_at TEXT, finished_at TEXT,
+    ai_credits REAL, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER);
+CREATE TABLE IF NOT EXISTS stages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, stage TEXT, outcome TEXT,
+    next_stage TEXT, effect TEXT, duration_sec REAL, detail TEXT, ts TEXT, UNIQUE(run_id, stage, ts));
+CREATE INDEX IF NOT EXISTS idx_sessions_run ON sessions(run_id);
+CREATE INDEX IF NOT EXISTS idx_stages_run ON stages(run_id);
+"""
+
+_RUN_EXTRA_COLS = (
+    ("compact_status", "TEXT"), ("compact_before_lines", "INTEGER"),
+    ("compact_after_lines", "INTEGER"), ("compact_net_lines", "INTEGER"),
+)
+_SESS_EXTRA_COLS = (
+    ("ai_credits", "REAL"), ("input_tokens", "INTEGER"), ("output_tokens", "INTEGER"), ("cache_read_tokens", "INTEGER"),
+)
+_PHASE_ORDER = ("design", "acceptance", "code", "verify-review", "compact-pr", "respond", "learn")
+
+
+def db_path(cfg: dict) -> Path:
+    return factory_home(cfg) / "metrics.db"
+
+
+@contextmanager
+def _connect(cfg: dict) -> Iterator[sqlite3.Connection]:
+    p = db_path(cfg)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(p), timeout=5.0)
+    try:
+        con.row_factory = sqlite3.Row
+        con.executescript("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;" + _SCHEMA)
+        for tbl, extras in (("runs", _RUN_EXTRA_COLS), ("sessions", _SESS_EXTRA_COLS)):
+            cols = {r[1] for r in con.execute(f"PRAGMA table_info({tbl})")}
+            for cname, ctype in extras:
+                if cname not in cols:
+                    con.execute(f"ALTER TABLE {tbl} ADD COLUMN {cname} {ctype}")
+        with con:
+            yield con
+    finally:
+        con.close()
+
+
+_RUN_SQL = """INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(run_id) DO UPDATE SET
+  status=excluded.status, verified=excluded.verified, stage=excluded.stage,
+  iters=excluded.iters, replans=excluded.replans, review_loops=excluded.review_loops,
+  pr_url=COALESCE(NULLIF(excluded.pr_url,''), runs.pr_url),
+  duration_sec=COALESCE(excluded.duration_sec, runs.duration_sec),
+  updated_at=excluded.updated_at, finished_at=COALESCE(excluded.finished_at, runs.finished_at),
+  compact_status=COALESCE(NULLIF(excluded.compact_status,''), runs.compact_status),
+  compact_before_lines=COALESCE(excluded.compact_before_lines, runs.compact_before_lines),
+  compact_after_lines=COALESCE(excluded.compact_after_lines, runs.compact_after_lines),
+  compact_net_lines=COALESCE(excluded.compact_net_lines, runs.compact_net_lines)"""
+
+_SESS_SQL = """INSERT INTO sessions(run_id, session_id, stage, agent, model, effort,
+  exit_code, timed_out, ok, duration_sec, api_duration_ms, premium_requests,
+  tool_count, skills_json, mcps_json, lines_added, lines_removed, files_modified,
+  events_path, started_at, finished_at, ai_credits, input_tokens, output_tokens, cache_read_tokens)
+  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(events_path) DO UPDATE SET
+  session_id=COALESCE(NULLIF(excluded.session_id,''), sessions.session_id),
+  agent=COALESCE(NULLIF(excluded.agent,''), sessions.agent),
+  model=COALESCE(NULLIF(excluded.model,''), sessions.model),
+  effort=COALESCE(NULLIF(excluded.effort,''), sessions.effort),
+  ai_credits=MAX(COALESCE(sessions.ai_credits,0), excluded.ai_credits),
+  input_tokens=MAX(COALESCE(sessions.input_tokens,0), excluded.input_tokens),
+  output_tokens=MAX(COALESCE(sessions.output_tokens,0), excluded.output_tokens),
+  cache_read_tokens=MAX(COALESCE(sessions.cache_read_tokens,0), excluded.cache_read_tokens)"""
+
+_STAGE_SQL = """INSERT OR IGNORE INTO stages(run_id, stage, outcome, next_stage, effect, duration_sec, detail, ts)
+VALUES (?,?,?,?,?,?,?,?)"""
+
+
+def _run_params(state: dict, duration_sec: float | None = None, finished: bool = False) -> tuple:
+    ctl, task, pr, now = state.get("ctl") or {}, state.get("task") or {}, state.get("pr") or {}, now_iso()
+    hist = state.get("history") or []
+    iters = max(int(ctl.get("iter", 0)), sum(1 for h in hist if h.get("outcome") in ("fail", "critical", "redesign")))
+    replans = max(int(ctl.get("replans", 0)), sum(1 for h in hist if h.get("effect") == "replan"))
+    rloops = max(int(ctl.get("review_loops", 0)),
+                 sum(1 for h in hist if h.get("stage") == "verify" and h.get("outcome") == "critical" and h.get("next") == "code"))
+    cp = state.get("compact_pr") if isinstance(state.get("compact_pr"), dict) else {}
+    return (state.get("run_id"), task.get("repo") or state.get("repo_dir"), task.get("source"),
+            task.get("title"), state.get("branch"), state.get("status"), int(bool(ctl.get("verified"))),
+            ctl.get("stage"), iters, replans, rloops, pr.get("url") or "", duration_sec,
+            state.get("created_at") or now, now, now if finished else None,
+            str(cp.get("status") or ""),
+            int(cp["before_prod_lines"]) if "before_prod_lines" in cp else None,
+            int(cp["after_prod_lines"]) if "after_prod_lines" in cp else None,
+            int(cp["net_prod_lines"]) if "net_prod_lines" in cp else None)
+
+
+def _sess_params(run_id: str, stage: str, agent: str, res: Any, started_at: str | None, finished_at: str | None) -> tuple:
+    t = getattr(res, "telemetry", None) or {}
+    chg = t.get("code_changes") if isinstance(t.get("code_changes"), dict) else {}
+    return (run_id, str(t.get("session_id") or ""), stage, agent, str(t.get("model") or ""), str(t.get("effort") or ""),
+            int(res.exit_code), int(bool(res.timed_out)), int(bool(res.ok)), round(float(res.duration_sec), 2),
+            int(t.get("api_duration_ms") or 0), float(t.get("premium_requests") or 0.0), len(res.tool_calls or ()),
+            json.dumps(res.skills or []), json.dumps(res.mcps or []), int(chg.get("linesAdded") or 0),
+            int(chg.get("linesRemoved") or 0), len(chg.get("filesModified") or ()),
+            str(res.events_path) if res.events_path else None, started_at, finished_at,
+            round(float(t.get("ai_credits") or 0.0), 4), int(t.get("input_tokens") or 0),
+            int(t.get("output_tokens") or 0), int(t.get("cache_read_tokens") or 0))
+
+
+def record_run(cfg: dict, state: dict, *, duration_sec: float | None = None, finished: bool = False) -> None:
+    with suppress(Exception), _connect(cfg) as con:
+        con.execute(_RUN_SQL, _run_params(state, duration_sec, finished))
+
+
+def record_session(cfg: dict, run_id: str, stage: str, agent: str | None, res: Any, *, started_at: str) -> None:
+    with suppress(Exception), _connect(cfg) as con:
+        con.execute(_SESS_SQL, _sess_params(run_id, stage, agent or "", res, started_at, now_iso()))
+
+
+def record_stage(cfg: dict, run_id: str, stage: str, outcome: str, next_stage: str = "",
+                 effect: str = "", duration_sec: float | None = None, detail: str = "", ts: str | None = None) -> None:
+    with suppress(Exception), _connect(cfg) as con:
+        con.execute(_STAGE_SQL, (run_id, stage, outcome, next_stage, effect,
+                                 round(float(duration_sec), 2) if duration_sec is not None else None,
+                                 detail[:300], ts or now_iso()))
+
+
+def backfill(cfg: dict) -> tuple[int, int]:
+    """Import existing run folders (`state.json` + stage `.jsonl` logs) into `metrics.db` idempotently."""
+    from .copilot import AgentResult, _parse_event, enrich_session_usage
+    runs_dir = factory_home(cfg) / "runs"
+    if not runs_dir.is_dir():
+        return 0, 0
+    chome = factory_env(cfg).get("COPILOT_HOME")
+    n_runs = n_sess = 0
+    with _connect(cfg) as con:
+        for sfile in sorted(runs_dir.glob("*/state.json")):
+            st = read_json(sfile)
+            if not isinstance(st, dict) or not st.get("run_id"):
+                continue
+            rid = st["run_id"]
+            con.execute(_RUN_SQL, _run_params(st, duration_sec=st.get("elapsed_sec"),
+                                              finished=st.get("status") in ("completed", "failed")))
+            n_runs += 1
+            for h in st.get("history") or []:
+                con.execute(_STAGE_SQL, (rid, h.get("stage", ""), h.get("outcome", ""), h.get("next", ""),
+                                         h.get("effect", ""), None, "", h.get("ts") or now_iso()))
+            for jf in sorted(sfile.parent.glob("*.jsonl")):
+                if jf.name == "events.jsonl":
+                    continue
+                tools, t = [], {}
+                for ln in jf.read_text(encoding="utf-8", errors="replace").splitlines():
+                    _parse_event(ln, tools, False, state=t)
+                enrich_session_usage(t, chome)
+                res = AgentResult(int(t.get("exit_code") or 0), "", float(t.get("session_duration_ms") or 0) / 1000.0,
+                                  events_path=jf, tool_calls=tools, skills=t.get("skills", []), mcps=t.get("mcps", []), telemetry=t)
+                con.execute(_SESS_SQL, _sess_params(rid, jf.stem.rsplit("-", 1)[0], "", res, st.get("created_at"), None))
+                n_sess += 1
+    return n_runs, n_sess
+
+
+def _phase_rows(rows: list[dict]) -> tuple[dict, list[dict]]:
+    tot = {k: sum(r[k] for r in rows) for k in ("sessions", "input_tokens", "output_tokens", "cache_read_tokens")}
+    tot.update(duration_sec=round(sum(float(r["duration_sec"]) for r in rows), 2),
+               ai_credits=round(sum(float(r["ai_credits"]) for r in rows), 4),
+               premium_requests=round(sum(float(r["premium_requests"]) for r in rows), 2),
+               total_tokens=tot["input_tokens"] + tot["output_tokens"])
+    order = {p: i for i, p in enumerate(_PHASE_ORDER)}
+    pct = lambda v, d: round(100.0 * v / d, 1) if d > 0 else 0.0
+    out = [{
+        **r, "duration_sec": round(float(r["duration_sec"]), 2),
+        "ai_credits": round(float(r["ai_credits"]), 4), "premium_requests": round(float(r["premium_requests"]), 2),
+        "total_tokens": (ttok := int(r["input_tokens"]) + int(r["output_tokens"])),
+        "credits_pct": pct(float(r["ai_credits"]), tot["ai_credits"]) if tot["ai_credits"] > 0 else pct(float(r["premium_requests"]), tot["premium_requests"]),
+        "tokens_pct": pct(ttok, tot["total_tokens"]), "time_pct": pct(float(r["duration_sec"]), tot["duration_sec"]),
+    } for r in sorted(rows, key=lambda x: (order.get(x["phase"], 99), x["phase"]))]
+    return tot, out
+
+
+_PHASE_SQL = """SELECT COALESCE(NULLIF(stage,''),'other') phase, COUNT(*) sessions,
+    COALESCE(SUM(duration_sec),0) duration_sec, COALESCE(SUM(ai_credits),0) ai_credits,
+    COALESCE(SUM(premium_requests),0) premium_requests,
+    COALESCE(SUM(input_tokens),0) input_tokens, COALESCE(SUM(output_tokens),0) output_tokens,
+    COALESCE(SUM(cache_read_tokens),0) cache_read_tokens FROM sessions"""
+
+
+def run_usage(cfg: dict, run_id: str, *, total_elapsed_sec: float | None = None) -> dict:
+    """Aggregate total tokens, AI credits, premium requests, duration, and per-phase distribution for one run."""
+    with _connect(cfg) as con:
+        rows = [dict(r) for r in con.execute(f"{_PHASE_SQL} WHERE run_id=? GROUP BY 1", (run_id,))]
+    tot, by_phase = _phase_rows(rows)
+    if total_elapsed_sec is not None:
+        tot["total_elapsed_sec"] = round(float(total_elapsed_sec), 2)
+    return {"total": tot, "by_phase": by_phase}
+
+
+def summary(cfg: dict, *, limit: int = 10) -> dict:
+    """Aggregate overall run, session, model, stage, phase-usage, skill, and MCP metrics from `metrics.db`."""
+    with _connect(cfg) as con:
+        q = lambda sql, *p: [dict(r) for r in con.execute(sql, p)]
+        r_ov = q("""SELECT COUNT(*) total, COALESCE(SUM(verified),0) verified,
+            COALESCE(SUM(status='completed'),0) completed, COALESCE(SUM(status='failed'),0) failed,
+            COALESCE(SUM(status='running'),0) running, COALESCE(SUM(duration_sec),0) total_run_sec FROM runs""")[0]
+        s_ov = q("""SELECT COUNT(*) sessions, COALESCE(SUM(duration_sec),0) total_agent_sec,
+            COALESCE(SUM(ai_credits),0) ai_credits, COALESCE(SUM(premium_requests),0) premium_requests,
+            COALESCE(SUM(input_tokens),0) input_tokens, COALESCE(SUM(output_tokens),0) output_tokens,
+            COALESCE(SUM(cache_read_tokens),0) cache_read_tokens,
+            COALESCE(SUM(tool_count),0) tool_calls,
+            COALESCE(SUM(lines_added),0) lines_added, COALESCE(SUM(lines_removed),0) lines_removed FROM sessions""")[0]
+        by_model = q("""SELECT COALESCE(NULLIF(model,''),'default') model, COUNT(*) sessions,
+            ROUND(AVG(duration_sec),1) avg_sec, ROUND(COALESCE(SUM(ai_credits),0),2) ai_credits,
+            ROUND(SUM(premium_requests),2) premium_requests,
+            COALESCE(SUM(input_tokens),0) input_tokens, COALESCE(SUM(output_tokens),0) output_tokens
+            FROM sessions GROUP BY 1 ORDER BY sessions DESC""")
+        by_stage = q("""SELECT stage, COUNT(*) runs, SUM(outcome='ok') ok, ROUND(AVG(duration_sec),1) avg_sec
+            FROM stages GROUP BY stage ORDER BY runs DESC""")
+        _, by_phase = _phase_rows(q(f"{_PHASE_SQL} GROUP BY 1"))
+        sk, mcp = Counter(), Counter()
+        for r in con.execute("SELECT skills_json, mcps_json FROM sessions"):
+            with suppress(Exception):
+                sk.update(json.loads(r[0] or "[]")); mcp.update(json.loads(r[1] or "[]"))
+        comp = q("""SELECT COUNT(*) total, COALESCE(SUM(compact_status='compacted'),0) compacted,
+            COALESCE(SUM(compact_status='unchanged'),0) unchanged, COALESCE(SUM(compact_status='rolled_back'),0) rolled_back,
+            COALESCE(SUM(compact_status='skipped'),0) skipped,
+            COALESCE(SUM(CASE WHEN compact_status='compacted' THEN compact_before_lines ELSE 0 END),0) before_lines,
+            COALESCE(SUM(COALESCE(compact_net_lines,0)),0) net_lines
+            FROM runs WHERE compact_status IS NOT NULL AND compact_status != ''""")[0]
+        recent = q("""SELECT r.run_id, r.source, r.status, r.verified, r.stage, r.iters, r.review_loops, r.replans, r.duration_sec,
+            r.compact_status, r.compact_net_lines,
+            COUNT(s.id) sessions, ROUND(COALESCE(SUM(s.ai_credits),0),2) ai_credits,
+            ROUND(COALESCE(SUM(s.premium_requests),0),2) premium_requests,
+            COALESCE(SUM(s.input_tokens),0) input_tokens, COALESCE(SUM(s.output_tokens),0) output_tokens
+            FROM runs r LEFT JOIN sessions s ON s.run_id=r.run_id
+            GROUP BY r.run_id ORDER BY COALESCE(r.updated_at, r.started_at) DESC LIMIT ?""", limit)
+    return {"db_path": str(db_path(cfg)), "overall": {**r_ov, **s_ov}, "compaction": comp, "by_model": by_model,
+            "by_stage": by_stage, "by_phase": by_phase, "skills": sk.most_common(12), "mcps": mcp.most_common(12),
+            "recent_runs": recent}

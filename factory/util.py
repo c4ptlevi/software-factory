@@ -7,11 +7,12 @@ import os
 import re
 import signal
 import subprocess
-import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from string import Template
+import threading
 from typing import Any
 
 IS_WINDOWS = os.name == "nt"
@@ -46,10 +47,6 @@ def log(msg: str, *, level: str = "info") -> None:
 
 def first_line(text: str, limit: int = 72) -> str:
     return next((s for s in (ln.strip().lstrip("#").strip() for ln in text.splitlines()) if s), "task")[:limit]
-
-
-def python_exe() -> str:
-    return sys.executable or "python"
 
 
 def read_text(path: Path | str, default: str | None = None) -> str | None:
@@ -148,13 +145,44 @@ def run_cmd(args: list[str] | str, cwd: Path | str | None = None, env: dict[str,
                             stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                             errors="replace", **group)
+    out_buf, err_buf = [], []
+    def _drain(stream, buf):
+        with suppress(OSError):
+            buf.append(stream.read())
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
+    t_out.start(); t_err.start()
+    if input_text is not None and proc.stdin:
+        def _feed():
+            with suppress(OSError):
+                proc.stdin.write(input_text); proc.stdin.close()
+        threading.Thread(target=_feed, daemon=True).start()
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    timed_out = False
     try:
-        out, err = proc.communicate(input=input_text, timeout=timeout)
-        return CmdResult(proc.returncode, out or "", err or "", time.time() - start)
-    except subprocess.TimeoutExpired:
+        while proc.poll() is None:
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                kill_tree(proc.pid)
+                break
+            slice_sec = min(0.2, max(0.01, deadline - time.monotonic())) if deadline is not None else 0.2
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=slice_sec)
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5.0)
+        t_out.join(timeout=2.0); t_err.join(timeout=2.0)
+    except KeyboardInterrupt:
         kill_tree(proc.pid)
-        out, err = proc.communicate()
-        return CmdResult(124, out or "", err or "", time.time() - start, True)
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5.0)
+        raise
+    finally:
+        for s in (proc.stdin, proc.stdout, proc.stderr):
+            if s:
+                with suppress(OSError):
+                    s.close()
+    return CmdResult(124 if timed_out else (proc.returncode or 0), "".join(out_buf), "".join(err_buf),
+                     time.time() - start, timed_out)
 
 
 def merged_env(extra: dict[str, str | None] | None = None) -> dict[str, str]:

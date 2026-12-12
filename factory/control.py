@@ -1,19 +1,18 @@
 """The factory's decisions: exact mirror of `step` and `baselineVerdict` in verification/spec/Factory.lean.
 
-Stages: design -> acceptance -> code -> verify -> publish -> watch -> done.
-`verify` converges deterministic validation, adversarial stress/swarm testing, and code review:
+Stages: design -> acceptance -> code -> verify -> compact-pr -> publish -> watch -> done.
+`verify` converges deterministic validation and adversarial stress-testing / multi-aspect code review:
 - verify.fail retries code while iter + 1 < tries.code
 - verify.critical loops back to code with feedback while review_loops < max_review_loops
+- verify.ok enters compact-pr (rollback-safe diff-compacting pass that never loses verified=True)
 - timeout leaves the loop immediately
-Effects: none | replan | abandon_revision | fail_run.
+Effects: none | replan | rollback | abandon_revision | fail_run.
 """
 from __future__ import annotations
 
-STAGES = ("design", "acceptance", "code", "verify", "publish", "watch", "done")
-OUTCOMES = ("ok", "fail", "critical", "redesign", "feedback", "timeout")
-NEXT = {"design": "acceptance", "acceptance": "code", "code": "verify", "verify": "publish"}
+NEXT = {"design": "acceptance", "acceptance": "code", "code": "verify", "verify": "compact-pr"}
 BUDGET = {"verify": "code"}
-CODED = ("code", "verify")
+CODED = ("code", "verify", "compact-pr")
 
 
 def start() -> dict:
@@ -35,6 +34,8 @@ def replan(lim: dict, s: dict) -> tuple[dict, str]:
 
 
 def on_timeout(s: dict) -> tuple[dict, str]:
+    if s["stage"] == "compact-pr":
+        return {**s, "stage": "publish", "iter": 0, "verified": True}, "rollback"
     if s["stage"] in ("publish", "watch", "done"):
         return {**s, "stage": "done", "iter": 0}, "none"
     if 0 < s["rev"]:
@@ -62,6 +63,12 @@ def step(lim: dict, s: dict, o: str) -> tuple[dict, str]:
         if o == "fail" and s["iter"] + 1 < lim["tries"][budget]:
             return {**s, "stage": budget, "iter": s["iter"] + 1}, "none"
         return replan(lim, s)
+    if stage == "compact-pr":
+        if o == "ok":
+            return {**s, "stage": "publish", "iter": 0, "verified": True}, "none"
+        if o == "fail" and s["iter"] + 1 < lim["tries"]["compact-pr"]:
+            return {**s, "stage": "compact-pr", "iter": s["iter"] + 1}, "rollback"
+        return {**s, "stage": "publish", "iter": 0, "verified": True}, "rollback"
     if stage == "publish":
         return {**s, "stage": after_publish(lim, s)}, "none"
     if stage == "watch":

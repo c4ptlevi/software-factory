@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import hashlib
 import re
 import shutil
@@ -27,6 +28,7 @@ class GuardrailContext:
     step: str = ""
     remaining_fn: Callable[[], float] | None = None
     last_message: str = ""
+    replan: bool = False
 
 
 @dataclass
@@ -92,6 +94,40 @@ def check_freeze(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
     if tampered:
         return GuardrailResult(False, "freeze", "fail", f"frozen acceptance file(s) modified: {', '.join(tampered)}")
     return GuardrailResult(True, "freeze", "ok", f"{len(locked)} frozen file(s) intact")
+
+
+def _is_protected(chk: dict) -> bool:
+    return bool(chk.get("goal") or chk.get("from_goal") or chk.get("kind") == "goal"
+                or chk.get("guard") or chk.get("kind") == "regression")
+
+
+def check_compact_pr_plan(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
+    """Lock goal/guard checks & their frozen test files while allowing compact-pr to prune dead helper checks/tests."""
+    plan_path = _gcfg(ctx, "plan_valid")["plan_path"]
+    snap = read_json(ctx.repo_dir / ".factory/state/compact_pr_snap.json", {}) or {}
+    before, now = snap.get("plan") or {}, read_json(ctx.repo_dir / plan_path, {}) or {}
+    cur = {c["id"]: c for c in now.get("checks", []) if isinstance(c, dict) and "id" in c}
+    prot = [c for c in before.get("checks", []) if isinstance(c, dict) and "id" in c and _is_protected(c)]
+    if bad := [c["id"] for c in prot if c["id"] not in cur or cur[c["id"]].get("cmd") != c.get("cmd") or not _is_protected(cur[c["id"]])]:
+        return GuardrailResult(False, "compact_pr_plan", "fail", f"protected goal/guard check(s) altered or removed: {', '.join(bad)}")
+    cmds = [str(c.get("cmd") or "") for c in prot]
+    toks = {m.strip("\"'") for cmd in cmds for m in re.findall(r"(?:-(?:run|k|t)\s+|::)([A-Za-z0-9_.-]+)", cmd)}
+    wt, tampered = snap.get("worktree") or {}, []
+    for p, h in (snap.get("frozen") or {}).items():
+        norm = p.replace("\\", "/")
+        if norm == plan_path.replace("\\", "/"):
+            continue
+        in_base = bool(ctx.git._run("ls-tree", "--name-only", ctx.base_sha, "--", norm, check=False).strip())
+        raw = base64.b64decode(wt[p]).decode("utf-8", errors="ignore") if isinstance(wt.get(p), str) else (read_text(ctx.repo_dir / p, "") or "")
+        if in_base or any(norm in c or Path(p).name in c for c in cmds) or any(t in raw for t in toks):
+            if not (ctx.repo_dir / p).is_file() or _sha256(ctx.repo_dir / p) != h:
+                tampered.append(p)
+    if tampered:
+        return GuardrailResult(False, "compact_pr_plan", "fail", f"locked goal/guard test file(s) modified: {', '.join(tampered)}")
+    targets = list(dict.fromkeys(list(_gcfg(ctx, "freeze").get("paths", [])) + list(now.get("freeze_paths", []))))
+    write_json(ctx.repo_dir / ".factory/state/frozen.json", {p: _sha256(ctx.repo_dir / p) for p in targets if (ctx.repo_dir / p).is_file()})
+    dropped = max(0, len(before.get("checks", [])) - len(now.get("checks", [])))
+    return GuardrailResult(True, "compact_pr_plan", "ok", "goal/guard checks & locked tests intact" + (f", pruned {dropped} non-goal check(s)" if dropped else ""))
 
 
 _FAIL_RE = re.compile(r"(?i)(^--- FAIL:|^FAIL\b|\bFAILED\b|^ERROR\b|Error:|AssertionError|Traceback|panic:|Exception:|fatal error|^\s*E\s+)")
@@ -181,14 +217,16 @@ def check_baseline(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
     g = _gcfg(ctx, "baseline")
     if not g.get("enabled", True):
         return GuardrailResult(True, "baseline", "ok", "disabled")
-    checks = (read_json(ctx.repo_dir / _gcfg(ctx, "plan_valid")["plan_path"], {}) or {}).get("checks", [])
+    plan = read_json(ctx.repo_dir / _gcfg(ctx, "plan_valid")["plan_path"], {}) or {}
+    checks = plan.get("checks", [])
     if g["skip_full_tier"]:
         checks = [c for c in checks if str(c.get("tier", "fast")).lower() != "full"]
+    has_wip = ctx.replan and bool(set(ctx.git.changed_files(ctx.base_sha)) - set(plan.get("freeze_paths", [])))
     rows = _run_batch(ctx, checks)
     bad = []
     for r in rows:
         r["baseline_verdict"] = v = baseline_verdict(r["expect_baseline"], r["passed"], r["is_guard"])
-        if v == "vacuous" and g.get("fail_on_vacuous", True):
+        if v == "vacuous" and g.get("fail_on_vacuous", True) and not has_wip:
             bad.append(f"{r['id']}: passed before coding (vacuous check)")
         elif v == "broken" and g.get("fail_on_broken_guard", True):
             bad.append(f"{r['id']}: guard failed on clean base (broken)")
@@ -289,13 +327,16 @@ def check_diff_budget(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
     if not g.get("enabled", True):
         return GuardrailResult(True, "diff_budget", "ok", "disabled")
     rows = ctx.git.diff_numstat(ctx.base_sha)
-    total_files = len(rows)
-    total_lines = sum(a + d for a, d, _ in rows)
-    if total_files > int(g["max_files"]) or total_lines > int(g["max_lines"]):
-        return GuardrailResult(False, "diff_budget", "fail",
-                               f"diff {total_files} files / {total_lines} lines exceeds budget "
-                               f"({g['max_files']} files / {g['max_lines']} lines)")
-    return GuardrailResult(True, "diff_budget", "ok", f"diff {total_files} files / {total_lines} lines")
+    prod = [(a, d) for a, d, p in rows if not TEST_PATH_RE.search(p)]
+    tf, tl, pf, pl = len(rows), sum(a + d for a, d, _ in rows), len(prod), sum(a + d for a, d in prod)
+    checks = [
+        (tf > int(g["max_files"]) or tl > int(g["max_lines"]), f"total {tf}f/{tl}L > {g['max_files']}f/{g['max_lines']}L"),
+        (g.get("max_prod_files") is not None and pf > int(g["max_prod_files"]), f"prod {pf} files > max_prod_files ({g.get('max_prod_files')})"),
+        (g.get("max_prod_lines") is not None and pl > int(g["max_prod_lines"]), f"prod {pl} lines > max_prod_lines ({g.get('max_prod_lines')})"),
+    ]
+    if errs := [msg for bad, msg in checks if bad]:
+        return GuardrailResult(False, "diff_budget", "fail", "diff exceeds budget: " + "; ".join(errs) + " — trim production edits")
+    return GuardrailResult(True, "diff_budget", "ok", f"diff {tf} files / {tl} lines (prod {pf} files / {pl} lines)")
 
 
 def check_review_verdict(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
@@ -348,6 +389,7 @@ REGISTRY: dict[str, Callable[[GuardrailContext, str], GuardrailResult]] = {
     "files_exist": check_files_exist,
     "plan_valid": check_plan_valid,
     "freeze": check_freeze,
+    "compact_pr_plan": check_compact_pr_plan,
     "baseline": check_baseline,
     "commands": check_commands,
     "protect_existing_tests": check_protect_existing_tests,
@@ -378,7 +420,7 @@ def run_guardrails(names: list[str], ctx: GuardrailContext) -> tuple[str, list[G
 
 
 def render_pr_body(task: Task, repo_dir: Path, *, verified: bool, changed_files: list[str]) -> str:
-    """Concise PR body: summary, validation evidence table, swarm/review summary, changed files (no Lean proof)."""
+    """Concise PR body: summary, validation evidence table, review summary, changed files (no Lean proof)."""
     evidence = read_json(repo_dir / ".factory/state/evidence.json", {}) or {}
     review = read_json(repo_dir / ".factory/review.json", {}) or {}
     status = "Verified" if verified else "Draft (unverified)"

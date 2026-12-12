@@ -12,6 +12,17 @@ def _emit(ev_type: str, data: dict) -> None:
     print(json.dumps({"type": ev_type, "data": data}), flush=True)
 
 
+def _finish(stage_nano_aiu: int, in_tok: int, out_tok: int, cache_tok: int = 0) -> int:
+    _emit("session.usage_checkpoint", {"totalNanoAiu": stage_nano_aiu, "totalPremiumRequests": 1})
+    print(json.dumps({
+        "type": "result", "sessionId": "fake-sid", "exitCode": 0,
+        "usage": {"premiumRequests": 1, "totalNanoAiu": stage_nano_aiu,
+                  "inputTokens": in_tok, "outputTokens": out_tok, "cacheReadTokens": cache_tok,
+                  "sessionDurationMs": 1200},
+    }), flush=True)
+    return 0
+
+
 def main() -> int:
     prompt = sys.stdin.read()
     cwd = Path.cwd()
@@ -23,6 +34,13 @@ def main() -> int:
                 "argv": sys.argv[1:],
                 "prompt_head": prompt.splitlines()[0] if prompt else "",
                 "has_learned_marker": "QUIRK_TEST_ENV_RESET" in prompt,
+                "learn_has_artifacts": (
+                    "Implement add(a, b) cleanly." in prompt
+                    and "goal-add" in prompt
+                    and "All 6 review dimensions passed." in prompt
+                    and "RESEARCH_NOTE_MARKER" in prompt
+                    and "WEB_RESEARCH_FINDING" in prompt
+                ),
             }) + "\n")
 
     if scenario == "timeout":
@@ -36,25 +54,34 @@ def main() -> int:
     _emit("tool.execution_start", {"toolName": "edit"})
 
     if head.startswith("# Stage: design"):
+        _emit("tool.execution_start", {"toolCallId": "doc-1", "toolName": "context7-query_docs", "mcpServerName": "context7",
+                                       "arguments": {"query": "python int addition coercion"}})
+        _emit("tool.execution_complete", {"toolCallId": "doc-1", "success": True, "result": {"content": "WEB_RESEARCH_FINDING: use int() coercion"}})
         (fdir / "design.md").write_text("# Design\nImplement add(a, b) cleanly.\n", encoding="utf-8")
-        _emit("assistant.message", {"content": "Design written."})
-        return 0
+        (fdir / "research.md").write_text("# Research\nRESEARCH_NOTE_MARKER: verified coercion semantics.\n", encoding="utf-8")
+        _emit("assistant.message", {"content": "Design written.", "outputTokens": 400})
+        return _finish(2_000_000_000, 12_000, 400, 8_000)
 
     if head.startswith("# Stage: acceptance"):
         (cwd / "test_goal.py").write_text(
             "import app\nassert app.add(2, 3) == 5, 'add failed'\n", encoding="utf-8"
         )
-        plan = {
-            "freeze_paths": [".factory/plan.json", "test_goal.py"],
-            "checks": [
-                {"id": "goal-add", "cmd": f'"{sys.executable}" test_goal.py', "goal": True, "expect_baseline": "fail"},
-                {"id": "existing-guard", "cmd": f'"{sys.executable}" test_existing.py', "kind": "regression",
-                 "guard": True, "expect_baseline": "pass"},
-            ],
-        }
+        checks = [
+            {"id": "goal-add", "cmd": f'"{sys.executable}" test_goal.py', "goal": True, "expect_baseline": "fail"},
+            {"id": "existing-guard", "cmd": f'"{sys.executable}" test_existing.py', "kind": "regression",
+             "guard": True, "expect_baseline": "pass"},
+        ]
+        freeze_paths = [".factory/plan.json", "test_goal.py"]
+        if scenario in ("compact_pr_shrink", "compact_pr_break"):
+            (cwd / "test_helper.py").write_text(
+                "import helper\nassert helper.sum_vals(2, 3) == 5\n", encoding="utf-8"
+            )
+            checks.append({"id": "unit-helper", "cmd": f'"{sys.executable}" test_helper.py', "expect_baseline": "fail"})
+            freeze_paths.append("test_helper.py")
+        plan = {"freeze_paths": freeze_paths, "checks": checks}
         (fdir / "plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
-        _emit("assistant.message", {"content": "Acceptance plan written."})
-        return 0
+        _emit("assistant.message", {"content": "Acceptance plan written.", "outputTokens": 300})
+        return _finish(1_500_000_000, 10_000, 300, 6_000)
 
     if head.startswith("# Stage: code"):
         state_file = fdir / "fake_code_runs.txt"
@@ -63,19 +90,37 @@ def main() -> int:
         # In review_loop scenario, first code pass fixes add() but leaves edge bug caught by review; second pass fixes it
         if scenario == "review_loop" and n == 1:
             (cwd / "app.py").write_text("def add(a, b):\n    return a + b  # TODO_SHARED_BUG\n", encoding="utf-8")
+        elif scenario in ("compact_pr_shrink", "compact_pr_break"):
+            (cwd / "helper.py").write_text(
+                "# bloated wrapper\n" + "\n".join(f"_UNUSED_{i} = {i}" for i in range(10)) +
+                "\ndef sum_vals(a, b):\n    return int(a) + int(b)\n", encoding="utf-8"
+            )
+            (cwd / "app.py").write_text("import helper\ndef add(a, b):\n    return helper.sum_vals(a, b)\n", encoding="utf-8")
         else:
             (cwd / "app.py").write_text("def add(a, b):\n    return int(a) + int(b)\n", encoding="utf-8")
-        _emit("assistant.message", {"content": f"Code attempt {n} complete."})
-        return 0
+        _emit("assistant.message", {"content": f"Code attempt {n} complete.", "outputTokens": 600})
+        return _finish(4_000_000_000, 25_000, 600, 18_000)
 
-    if head.startswith("# Stage: verify (step: swarm"):
-        # Create a throwaway scratch file outside .factory/ to verify engine cleans worktree!
-        (cwd / "scratch_swarm_probe.tmp").write_text("temporary probe\n", encoding="utf-8")
-        (fdir / "swarm.md").write_text("# Swarm Report\nTested boundaries, shared paths, and predefined checks.\n", encoding="utf-8")
-        _emit("assistant.message", {"content": "Swarm complete."})
-        return 0
+    if head.startswith("# Stage: compact-pr"):
+        if scenario == "compact_pr_shrink":
+            (cwd / "helper.py").unlink(missing_ok=True)
+            (cwd / "test_helper.py").unlink(missing_ok=True)
+            (cwd / "app.py").write_text("def add(a, b):\n    return int(a) + int(b)\n", encoding="utf-8")
+            plan = json.loads((fdir / "plan.json").read_text(encoding="utf-8"))
+            plan["checks"] = [c for c in plan["checks"] if c["id"] != "unit-helper"]
+            plan["freeze_paths"] = [p for p in plan["freeze_paths"] if p != "test_helper.py"]
+            (fdir / "plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
+            _emit("assistant.message", {"content": "Removed helper.py and pruned non-goal unit-helper check.", "outputTokens": 250})
+        elif scenario == "compact_pr_break":
+            (cwd / "helper.py").unlink(missing_ok=True)
+            (cwd / "app.py").write_text("def add(a, b):\n    return 999\n", encoding="utf-8")
+            _emit("assistant.message", {"content": "Over-aggressive shrink that breaks add().", "outputTokens": 250})
+        else:
+            _emit("assistant.message", {"content": "Already minimal.", "outputTokens": 150})
+        return _finish(1_000_000_000, 8_000, 250, 5_000)
 
     if head.startswith("# Stage: verify (step: review"):
+        # Create a throwaway scratch file outside .factory/ to verify engine cleans worktree!
         (cwd / "scratch_review_probe.tmp").write_text("should be discarded\n", encoding="utf-8")
         code_text = (cwd / "app.py").read_text(encoding="utf-8") if (cwd / "app.py").exists() else ""
         has_bug = "TODO_SHARED_BUG" in code_text or scenario == "always_critical"
@@ -89,29 +134,33 @@ def main() -> int:
                 "repo_guidelines": "pass",
                 "predefined_validations": "pass",
                 "stress_and_shared_paths": "critical: shared bug" if has_bug else "pass",
+                "docs_and_claims": "pass",
             },
             "critical": [{"area": "stress_and_shared_paths", "location": "app.py:2", "detail": "Remove TODO_SHARED_BUG and coerce inputs"}] if has_bug else [],
             "comments": ["Looks clean."],
         }
         (fdir / "review.json").write_text(json.dumps(review, indent=2), encoding="utf-8")
-        _emit("assistant.message", {"content": json.dumps(review)})
-        return 0
+        _emit("assistant.message", {"content": json.dumps(review), "outputTokens": 500})
+        return _finish(2_500_000_000, 15_000, 500, 10_000)
 
     if head.startswith("# Stage: learn"):
         learned = {
-            "global_add": ["When running on Windows -> use QUIRK_TEST_ENV_RESET"],
-            "global_remove": ["OBSOLETE_BULLET"],
-            "repo_add": ["When validating -> run python test_existing.py"],
-            "repo_remove": [],
+            "global_add": {"setup": ["When running on Windows -> use QUIRK_TEST_ENV_RESET"]},
+            "global_remove": {"setup": ["OBSOLETE_BULLET"]},
+            "repo_add": {
+                "setup": ["When validating -> run python test_existing.py"],
+                "domain": ["When adding -> preserve DOMAIN_INVARIANT"],
+            },
+            "repo_remove": {},
             "harness_idea": "Cache repeated baseline checks.",
         }
         (fdir / "state").mkdir(parents=True, exist_ok=True)
         (fdir / "state/learn.json").write_text(json.dumps(learned), encoding="utf-8")
-        _emit("assistant.message", {"content": json.dumps(learned)})
-        return 0
+        _emit("assistant.message", {"content": json.dumps(learned), "outputTokens": 200})
+        return _finish(500_000_000, 5_000, 200, 3_000)
 
-    _emit("assistant.message", {"content": '{"action": "reply", "reply": "Done."}'})
-    return 0
+    _emit("assistant.message", {"content": '{"action": "reply", "reply": "Done."}', "outputTokens": 100})
+    return _finish(500_000_000, 4_000, 100, 2_000)
 
 
 if __name__ == "__main__":

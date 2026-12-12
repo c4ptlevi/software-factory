@@ -19,14 +19,25 @@ Instructions for coding agents working on this repository (the software factory 
 - **Declarative spec + thin engine.** Stages, opt-in guardrails, loop limits (`tries`, `max_review_loops`, `max_replans`,
   `max_rounds`), and session wall-clock timebound (`session_timeout_min`) are declared in `factory.json` and
   `factory/templates/*.md`. The Python engine (`factory/*.py`) only executes the declared spec.
-- **The controller is proved.** `verification/spec/Factory.lean` is the 7-stage machine
-  (`design → acceptance → code → verify → publish → watch → done`). `factory/control.py` is its line-by-line mirror,
+- **The controller is proved.** `verification/spec/Factory.lean` is the 8-stage machine
+  (`design → acceptance → code → verify → compact-pr → publish → watch → done`). `factory/control.py` is its line-by-line mirror,
   and `tests/test_control.py` checks them differentially on a full state grid. Change both together, keep the theorems
   proving (`lean verification/spec/Factory.lean`), and keep the Lean file LF-only.
+- **Rollback-safe `compact-pr` stage.** After `verify` passes (`verified := true`), `compact-pr` shrinks production diffs
+  above `min_prod_lines` while keeping goal/guard checks & locked test files intact (`compact_pr_plan`) and allowing
+  pruning of dead non-goal helper checks/tests. Any failure or timeout emits `.rollback` (restoring the verified
+  snapshot) and still publishes `verified = true` — proved in Lean (`compact_pr_preserves_verified`, `compact_pr_never_loses_work`).
 - **Converged `verify` stage.** `verify` runs enabled sub-steps in order (`validate` deterministic guardrails →
-  adversarial `swarm` stress/shared-path testing → multi-aspect `review`). Validation failures retry `code` (`tries.code`);
-  review/swarm critical findings loop back to `code` with `.factory/feedback.md` (`max_review_loops`). Both `swarm` and
-  `review` clean throwaway worktree changes (`git.discard_changes()`) while keeping `.factory/` artifacts.
+  adversarial stress-testing & multi-aspect `review`). Validation failures retry `code` (`tries.code`);
+  review critical findings loop back to `code` with `.factory/feedback.md` (`max_review_loops`). `review`
+  cleans throwaway worktree changes (`git.restore_worktree()`) while keeping `.factory/` artifacts.
+- **Non-resetting replans/recodes.** Replanning or looping back to `code` keeps existing worktree edits so the model
+  decides what to keep or revise instead of hard-resetting the branch.
+- **Diagram-first summaries & terminal UI.** `.factory/design.md` uses Mermaid diagrams + Decisions & Choices tables;
+  `factory/ui.py` renders Mermaid diagrams (`flowchart`/`sequenceDiagram`/`stateDiagram-v2`) in closed boxes for both
+  `design` and `verify.review` summaries with high non-stripping limits (`ui.design_summary_*` / `ui.review_summary_*`).
+- **Telemetry & resumability.** `factory/metrics.py` records runs, agent sessions, stages, skills, and MCP usage in
+  SQLite (`<home>/metrics.db`, surfaced via `sf stats`). `Ctrl+C` saves state and prints the exact `sf resume <run_id>` command.
 - **Lean is an optional skill, never mandatory.** Target repo designs and acceptance plans do NOT require Lean specs or
   Lean checks, and PR bodies never attach Lean proofs. Agents may use `.github/skills/lean-design-spec` in any phase when
   formal proofs genuinely help, and users may opt into the `lean_check` guardrail in `factory.json`.

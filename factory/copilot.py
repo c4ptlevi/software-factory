@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from contextlib import nullcontext, suppress
 import json
+import os
+import queue
 import re
 import shutil
 import subprocess
@@ -43,6 +45,9 @@ class AgentResult:
     stderr: str = ""
     tool_calls: list[str] = field(default_factory=list)
     cheat_hits: list[str] = field(default_factory=list)
+    skills: list[str] = field(default_factory=list)
+    mcps: list[str] = field(default_factory=list)
+    telemetry: dict = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -79,6 +84,74 @@ def build_command(cfg: dict, *, agent: str | None = None, model: str | None = No
     return args
 
 
+def _record_inv(st: dict, key: str, val: str, echo: bool, kind: str) -> None:
+    if val:
+        if val not in (items := st.setdefault(key, [])):
+            items.append(val)
+        if echo:
+            ui.invocation(kind, val)
+
+
+def _detect_mcp(name: str, data: dict, args: dict, st: dict) -> str:
+    if srv := data.get("mcpServerName"):
+        t = data.get("mcpToolName") or name
+        return f"{srv}/{t}" if t and t != srv else str(srv)
+    if args.get("server") and name in ("read_resource", "skill"):
+        return f"{args['server']}/read_resource" if name == "read_resource" else str(args["server"])
+    if name.startswith("mcp__") and len(p := name.split("__", 2)) == 3:
+        return f"{p[1]}/{p[2]}"
+    return next((f"{s}/{name[len(s) + len(sep):]}" for s in (st.get("mcp_servers") or ())
+                 for sep in ("-", "/", ":", "__") if name.startswith(s + sep)), "")
+
+
+_TOK_MAP = (
+    ("input_tokens", "inputTokens"),
+    ("output_tokens", "outputTokens"),
+    ("cache_read_tokens", "cacheReadTokens"),
+)
+
+
+def _apply_shutdown_usage(st: dict, data: dict) -> None:
+    snap = data.get("accountingSnapshot") if isinstance(data.get("accountingSnapshot"), dict) else {}
+    nano = data.get("totalNanoAiu") if data.get("totalNanoAiu") is not None else snap.get("totalNanoAiu")
+    if nano is not None:
+        st["ai_credits"] = max(float(st.get("ai_credits") or 0.0), float(nano) / 1e9)
+    pr = data.get("totalPremiumRequests") if data.get("totalPremiumRequests") is not None else snap.get("totalPremiumRequestCost")
+    if pr is not None:
+        st["premium_requests"] = float(pr)
+    mm = data.get("modelMetrics") or snap.get("modelMetrics")
+    if isinstance(mm, dict) and mm:
+        usages = [m["usage"] for m in mm.values() if isinstance(m, dict) and isinstance(m.get("usage"), dict)]
+        totals = {dst: sum(int(u.get(src) or 0) for u in usages) for dst, src in _TOK_MAP}
+        if any(totals.values()):
+            st.update(totals)
+            return
+    td = data.get("tokenDetails") or snap.get("tokenDetails")
+    if isinstance(td, dict) and td:
+        g = lambda k: int((td.get(k) or {}).get("tokenCount") or 0) if isinstance(td.get(k), dict) else 0
+        cr, out = g("cache_read"), g("output")
+        inp = g("input") + cr + g("cache_write")
+        if inp or out:
+            st.update(input_tokens=inp, output_tokens=out, cache_read_tokens=cr)
+
+
+def enrich_session_usage(st: dict, copilot_home: str | Path | None = None) -> None:
+    """Merge full token/credit breakdown from Copilot CLI's local session-state `events.jsonl` when present."""
+    if not (sid := st.get("session_id")):
+        return
+    sf = Path(copilot_home or os.environ.get("COPILOT_HOME") or Path.home() / ".copilot") / "session-state" / str(sid) / "events.jsonl"
+    if not sf.is_file():
+        return
+    with suppress(OSError, ValueError):
+        for ln in reversed(sf.read_text(encoding="utf-8", errors="replace").splitlines()):
+            if '"session.shutdown"' in ln or '"session.usage_checkpoint"' in ln:
+                ev = json.loads(ln)
+                if isinstance(ev, dict) and ev.get("type") in ("session.shutdown", "session.usage_checkpoint"):
+                    _apply_shutdown_usage(st, ev.get("data") or {})
+                    if ev.get("type") == "session.shutdown":
+                        return
+
+
 def _parse_event(line: str, tool_calls: list[str], echo: bool, cheat_hits: list[str] | None = None,
                  *, state: dict | None = None, workdir: Path | None = None,
                  spinner: ui.Spinner | None = None) -> str | None:
@@ -90,11 +163,24 @@ def _parse_event(line: str, tool_calls: list[str], echo: bool, cheat_hits: list[
         return None
     etype, data = ev.get("type", ""), ev.get("data") or {}
     st = state if state is not None else {}
-    if etype == "session.model_change":
-        if m := data.get("newModel"):
+    if etype in ("session.start", "session.model_change"):
+        if sid := data.get("sessionId"):
+            st["session_id"] = str(sid)
+        if m := (data.get("newModel") or data.get("selectedModel")):
             st["model"] = str(m)
         if e := data.get("reasoningEffort"):
             st["effort"] = str(e)
+    elif etype in ("session.usage_checkpoint", "session.shutdown"):
+        _apply_shutdown_usage(st, data)
+    elif etype == "assistant.usage":
+        for dst, src in _TOK_MAP:
+            if data.get(src):
+                st[dst] = int(st.get(dst) or 0) + int(data[src])
+    elif etype.startswith("session.mcp_server"):
+        srvs = [data.get("serverName")] + [s.get("name") or s.get("serverName") if isinstance(s, dict) else s for s in (data.get("servers") or [])]
+        st.setdefault("mcp_servers", set()).update(str(s) for s in srvs if s)
+    elif etype == "skill.invoked":
+        _record_inv(st, "skills", str(data.get("name") or data.get("skill") or ""), echo, "skill")
     elif etype == "assistant.turn_start":
         st["reason_buf"] = ""
         if spinner:
@@ -109,6 +195,11 @@ def _parse_event(line: str, tool_calls: list[str], echo: bool, cheat_hits: list[
         name = str(data.get("toolName") or data.get("name") or "tool")
         target = ui.format_tool_target(name, data, workdir)
         tool_calls.append(name)
+        args = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
+        if name == "skill":
+            _record_inv(st, "skills", str(args.get("skill") or (f"{args.get('server')}:{args.get('uri')}" if args.get("uri") else target)), echo, "skill")
+        if mcp := _detect_mcp(name, data, args, st):
+            _record_inv(st, "mcps", mcp, echo, "mcp")
         if cheat_hits is not None:
             m = _CHEAT_TOOL_RE.search(name) or _CHEAT_ARG_RE.search(json.dumps(data, ensure_ascii=False))
             if m:
@@ -131,15 +222,26 @@ def _parse_event(line: str, tool_calls: list[str], echo: bool, cheat_hits: list[
             spinner.set("Thinking...")
             spinner.maybe_heartbeat()
     elif etype == "assistant.message":
+        for dst, src in _TOK_MAP[:2]:
+            if data.get(src):
+                st[dst] = int(st.get(dst) or 0) + int(data[src])
         content = data.get("content") or ""
         if content:
             if echo:
                 ui.commentary(str(content))
             return str(content)
     elif etype == "result":
-        changes = (ev.get("usage") or {}).get("codeChanges")
-        if isinstance(changes, dict):
-            st["code_changes"] = changes
+        u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+        for k, v in (("session_id", ev.get("sessionId")), ("exit_code", ev.get("exitCode")),
+                     ("premium_requests", u.get("premiumRequests")), ("api_duration_ms", u.get("totalApiDurationMs")),
+                     ("session_duration_ms", u.get("sessionDurationMs")), ("code_changes", u.get("codeChanges"))):
+            if v is not None:
+                st[k] = v
+        if u.get("totalNanoAiu") is not None:
+            st["ai_credits"] = max(float(st.get("ai_credits") or 0.0), float(u["totalNanoAiu"]) / 1e9)
+        for dst, src in _TOK_MAP:
+            if u.get(src) is not None:
+                st[dst] = int(u[src])
     return None
 
 
@@ -175,7 +277,17 @@ def run_agent(prompt: str, cfg: dict, workdir: Path, *, agent: str | None = None
                 fn()
         feed = threading.Thread(target=_safe, args=(lambda: (proc.stdin.write(prompt), proc.stdin.close()),), daemon=True)
         drain = threading.Thread(target=_safe, args=(lambda: err_chunks.append(proc.stderr.read()),), daemon=True)
-        feed.start(); drain.start()
+        lines_q: queue.Queue[str | None] = queue.Queue()
+        def _read_out() -> None:
+            try:
+                for raw in proc.stdout:
+                    lines_q.put(raw)
+            except OSError:
+                pass
+            finally:
+                lines_q.put(None)
+        reader = threading.Thread(target=_read_out, daemon=True)
+        feed.start(); drain.start(); reader.start()
 
         echo, tool_calls, cheat_hits, last_message, raw_lines = bool(cfg["copilot"]["echo"]), [], [], "", []
         ev_state: dict = {"model": model or cfg["copilot"].get("model"),
@@ -187,7 +299,15 @@ def run_agent(prompt: str, cfg: dict, workdir: Path, *, agent: str | None = None
                                    heartbeat_sec=heartbeat_sec, remaining_fn=remaining_fn)
                         if echo else nullcontext())
             with spin_ctx as spin, (events_path.open("w", encoding="utf-8") if events_path else nullcontext()) as ev_fp:
-                for raw in proc.stdout:
+                while True:
+                    try:
+                        raw = lines_q.get(timeout=0.2)
+                    except queue.Empty:
+                        if proc.poll() is not None and not reader.is_alive():
+                            break
+                        continue
+                    if raw is None:
+                        break
                     clean = redact(raw.rstrip("\r\n"))
                     raw_lines.append(clean)
                     if ev_fp:
@@ -195,21 +315,29 @@ def run_agent(prompt: str, cfg: dict, workdir: Path, *, agent: str | None = None
                     if msg := _parse_event(clean, tool_calls, echo, cheat_hits, state=ev_state, workdir=workdir, spinner=spin):
                         last_message = msg
         finally:
-            proc.wait(); timer.cancel(); feed.join(timeout=2.0); drain.join(timeout=2.0)
+            timer.cancel()
+            if proc.poll() is None:
+                kill_tree(proc.pid)
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5.0)
+            feed.join(timeout=1.0); drain.join(timeout=1.0); reader.join(timeout=1.0)
             for s in (proc.stdin, proc.stdout, proc.stderr):
                 with suppress(OSError):
                     s.close()
 
         dur = time.time() - start
+        enrich_session_usage(ev_state, env.get("COPILOT_HOME"))
         if echo:
             ui.stage_footer(dur, len(tool_calls), ev_state.get("code_changes"),
-                            model=ev_state.get("model"), effort=ev_state.get("effort"))
+                            model=ev_state.get("model"), effort=ev_state.get("effort"),
+                            skills=ev_state.get("skills"), mcps=ev_state.get("mcps"), usage=ev_state)
         stderr_text = redact("".join(err_chunks))
         if cheat_hits:
             stderr_text = f"Anti-cheat violation (PR/remote lookup blocked): {'; '.join(cheat_hits)}\n{stderr_text}".strip()
         return AgentResult(124 if timed_out[0] else proc.returncode, last_message or "\n".join(raw_lines).strip(),
                            dur, timed_out=timed_out[0], events_path=events_path, stderr=stderr_text,
-                           tool_calls=tool_calls, cheat_hits=cheat_hits)
+                           tool_calls=tool_calls, cheat_hits=cheat_hits,
+                           skills=ev_state.get("skills", []), mcps=ev_state.get("mcps", []), telemetry=ev_state)
 
     for attempt in range(max_retries + 1):
         if (rem := deadline - time.monotonic()) <= 0:

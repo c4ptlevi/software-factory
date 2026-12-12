@@ -11,7 +11,7 @@ $design
 ## Acceptance Plan
 $plan
 
-## Feedback from Previous Attempt / Swarm / Review
+## Feedback from Previous Attempt / Review
 $feedback
 
 ## Available Skills (optional — use any skill only if genuinely helpful)
@@ -21,9 +21,10 @@ $skills
 $lessons
 
 ## Instructions
-1. **Prefer surgical first, solve completely.** Check first whether a small surgical change cleanly solves the task — if less code does the job properly, prefer less code. If the problem genuinely requires a larger change, implement it cleanly; just avoid unnecessary wrappers, boilerplate, or unrelated refactors.
-2. Follow repository coding guidelines, language idioms, and existing patterns.
-3. Address **every** code/test item in Feedback (failed validations, swarm breakages, critical review findings). If Feedback shows **only** a broken or unrunnable frozen check in `.factory/plan.json` that cannot be fixed without modifying `freeze_paths`, do not thrash rewriting passing code — confirm runnable fast checks still pass and exit promptly with a short note explaining the plan defect so replanning can fix it.
+1. **Minimize production code changes while keeping every check passing.** Reuse existing functions, interfaces, and patterns directly in existing files rather than introducing new helper/wrapper files, extra abstraction layers, speculative defensive branches, or edits to untouched packages/layers outside the task scope.
+2. Follow repository coding guidelines, language idioms, and existing patterns. Verify every factual claim in any `.md`/doc/comment you write or touch directly against source code — and if you notice an inaccurate or outdated claim in `.factory/design.md` (or review flags one), correct `.factory/design.md` too rather than leaving wrong documentation behind.
+3. Address **every** code/test item in Feedback (failed validations and critical review findings) with the smallest clean change — do not spiral into broad rewrites when a localized fix resolves the finding. If Feedback shows **only** a broken or unrunnable frozen check in `.factory/plan.json` that cannot be fixed without modifying `freeze_paths`, do not thrash rewriting passing code — confirm runnable fast checks still pass and exit promptly with a short note explaining the plan defect so replanning can fix it.
 4. Run targeted / `"fast"` acceptance checks locally to verify your fix; leave slow `"tier": "full"` suites to `verify.validate` instead of duplicating them.
-5. Do NOT modify frozen acceptance files (`.factory/plan.json` or its `freeze_paths`). Existing test files are guarded against deleted lines (`protect_existing_tests`) — keep edits to existing test files strictly additive (add new test cases or helper setup rather than deleting or rewriting existing test lines).
-6. Do NOT run `git commit`, `git push`, or `gh`.
+5. **Diff-minimization pass before finishing:** inspect `git diff --stat` and `git diff` on production files, actively remove dead code, redundant helpers, speculative checks, or out-of-scope edits so the production diff is as small and clean as possible, then re-verify the fast acceptance checks still pass.
+6. Do NOT modify frozen acceptance files (`.factory/plan.json` or its `freeze_paths`). Existing test files are guarded against deleted lines (`protect_existing_tests`) — keep edits to existing test files strictly additive (add new test cases or helper setup rather than deleting or rewriting existing test lines), and place new tests that require the fix outside selectors matched by `"expect_baseline": "pass"` guards when practical so baseline-pass guards remain clean.
+7. Do NOT run `git commit`, `git push`, or `gh`.

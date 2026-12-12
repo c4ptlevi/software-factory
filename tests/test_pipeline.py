@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 
 from factory.config import load_config
-from factory.orchestrator import start_run
-from factory.vcs import Git
+from factory.orchestrator import Factory, start_run
+from factory.vcs import Git, Task
 
 FAKE_SCRIPT = Path(__file__).resolve().parent / "fake_copilot.py"
 
@@ -56,9 +56,11 @@ class PipelineEndToEndTest(unittest.TestCase):
             state = start_run("Fix add(a, b) to return sum", cfg, repo_dir=repo, no_push=True, no_watch=True)
             calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()] if log_file.exists() else []
             # Snapshot worktree & pr_body before temp dir closes
-            state["_scratch_exists"] = (repo / "scratch_swarm_probe.tmp").exists() or (repo / "scratch_review_probe.tmp").exists()
+            state["_scratch_exists"] = (repo / "scratch_review_probe.tmp").exists()
+            state["_helper_exists"] = (repo / "helper.py").exists()
             state["_head_sha"] = Git(repo).head()
             state["_app_py"] = (repo / "app.py").read_text(encoding="utf-8")
+            state["_plan_ids"] = [c["id"] for c in (json.loads((repo / ".factory/plan.json").read_text(encoding="utf-8")).get("checks", []))] if (repo / ".factory/plan.json").exists() else []
             state["_pr_body"] = (Path(cfg["home"]) / "runs" / state["run_id"] / "pr_body.md").read_text(encoding="utf-8") if (Path(cfg["home"]) / "runs" / state["run_id"] / "pr_body.md").exists() else ""
             return state, repo, calls
 
@@ -68,11 +70,20 @@ class PipelineEndToEndTest(unittest.TestCase):
         self.assertEqual(state["status"], "published")
         self.assertNotEqual(state["_head_sha"], state["base_sha"], "code changes must be committed")
         self.assertIn("int(a) + int(b)", state["_app_py"])
-        self.assertFalse(state["_scratch_exists"], "swarm/review scratch files must be discarded")
+        self.assertFalse(state["_scratch_exists"], "review scratch files must be discarded")
         self.assertNotIn("Lean", state["_pr_body"])
         heads = [c["prompt_head"] for c in calls]
-        self.assertTrue(any("step: swarm" in h for h in heads))
         self.assertTrue(any("step: review" in h for h in heads))
+        # End-of-run telemetry tracks cumulative time, tokens, AI credits, and phase distribution
+        self.assertGreaterEqual(state.get("elapsed_sec", -1), 0)
+        usage = state.get("usage") or {}
+        self.assertAlmostEqual(usage["total"]["ai_credits"], 10.5, places=2)
+        self.assertEqual(usage["total"]["input_tokens"], 67_000)
+        self.assertEqual(usage["total"]["output_tokens"], 2_000)
+        phases = {p["phase"]: p for p in usage["by_phase"]}
+        self.assertEqual(set(phases), {"design", "acceptance", "code", "verify-review", "learn"})
+        self.assertAlmostEqual(sum(p["credits_pct"] for p in phases.values()), 100.0, delta=0.5)
+        self.assertAlmostEqual(sum(p["tokens_pct"] for p in phases.values()), 100.0, delta=0.5)
 
     def test_review_critical_loops_back_to_code_with_feedback_and_succeeds(self) -> None:
         state, _, _ = self._run("review_loop")
@@ -80,7 +91,35 @@ class PipelineEndToEndTest(unittest.TestCase):
         self.assertEqual(state["ctl"]["review_loops"], 1)
         outcomes = [(h["stage"], h["outcome"], h["next"]) for h in state["history"]]
         self.assertIn(("verify", "critical", "code"), outcomes)
-        self.assertIn(("verify", "ok", "publish"), outcomes)
+        self.assertIn(("verify", "ok", "compact-pr"), outcomes)
+        self.assertIn(("compact-pr", "ok", "publish"), outcomes)
+
+    def test_compact_pr_shrinks_and_prunes_non_goal_check_or_rolls_back_safely(self) -> None:
+        # 1) Compact removes bloated helper + dead non-goal check while keeping goal/guard checks passing
+        s_ok, _, _ = self._run("compact_pr_shrink", {"stages": {"compact-pr": {"min_prod_lines": 5}}})
+        self.assertTrue(s_ok["ctl"]["verified"])
+        self.assertEqual(s_ok["status"], "published")
+        self.assertFalse(s_ok["_helper_exists"])
+        self.assertIn("int(a) + int(b)", s_ok["_app_py"])
+        self.assertEqual(s_ok["_plan_ids"], ["goal-add", "existing-guard"])
+        cp_ok = s_ok.get("compact_pr") or {}
+        self.assertEqual(cp_ok.get("status"), "compacted")
+        self.assertTrue(cp_ok.get("worked"))
+        self.assertGreater(cp_ok.get("net_prod_lines", 0), 0)
+        self.assertGreaterEqual(cp_ok.get("net_prod_files", 0), 1)
+
+        # 2) Broken compact rolls back to verified snapshot and still publishes verified=True
+        s_rb, _, _ = self._run("compact_pr_break", {"stages": {"compact-pr": {"min_prod_lines": 5}}})
+        self.assertTrue(s_rb["ctl"]["verified"])
+        self.assertEqual(s_rb["status"], "published")
+        self.assertTrue(s_rb["_helper_exists"], "verified snapshot must be restored on rollback")
+        self.assertIn("helper.sum_vals", s_rb["_app_py"])
+        self.assertIn("unit-helper", s_rb["_plan_ids"])
+        self.assertTrue(any(h["stage"] == "compact-pr" and h["effect"] == "rollback" for h in s_rb["history"]))
+        cp_rb = s_rb.get("compact_pr") or {}
+        self.assertEqual(cp_rb.get("status"), "rolled_back")
+        self.assertFalse(cp_rb.get("worked"))
+        self.assertEqual(cp_rb.get("net_prod_lines"), 0)
 
     def test_bounded_review_loops_stops_infinite_critical_cycle(self) -> None:
         state, _, _ = self._run("always_critical", {"limits": {"max_review_loops": 1, "max_replans": 0}})
@@ -95,7 +134,6 @@ class PipelineEndToEndTest(unittest.TestCase):
                 "verify": {"steps": [
                     {"name": "validate", "enabled": True, "kind": "guardrails",
                      "guardrails": ["freeze", "protect_existing_tests", "diff_budget", "commands"]},
-                    {"name": "swarm", "enabled": False},
                     {"name": "review", "enabled": False},
                 ]},
             }
@@ -103,7 +141,6 @@ class PipelineEndToEndTest(unittest.TestCase):
         self.assertTrue(state["ctl"]["verified"])
         heads = [c["prompt_head"] for c in calls]
         self.assertFalse(any("Stage: design" in h for h in heads))
-        self.assertFalse(any("step: swarm" in h for h in heads))
         self.assertFalse(any("step: review" in h for h in heads))
 
     def test_session_wall_clock_timebound_enforced(self) -> None:
@@ -118,7 +155,7 @@ class PipelineEndToEndTest(unittest.TestCase):
             fake = _make_fake_copilot(root)
             home = root / "home"
             # Seed an obsolete bullet to verify delta removal preserves non-matching entries
-            lessons_file = home / "memory" / "Lessons.md"
+            lessons_file = home / "memory" / "global" / "setup.md"
             lessons_file.parent.mkdir(parents=True, exist_ok=True)
             lessons_file.write_text("- OBSOLETE_BULLET\n", encoding="utf-8")
 
@@ -133,11 +170,30 @@ class PipelineEndToEndTest(unittest.TestCase):
             })
             st1 = start_run("Fix add(a, b) to return sum", cfg1, repo_dir=repo1, no_push=True, no_watch=True)
             self.assertTrue(st1["ctl"]["verified"])
-            self.assertEqual(st1.get("learned"), {"global": True, "repo": True, "harness_idea": True})
+            self.assertEqual(st1.get("learned"), {
+                "global": ["setup"],
+                "repo": ["setup", "domain"],
+                "harness_idea": True,
+            })
+            calls1 = [json.loads(ln) for ln in log1.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(c["prompt_head"].startswith("# Stage: learn") and c["learn_has_artifacts"] for c in calls1))
             gtext = lessons_file.read_text(encoding="utf-8")
             self.assertIn("QUIRK_TEST_ENV_RESET", gtext)
+            self.assertNotIn("DOMAIN_INVARIANT", gtext)
             self.assertNotIn("OBSOLETE_BULLET", gtext)
             self.assertLessEqual(len(gtext), 80)
+            r_setup = (home / "memory" / "repos" / "repo" / "setup.md").read_text(encoding="utf-8")
+            r_domain = (home / "memory" / "repos" / "repo" / "domain.md").read_text(encoding="utf-8")
+            self.assertIn("test_existing.py", r_setup)
+            self.assertNotIn("DOMAIN_INVARIANT", r_setup)
+            self.assertIn("DOMAIN_INVARIANT", r_domain)
+            self.assertNotIn("test_existing.py", r_domain)
+            # Stage-aware filtering keeps setup/Windows quirks out of domain/code-only stages (compact-pr, respond)
+            f_chk = Factory(cfg1, repo1, Task("t", "g", "inline"), state=st1, no_push=True, no_watch=True)
+            compact_mem = f_chk._load_lessons("compact-pr")[2]
+            self.assertIn("DOMAIN_INVARIANT", compact_mem)
+            self.assertNotIn("QUIRK_TEST_ENV_RESET", compact_mem)
+            self.assertNotIn("test_existing.py", compact_mem)
             self.assertIn("Cache repeated baseline checks.", (home / "memory" / "improvements.md").read_text(encoding="utf-8"))
 
             # Run 2 in same home receives learned lessons; disabling learn skips LLM hook but still writes telemetry

@@ -4,24 +4,29 @@
 `step` is every control decision of the factory engine. `factory/control.py` mirrors it and `tests/test_control.py`
 checks both agree on every state of a grid. Stages are declared in `factory.json` (disabled stages emit `.ok`):
 
-  design -> acceptance -> code -> verify -> publish -> watch -> done
+  design -> acceptance -> code -> verify -> compact-pr -> publish -> watch -> done
 
-`verify` converges deterministic validation, adversarial stress/swarm testing, and multi-aspect code review:
+`verify` converges deterministic validation and adversarial stress-testing / multi-aspect code review:
 * `verify.fail` (validation guardrails failed) retries `code` while `iter + 1 < tries .code`.
-* `verify.critical` (swarm/review critical findings) loops back to `code` with feedback while `reviewLoops < maxReviewLoops`.
+* `verify.critical` (review critical findings) loops back to `code` with feedback while `reviewLoops < maxReviewLoops`.
+* `verify.ok` marks `verified := true` and enters `compact-pr`, a rollback-safe diff-compacting pass:
+  * `compact-pr.ok` publishes the compacted verified tree.
+  * `compact-pr.fail` emits `.rollback` (restoring the verified snapshot) and retries while `iter + 1 < tries .compactPr`,
+    otherwise rolls back and still publishes the verified snapshot (`verified := true`).
+  * `compact-pr` never loses `verified := true`, never replans, and never fails a verified run.
 * Any exhausted stage or `.redesign` triggers `replan` (back to `design`) while `replans < maxReplans`.
 * `.timeout` enforces the session wall-clock timebound immediately.
 -/
 namespace Factory
 
 inductive Stage where
-  | design | acceptance | code | verify | publish | watch | done
+  | design | acceptance | code | verify | compactPr | publish | watch | done
   deriving DecidableEq, Repr
 
 inductive Outcome where
   | ok        -- stage and its guardrails passed (or stage is disabled)
   | fail      -- stage/validation guardrails failed
-  | critical  -- verify swarm/review found critical issues: loop back to code with feedback
+  | critical  -- verify review found critical issues: loop back to code with feedback
   | redesign  -- fundamental design defect: go straight back to design
   | feedback  -- watch: a reviewer asked for a change on the PR
   | timeout   -- hard session wall-clock timebound reached
@@ -29,7 +34,8 @@ inductive Outcome where
 
 inductive Effect where
   | none
-  | replan           -- archive attempt, reset branch to round base, design again
+  | replan           -- archive attempt, design again (model decides worktree reset)
+  | rollback         -- restore pre-compact-pr verified snapshot (worktree + plan)
   | abandonRevision  -- archive, reset to published PR, notify reviewers
   | failRun          -- archive, mark run failed (publish draft if coded)
   deriving DecidableEq, Repr
@@ -55,10 +61,10 @@ def Stage.budget : Stage → Stage
 
 def Stage.loop : Stage → Bool
   | .design | .acceptance | .code | .verify => true
-  | .publish | .watch | .done => false
+  | .compactPr | .publish | .watch | .done => false
 
 def Stage.coded : Stage → Bool
-  | .code | .verify => true
+  | .code | .verify | .compactPr => true
   | .design | .acceptance | .publish | .watch | .done => false
 
 def afterPublish (L : Limits) (s : St) : Stage :=
@@ -75,6 +81,7 @@ def replan (L : Limits) (s : St) : St × Effect :=
 
 def onTimeout (s : St) : St × Effect :=
   match s.stage with
+  | .compactPr => ({ s with stage := .publish, iter := 0, verified := true }, .rollback)
   | .publish | .watch | .done => ({ s with stage := .done, iter := 0 }, .none)
   | _ =>
       if 0 < s.rev then
@@ -89,7 +96,7 @@ def step (L : Limits) (s : St) (o : Outcome) : St × Effect :=
   | .design, .ok => ({ s with stage := .acceptance, iter := 0 }, .none)
   | .acceptance, .ok => ({ s with stage := .code, iter := 0 }, .none)
   | .code, .ok => ({ s with stage := .verify }, .none)
-  | .verify, .ok => ({ s with stage := .publish, iter := 0, verified := true }, .none)
+  | .verify, .ok => ({ s with stage := .compactPr, iter := 0, verified := true }, .none)
   | .verify, .critical =>
       if s.reviewLoops < L.maxReviewLoops then
         ({ s with stage := .code, iter := 0, reviewLoops := s.reviewLoops + 1, verified := false }, .none)
@@ -98,6 +105,11 @@ def step (L : Limits) (s : St) (o : Outcome) : St × Effect :=
       if s.iter + 1 < L.tries s.stage.budget then ({ s with stage := s.stage.budget, iter := s.iter + 1 }, .none)
       else replan L s
   | .design, _ | .acceptance, _ | .code, _ | .verify, _ => replan L s
+  | .compactPr, .ok => ({ s with stage := .publish, iter := 0, verified := true }, .none)
+  | .compactPr, .fail =>
+      if s.iter + 1 < L.tries .compactPr then ({ s with stage := .compactPr, iter := s.iter + 1 }, .rollback)
+      else ({ s with stage := .publish, iter := 0, verified := true }, .rollback)
+  | .compactPr, _ => ({ s with stage := .publish, iter := 0, verified := true }, .rollback)
   | .publish, _ => ({ s with stage := afterPublish L s }, .none)
   | .watch, .feedback =>
       if s.rev < L.maxRounds then ({ stage := .design, rev := s.rev + 1 }, .none)
@@ -113,6 +125,7 @@ def pot (L : Limits) (s : St) : Nat :=
   | .acceptance => L.tries .acceptance - s.iter + 2 * L.tries .code + 5
   | .code => 2 * (L.tries .code - s.iter) + 4
   | .verify => 2 * (L.tries .code - s.iter) + 3
+  | .compactPr => L.tries .compactPr - s.iter + 3
   | .publish => 2
   | .watch => 1
   | .done => 0
@@ -156,6 +169,7 @@ theorem step_decreases (L : Limits) (s : St) (o : Outcome) (h : s.stage ≠ .don
       · exact replan_decreases L _ rfl
       · exact replan_decreases L _ rfl
       · exact replan_decreases L _ rfl
+      · simp only [measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; simp_all <;> omega
       · simp only [afterPublish, measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; split <;> simp_all <;> omega
       · simp only [measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; simp_all <;> omega
   | feedback =>
@@ -165,6 +179,7 @@ theorem step_decreases (L : Limits) (s : St) (o : Outcome) (h : s.stage ≠ .don
       · exact replan_decreases L _ rfl
       · exact replan_decreases L _ rfl
       · exact replan_decreases L _ rfl
+      · simp only [measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; simp_all <;> omega
       · simp only [afterPublish, measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; split <;> simp_all <;> omega
       · by_cases hr : rev < L.maxRounds <;>
           simp only [hr, ↓reduceIte, measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def] <;> simp_all <;> omega
@@ -177,6 +192,7 @@ theorem step_decreases (L : Limits) (s : St) (o : Outcome) (h : s.stage ≠ .don
       · by_cases hr : rloops < L.maxReviewLoops <;> simp only [hr, ↓reduceIte]
         · simp only [measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; simp_all <;> omega
         · exact replan_decreases L _ rfl
+      · simp only [measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; simp_all <;> omega
       · simp only [afterPublish, measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; split <;> simp_all <;> omega
       · simp only [measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; simp_all <;> omega
   | fail =>
@@ -194,6 +210,9 @@ theorem step_decreases (L : Limits) (s : St) (o : Outcome) (h : s.stage ≠ .don
       · by_cases hi : iter + 1 < L.tries .code <;> simp only [hi, ↓reduceIte]
         · simp only [measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; simp_all <;> omega
         · exact replan_decreases L _ rfl
+      · by_cases hi : iter + 1 < L.tries .compactPr <;> simp only [hi, ↓reduceIte]
+        · simp only [measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; simp_all <;> omega
+        · simp only [measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; simp_all <;> omega
       · simp only [afterPublish, measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; split <;> simp_all <;> omega
       · simp only [measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; simp_all <;> omega
 
@@ -222,11 +241,13 @@ decreasing_by exact step_decreases L s (env n) h
 /-! ## Loop limits and routing invariants -/
 
 def Inv (L : Limits) (s : St) : Prop :=
-  (s.stage.loop → s.iter < L.tries s.stage.budget) ∧ s.reviewLoops ≤ L.maxReviewLoops ∧
+  (s.stage.loop → s.iter < L.tries s.stage.budget) ∧
+    (s.stage = .compactPr → s.iter < L.tries .compactPr ∧ s.verified = true) ∧
+    s.reviewLoops ≤ L.maxReviewLoops ∧
     s.replans ≤ L.maxReplans ∧ s.rev ≤ L.maxRounds ∧ (s.stage = .watch → s.rev < L.maxRounds)
 
 def Limits.ok (L : Limits) : Prop :=
-  0 < L.tries .design ∧ 0 < L.tries .acceptance ∧ 0 < L.tries .code
+  0 < L.tries .design ∧ 0 < L.tries .acceptance ∧ 0 < L.tries .code ∧ 0 < L.tries .compactPr
 
 theorem inv_start (L : Limits) (h : L.ok) : Inv L {} := by
   simp_all [Inv, Limits.ok, Stage.loop, Stage.budget]
@@ -244,8 +265,24 @@ theorem verify_critical_loops_to_code (L : Limits) (s : St) (hs : s.stage = .ver
   rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
   simp_all [step]
 
+theorem verify_ok_enters_compact_pr (L : Limits) (s : St) (hs : s.stage = .verify) :
+    step L s .ok = ({ s with stage := .compactPr, iter := 0, verified := true }, .none) := by
+  rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
+  simp_all [step]
+
+theorem compact_pr_preserves_verified (L : Limits) (s : St) (o : Outcome)
+    (hs : s.stage = .compactPr) (hv : s.verified = true) :
+    (step L s o).1.verified = true := by
+  rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
+  cases o <;> simp_all [step, onTimeout] <;> (repeat' split) <;> rfl
+
+theorem compact_pr_never_loses_work (L : Limits) (s : St) (o : Outcome) (hs : s.stage = .compactPr) :
+    (step L s o).2 = .none ∨ (step L s o).2 = .rollback := by
+  rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
+  cases o <;> simp_all [step, onTimeout] <;> (repeat' split) <;> simp
+
 theorem publish_verified (L : Limits) (s : St) (o : Outcome) (h : (step L s o).1.stage = .publish) :
-    (step L s o).1.verified = true ↔ s.stage = .verify ∧ o = .ok := by
+    (step L s o).1.verified = true ↔ s.stage = .compactPr := by
   rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
   cases stage <;> cases o <;> by_cases hr : rev < L.maxRounds <;>
     simp only [step, onTimeout, replan, afterPublish, Stage.budget, Stage.coded, hr, ↓reduceIte] at h ⊢ <;>
@@ -287,14 +324,15 @@ theorem baseline_failed_guard_is_broken (g : Bool) :
 
 def Stage.name : Stage → String
   | .design => "design" | .acceptance => "acceptance" | .code => "code" | .verify => "verify"
-  | .publish => "publish" | .watch => "watch" | .done => "done"
+  | .compactPr => "compact-pr" | .publish => "publish" | .watch => "watch" | .done => "done"
 
 def Outcome.name : Outcome → String
   | .ok => "ok" | .fail => "fail" | .critical => "critical"
   | .redesign => "redesign" | .feedback => "feedback" | .timeout => "timeout"
 
 def Effect.name : Effect → String
-  | .none => "none" | .replan => "replan" | .abandonRevision => "abandon_revision" | .failRun => "fail_run"
+  | .none => "none" | .replan => "replan" | .rollback => "rollback"
+  | .abandonRevision => "abandon_revision" | .failRun => "fail_run"
 
 def St.show (s : St) : String :=
   s!"{s.stage.name} {s.iter} {s.reviewLoops} {s.replans} {s.rev} {s.verified}"
@@ -308,9 +346,9 @@ def BaselineVerdict.str : BaselineVerdict → String
 
 def grid : List String := Id.run do
   let mut out := []
-  for (td, ta, tc, mrl, mr, mo) in [(1, 1, 1, 0, 0, 0), (2, 2, 2, 2, 2, 2), (2, 1, 1, 1, 1, 2)] do
-    let L : Limits := ⟨fun | .design => td | .acceptance => ta | .code => tc | _ => 0, mrl, mr, mo⟩
-    for stage in [Stage.design, .acceptance, .code, .verify, .publish, .watch, .done] do
+  for (td, ta, tc, tm, mrl, mr, mo) in [(1, 1, 1, 1, 0, 0, 0), (2, 2, 2, 2, 2, 2, 2), (2, 1, 1, 2, 1, 1, 2)] do
+    let L : Limits := ⟨fun | .design => td | .acceptance => ta | .code => tc | .compactPr => tm | _ => 0, mrl, mr, mo⟩
+    for stage in [Stage.design, .acceptance, .code, .verify, .compactPr, .publish, .watch, .done] do
       for iter in List.range 3 do
         for rloops in List.range 3 do
           for replans in List.range 3 do
@@ -319,7 +357,7 @@ def grid : List String := Id.run do
                 for o in [Outcome.ok, .fail, .critical, .redesign, .feedback, .timeout] do
                   let s : St := ⟨stage, iter, rloops, replans, rev, verified⟩
                   let (t, e) := step L s o
-                  out := s!"step {td} {ta} {tc} {mrl} {mr} {mo} {s.show} {o.name} -> {t.show} {e.name}" :: out
+                  out := s!"step {td} {ta} {tc} {tm} {mrl} {mr} {mo} {s.show} {o.name} -> {t.show} {e.name}" :: out
   for exp in [BaselineExpect.fail, .pass, .any] do
     for p in [false, true] do
       for g in [false, true] do

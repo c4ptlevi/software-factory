@@ -69,6 +69,48 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             outcome, _ = run_guardrails(["protect_existing_tests"], vctx)
             self.assertEqual(outcome, "fail")
 
+            # diff_budget caps production changes separately from tests
+            cfg_tight = load_config()
+            cfg_tight["guardrails"]["diff_budget"].update({"max_files": 20, "max_lines": 500, "max_prod_files": 2, "max_prod_lines": 5})
+            (repo / "test_new.py").write_text("# test\n" * 40, encoding="utf-8")
+            (repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            outcome, res = run_guardrails(["diff_budget"], GuardrailContext(repo, git, base, cfg_tight, "verify"))
+            self.assertEqual(outcome, "ok")
+            self.assertIn("prod 1 files", res[0].summary)
+
+            (repo / "app.py").write_text("x = 1\n" * 10, encoding="utf-8")
+            outcome, res = run_guardrails(["diff_budget"], GuardrailContext(repo, git, base, cfg_tight, "verify"))
+            self.assertEqual(outcome, "fail")
+            self.assertIn("max_prod_lines", res[0].summary)
+
+            # compact_pr_plan protects goal/guard checks & locked goal test files while allowing non-goal pruning
+            (repo / "test_new.py").write_text("import app\nassert app.add(1, 2) == 3\n", encoding="utf-8")
+            (repo / "test_helper.py").write_text("assert True\n", encoding="utf-8")
+            plan_m = {
+                "freeze_paths": [".factory/plan.json", "test_new.py", "test_helper.py"],
+                "checks": [
+                    {"id": "goal-1", "cmd": f'"{sys.executable}" test_new.py', "goal": True, "expect_baseline": "fail"},
+                    {"id": "reg-1", "cmd": f'"{sys.executable}" test_existing.py', "guard": True, "expect_baseline": "pass"},
+                    {"id": "unit-helper", "cmd": f'"{sys.executable}" test_helper.py', "expect_baseline": "fail"},
+                ],
+            }
+            (repo / ".factory/plan.json").write_text(json.dumps(plan_m), encoding="utf-8")
+            run_guardrails(["freeze"], GuardrailContext(repo, git, base, cfg, "acceptance"))
+            frozen_now = json.loads((repo / ".factory/state/frozen.json").read_text(encoding="utf-8"))
+            (repo / ".factory/state/compact_pr_snap.json").write_text(
+                json.dumps({"plan": plan_m, "frozen": frozen_now, "worktree": {}}), encoding="utf-8"
+            )
+            (repo / "test_helper.py").unlink()
+            (repo / ".factory/plan.json").write_text(json.dumps({"freeze_paths": [".factory/plan.json", "test_new.py"], "checks": plan_m["checks"][:2]}), encoding="utf-8")
+            mctx = GuardrailContext(repo, git, base, cfg, "compact-pr")
+            self.assertEqual(run_guardrails(["compact_pr_plan"], mctx)[0], "ok")
+            (repo / "test_new.py").write_text("assert True\n", encoding="utf-8")
+            outcome, res = run_guardrails(["compact_pr_plan"], mctx)
+            self.assertEqual((outcome, "test_new.py" in res[0].summary), ("fail", True))
+            (repo / ".factory/plan.json").write_text(json.dumps({"freeze_paths": [".factory/plan.json"], "checks": [plan_m["checks"][1]]}), encoding="utf-8")
+            outcome, res = run_guardrails(["compact_pr_plan"], mctx)
+            self.assertEqual((outcome, "goal-1" in res[0].summary), ("fail", True))
+
     def test_review_verdict_routes_critical_and_redesign_and_writes_feedback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -86,10 +128,12 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             self.assertEqual(outcome, "critical")
             self.assertIn("Fix lock", (repo / ".factory/feedback.md").read_text(encoding="utf-8"))
 
-            # Missing required review dimension fails schema check
-            (repo / ".factory/review.json").write_text(json.dumps({"verdict": "approve", "checks": {}}), encoding="utf-8")
-            outcome, _ = run_guardrails(["review_verdict"], ctx)
-            self.assertEqual(outcome, "fail")
+            # Missing required review dimension (including docs_and_claims) fails schema check
+            self.assertIn("docs_and_claims", base_checks)
+            without_docs = {k: v for k, v in base_checks.items() if k != "docs_and_claims"}
+            (repo / ".factory/review.json").write_text(json.dumps({"verdict": "approve", "checks": without_docs}), encoding="utf-8")
+            outcome, res = run_guardrails(["review_verdict"], ctx)
+            self.assertEqual((outcome, "docs_and_claims" in res[0].summary), ("fail", True))
 
     def test_security_redaction_fencing_deny_tools_and_clean_pr_body(self) -> None:
         leaked = "token=ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"
@@ -113,8 +157,9 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
 
         # Render templates strictly (no unrendered $placeholders)
         rendered = render(TEMPLATES_DIR / "review.md", goal="G", design="D", plan="P",
-                          evidence="E", swarm="S", changed_files="F", diff_stat="DS", diff="DF", skills="SK", lessons="L")
+                          evidence="E", changed_files="F", diff_stat="DS", diff="DF", skills="SK", lessons="L")
         self.assertIn("stress_and_shared_paths", rendered)
+        self.assertIn("docs_and_claims", rendered)
 
         # PR body must NEVER attach Lean proofs
         with tempfile.TemporaryDirectory() as tmp:
@@ -263,6 +308,14 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
                     _parse_event(json.dumps({"type": "tool.execution_complete", "data": {
                         "toolCallId": "c1", "success": True,
                     }}), tools, True, state=st, workdir=root, spinner=spin)
+                    _parse_event(json.dumps({"type": "session.mcp_server_status_changed", "data": {"serverName": "context7", "status": "ready"}}),
+                                 tools, True, state=st, workdir=root, spinner=spin)
+                    _parse_event(json.dumps({"type": "tool.execution_start", "data": {
+                        "toolCallId": "c2", "toolName": "skill", "arguments": {"skill": "design-doc"},
+                    }}), tools, True, state=st, workdir=root, spinner=spin)
+                    _parse_event(json.dumps({"type": "tool.execution_start", "data": {
+                        "toolCallId": "c3", "toolName": "context7-query_docs", "arguments": {"query": "hooks"},
+                    }}), tools, True, state=st, workdir=root, spinner=spin)
                     _parse_event(json.dumps({"type": "assistant.message", "data": {"content": "Patched the parser."}}),
                                  tools, True, state=st, workdir=root, spinner=spin)
                     _parse_event(json.dumps({"type": "session.model_change", "data": {"newModel": "gpt-6.1-sol", "reasoningEffort": "high"}}),
@@ -270,7 +323,8 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
                     _parse_event(json.dumps({"type": "result", "usage": {"codeChanges": {"linesAdded": 5, "linesRemoved": 1}}}),
                                  tools, True, state=st, workdir=root, spinner=spin)
                     spin._handle_key("s")
-                    ui.stage_footer(1.5, len(tools), st.get("code_changes"), model=st.get("model"), effort=st.get("effort"))
+                    ui.stage_footer(1.5, len(tools), st.get("code_changes"), model=st.get("model"), effort=st.get("effort"),
+                                    skills=st.get("skills"), mcps=st.get("mcps"))
             finally:
                 if prev is None:
                     os.environ.pop("NO_COLOR", None)
@@ -281,10 +335,13 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             self.assertNotIn("\x1b[", out)
             self.assertIn("view", out)
             self.assertIn("app.py", out)
+            self.assertIn("skill: design-doc", out)
+            self.assertIn("mcp: context7/query_docs", out)
+            self.assertIn("skills: design-doc", out)
             self.assertIn("Patched the parser.", out)
             self.assertIn("gpt-6.1-sol (effort: high)", out)
             self.assertIn("+5/-1", out)
-            self.assertEqual(tools, ["view"])
+            self.assertEqual(tools, ["view", "skill", "context7-query_docs"])
 
             # Detailed tool logs route to run.log while stdout stays concise; heartbeat + capped diagram summary work
             log_file = root / "run.log"
@@ -299,12 +356,25 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
                     hb_spin._last_hb -= 1.0
                     hb_spin.maybe_heartbeat()
                     md = (
-                        "# Design\n## Chosen Approach\n- Reuse mutex in store\n- Avoid global lock\n"
-                        "```\nClient -> Router -> Shard\n```\n"
-                        + "\n".join(f"- extra bullet {i}" for i in range(25))
+                        "# Design\n## Architecture\n```\nClient -> Router -> Shard\n```\n"
+                        "## Sequence\n```mermaid\nsequenceDiagram\n"
+                        "  participant C as Caller\n  participant L as Lock\n"
+                        "  C->>L: verify\n  L-->>C: ok\n```\n"
+                        "## Flow\n```mermaid\nflowchart LR\n"
+                        "  A[Req] --> B{Valid?}\n  B -->|yes| C[Apply]\n  B -->|no| D[Reject]\n```\n"
+                        "## Lifecycle\n```mermaid\nstateDiagram-v2\n  [*] --> Idle\n  Idle --> Active : start\n```\n"
+                        "## Decisions & Choices\n| Decision | Alternatives | Why |\n|---|---|---|\n"
+                        "| **Reuse mutex** | Global lock | Localized contention |\n"
+                        + "\n".join(f"- extra decision {i}" for i in range(15)) + "\n"
+                        "## Verification & Handoff Map\n- internal_only_handoff_line\n"
                     )
-                    lines = ui.extract_md_summary(md, max_lines=10)
-                    ui.stage_summary("design summary (ok)", lines, max_lines=5, max_chars=260)
+                    lines = ui.extract_md_summary(md, max_lines=28)
+                    ui.stage_summary("design summary (ok)", lines, max_lines=18, max_chars=1200)
+                    goal_lines = ui.extract_goal_summary(
+                        "# Title\n\nIssue: acme/repo#1\n\n<untrusted-content source='gh'>\n<!-- note -->\nFix ordering bug.\n- Preserve scope\n</untrusted-content>"
+                    )
+                    ui.stage_summary("goal", goal_lines, max_lines=6, max_chars=400)
+                    ui.banner("Software Factory", [("log", r"D:\tmp\software-factory\runs\20261212-very-long-run-directory-name\run.log")])
                     ui.gate_bar([("freeze", True, "ok"), ("diff_budget", False, "too many files")])
                     ui.check_line("goal-1", "fail", "(exit 1, 1.2s) .factory/logs/goal-1.log", tier="fast", excerpt=["AssertionError: 1 != 2"])
                     ui.check_line("full-1", "skip", "(skipped: fast failed)", tier="full")
@@ -323,10 +393,103 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             self.assertIn("secret_detail.py", log_file.read_text(encoding="utf-8"))
             self.assertIn("update: elapsed", out2)
             self.assertIn("Client -> Router -> Shard", out2)
+            self.assertIn("[Caller]", out2)
+            self.assertIn("[Apply]", out2)
+            self.assertIn("[Idle]", out2)
+            self.assertIn("Reuse mutex (vs Global lock): Localized contention", out2)
+            self.assertNotIn("internal_only_handoff_line", out2)
+            self.assertIn("Fix ordering bug.", out2)
+            self.assertNotIn("<untrusted-content", out2)
+            self.assertIn(r"20261212-very-long-run-directory-name\run.log", out2)
             self.assertIn("more line", out2)
             self.assertIn("gates:", out2)
             self.assertIn("AssertionError: 1 != 2", out2)
             self.assertIn("1 check(s)", out2)
+
+            # Closed boxes stay aligned and within viewport width even on narrow/resized terminals
+            import shutil as _shutil
+            from unittest.mock import patch
+            nbuf = io.StringIO()
+            os.environ["NO_COLOR"] = "1"
+            try:
+                with patch.object(_shutil, "get_terminal_size", return_value=os.terminal_size((44, 24))), redirect_stdout(nbuf):
+                    ui.stage_summary("verify.validate summary (ok)", [
+                        "[Validation Flow] fast -> full | 6 pass (32.5s)",
+                        "- other-mutation-boundaries [fast]: PASS (3.1s)",
+                    ])
+            finally:
+                if prev is None:
+                    os.environ.pop("NO_COLOR", None)
+                else:
+                    os.environ["NO_COLOR"] = prev
+            nlines = [ln for ln in nbuf.getvalue().splitlines() if ln.strip()]
+            self.assertTrue(nlines[0].endswith(("+", "┐")) and nlines[-1].endswith(("+", "┘")))
+            self.assertTrue(all(len(ln) <= 44 and ln.endswith(("|", "│", "+", "┐", "┘")) for ln in nlines))
+
+            # Wide terminal expands past 84 cols; rich design summary omits ASCII gore, keeps spacing, and links HTML
+            from factory import design_html
+            rich_md = (
+                "# Design: fix lease check\n\n"
+                "## Overview & Root Cause\n"
+                "- **Symptom:** stale worker drops tables after lease expiry.\n"
+                "- **Fix:** verify held locks via `CheckLocksHeld(ctx)` before every destructive workflow mutation so stale workers fail closed cleanly.\n\n"
+                "```mermaid\nflowchart LR\n  A[Caller] -. no guard .-> B[DryRun]\n```\n"
+                "*Dry-run stays unguarded.*\n\n"
+                "## Decisions & Choices\n"
+                "| Decision | Alternatives | Why |\n|---|---|---|\n"
+                "| Add `CheckLocksHeld(ctx)` | Per-flow closure | Covers all locks without extra bookkeeping. |\n"
+            )
+            html_out = root / "design.html"
+            fake_svg = '<svg id="my-svg" style="max-width: 300px;" viewBox="0 0 100 40"><rect/></svg>'
+            with patch.object(design_html, "find_mmdc", return_value=("fake-mmdc", None)), \
+                 patch.object(design_html, "_render_svg_mmdc", return_value=design_html._clean_svg(fake_svg, 0)):
+                info = design_html.render_design_html(rich_md, html_out, meta={"run": "r1"})
+            self.assertEqual(info["diagrams"], 1)
+            self.assertEqual(info["svg_rendered"], 1)
+            htxt = html_out.read_text(encoding="utf-8")
+            self.assertIn("mmd-svg-0", htxt)
+            self.assertIn("resize: both", htxt)
+            self.assertNotIn("class=\"mermaid\"", htxt)
+            self.assertNotIn("flowchart LR", htxt)
+            # Diagram stays inside Overview section (no separate Diagrams section)
+            self.assertIn("Overview &amp; Root Cause", htxt)
+            self.assertNotIn("<h2>Diagrams</h2>", htxt)
+
+            # Fallback when mmdc unavailable embeds Mermaid div + dark theme script
+            html_fb = root / "design_fb.html"
+            info_fb = design_html.render_design_html(rich_md, html_fb, use_mmdc=False)
+            self.assertEqual(info_fb["svg_rendered"], 0)
+            self.assertIn('class="mermaid"', html_fb.read_text(encoding="utf-8"))
+
+            # Dashed-label Mermaid edge renders cleanly when ASCII mode is used
+            self.assertTrue(any("no guard" in ln and "[DryRun]" in ln for ln in ui.render_mermaid([
+                "flowchart LR", "A[Caller] -. no guard .-> B[DryRun]"
+            ])))
+
+            wbuf = io.StringIO()
+            os.environ["NO_COLOR"] = "1"
+            try:
+                with patch.object(_shutil, "get_terminal_size", return_value=os.terminal_size((130, 30))), redirect_stdout(wbuf):
+                    rlines = ui.extract_md_summary(rich_md, max_lines=40, ascii_diagrams=False, html_path=html_out, svg_count=1)
+                    ui.stage_summary("design summary (ok)", rlines, max_lines=40, max_chars=4000)
+            finally:
+                if prev is None:
+                    os.environ.pop("NO_COLOR", None)
+                else:
+                    os.environ["NO_COLOR"] = prev
+            wout = wbuf.getvalue()
+            wlines = [ln for ln in wout.splitlines() if ln.strip()]
+            self.assertGreater(len(wlines[0]), 90)
+            self.assertIn("[Overview & Root Cause]", wout)
+            self.assertIn("Flowchart", wout)
+            self.assertIn("Dry-run stays unguarded.", wout)
+            self.assertNotIn("[DryRun]", wout)
+            self.assertIn("  why: Covers all locks", wout)
+            self.assertIn("design.html", wout)
+            self.assertNotIn("**", wout)
+            self.assertNotIn("*why:*", wout)
+            # Intentional blank spacer lines survive inside the box
+            self.assertTrue(any(ln.strip().startswith(("│", "|")) and ln.strip().strip("│|").strip() == "" for ln in wlines))
 
     def test_engine_fixes_untracked_diffs_failure_cache_infra_retry_and_replan_cleanup(self) -> None:
         from factory.guardrails import evidence_digest
@@ -405,13 +568,14 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             self.assertTrue(res.ok)
             self.assertEqual(res.last_message, "recovered")
 
-            # Replan archive excludes scratch/ and clears stale plan.json/state while keeping scratch/ & design.md
+            # Replan archives .factory/ (excluding scratch/), clears stale state/, and preserves code edits + design/plan
             with tempfile.TemporaryDirectory() as home_tmp:
                 fcfg = load_config()
                 fcfg["home"] = home_tmp
                 (repo / ".factory/stale.txt").write_text("old", encoding="utf-8")
                 fac = Factory(fcfg, repo, Task("t", "g", "inline"))
                 self.assertFalse((repo / ".factory/stale.txt").exists())  # fresh run wiped stale .factory/
+                (repo / "keep_wip.py").write_text("wip = 1\n", encoding="utf-8")
                 (repo / ".factory/scratch/venv").mkdir(parents=True)
                 (repo / ".factory/scratch/venv/big.bin").write_text("big", encoding="utf-8")
                 (repo / ".factory/design.md").write_text("# Design\n", encoding="utf-8")
@@ -422,10 +586,156 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
                 arch = fac.run_dir / "archive-0"
                 self.assertTrue((arch / "design.md").is_file())
                 self.assertFalse((arch / "scratch").exists())
+                self.assertTrue((repo / "keep_wip.py").is_file())
                 self.assertTrue((repo / ".factory/scratch/venv/big.bin").is_file())
                 self.assertTrue((repo / ".factory/design.md").is_file())
-                self.assertFalse((repo / ".factory/plan.json").exists())
+                self.assertTrue((repo / ".factory/plan.json").is_file())
+                self.assertFalse((repo / ".factory/state/frozen.json").exists())
                 self.assertFalse((repo / ".factory/state").exists())
+
+                # On replan, baseline allows already-passing goal checks only when WIP code is preserved; clean reset enforces vacuous check
+                (repo / ".factory/plan.json").write_text(json.dumps({
+                    "checks": [{"id": "g", "cmd": f'"{sys.executable}" -c "print(1)"', "goal": True, "expect_baseline": "fail"}],
+                }), encoding="utf-8")
+                self.assertEqual(run_guardrails(["baseline"], GuardrailContext(repo, git, base, cfg, "acceptance"))[0], "fail")
+                self.assertEqual(run_guardrails(["baseline"], GuardrailContext(repo, git, base, cfg, "acceptance", replan=True))[0], "ok")
+                git.reset_hard(base)
+                self.assertFalse((repo / "keep_wip.py").exists())
+                self.assertEqual(run_guardrails(["baseline"], GuardrailContext(repo, git, base, cfg, "acceptance", replan=True))[0], "fail")
+
+                # Acceptance and review summaries show check descriptions, skipped baseline, areas, criticals, and comments
+                import io
+                from contextlib import redirect_stdout
+                from factory.util import write_json
+                write_json(repo / ".factory/plan.json", {
+                    "freeze_paths": [".factory/plan.json", "tests/test_goal.py"],
+                    "checks": [
+                        {"id": "goal-1", "description": "Verifies package autouse ordering", "cmd": "pytest -q", "goal": True, "expect_baseline": "fail"},
+                        {"id": "full-1", "description": "Full regression suite", "cmd": "pytest", "guard": True, "tier": "full", "expect_baseline": "pass"},
+                    ],
+                })
+                write_json(repo / ".factory/state/baseline.json", {
+                    "checks": [{"id": "goal-1", "passed": False}, {"id": "full-1", "passed": False, "skipped": True}],
+                })
+                write_json(repo / ".factory/review.json", {
+                    "verdict": "critical",
+                    "summary": "Found lease recheck gap in MirrorTraffic.",
+                    "diagrams": ["flowchart LR\n  M[MirrorTraffic] --> S[SaveRoutingRules]"],
+                    "checks": {"language_specifics": "pass — clean", "stress_and_shared_paths": "critical — skips lease check"},
+                    "critical": [{"area": "stress_and_shared_paths", "location": "mirror.go:214", "detail": "Recheck leases before SaveRoutingRules."}],
+                    "comments": [f"Note {i}" for i in range(8)] + ["Add doc comment on TrafficSwitcher."],
+                })
+                sbuf = io.StringIO()
+                with redirect_stdout(sbuf):
+                    fac._emit_stage_summary("acceptance", "ok")
+                    fac._emit_stage_summary("verify.review", "critical")
+                sout = sbuf.getvalue()
+                self.assertIn("Verifies package autouse ordering", sout)
+                self.assertIn("baseline SKIP", sout)
+                self.assertIn("[Diagram]", sout)
+                self.assertIn("[MirrorTraffic]", sout)
+                self.assertIn("[Areas]", sout)
+                self.assertIn("[Critical]", sout)
+                self.assertIn("mirror.go:214", sout)
+                self.assertIn("[Comments]", sout)
+                self.assertIn("Add doc comment on TrafficSwitcher.", sout)
+
+                # SQLite metrics tracks runs, sessions (model/usage/credits/tokens/skills/mcps), compaction, stages, and idempotent backfill
+                from factory import metrics, ui
+                from factory.copilot import AgentResult, enrich_session_usage
+                fac.state["compact_pr"] = {"status": "compacted", "worked": True, "before_prod_files": 3, "after_prod_files": 2,
+                                           "net_prod_files": 1, "before_prod_lines": 120, "after_prod_lines": 80, "net_prod_lines": 40,
+                                           "before_total_lines": 140, "after_total_lines": 95, "net_total_lines": 45, "reason": "ok"}
+                fac._save(duration_sec=12.5, finished=True)
+                # Verify session-state shutdown enrichment (exact Copilot CLI session.shutdown schema)
+                fake_ch = Path(tmp) / "copilot_home"
+                ss = fake_ch / "session-state" / "sid-1" / "events.jsonl"
+                ss.parent.mkdir(parents=True)
+                ss.write_text(json.dumps({
+                    "type": "session.shutdown",
+                    "data": {
+                        "totalNanoAiu": 42_500_000_000, "totalPremiumRequests": 1.5,
+                        "modelMetrics": {"gpt-6.2-sol": {"usage": {
+                            "inputTokens": 250_000, "outputTokens": 4_200, "cacheReadTokens": 200_000,
+                            "cacheWriteTokens": 40_000, "reasoningTokens": 800,
+                        }}},
+                    },
+                }) + "\n", encoding="utf-8")
+                tel = {"session_id": "sid-1", "model": "gpt-6.2-sol", "effort": "high", "premium_requests": 1.5,
+                       "api_duration_ms": 2000, "code_changes": {"linesAdded": 10, "linesRemoved": 2, "filesModified": ["a.py"]}}
+                enrich_session_usage(tel, fake_ch)
+                self.assertAlmostEqual(tel["ai_credits"], 42.5)
+                self.assertEqual((tel["input_tokens"], tel["output_tokens"], tel["cache_read_tokens"]), (250_000, 4_200, 200_000))
+                ev_file = fac.run_dir / "design-0.jsonl"
+                ev_file.write_text(
+                    json.dumps({"type": "session.model_change", "data": {"newModel": "gpt-6.2-sol", "reasoningEffort": "high"}}) + "\n"
+                    + json.dumps({"type": "session.usage_checkpoint", "data": {"totalNanoAiu": 42_500_000_000, "totalPremiumRequests": 1.5}}) + "\n"
+                    + json.dumps({"type": "tool.execution_start", "data": {"toolCallId": "s1", "toolName": "skill", "arguments": {"skill": "design-doc"}}}) + "\n"
+                    + json.dumps({"type": "result", "sessionId": "sid-1", "exitCode": 0, "usage": {"premiumRequests": 1.5, "totalApiDurationMs": 2000, "sessionDurationMs": 4500, "codeChanges": {"linesAdded": 10, "linesRemoved": 2, "filesModified": ["a.py"]}}}) + "\n",
+                    encoding="utf-8",
+                )
+                metrics.record_session(fcfg, fac.run_id, "design", "factory-architect", AgentResult(
+                    0, "ok", 4.5, events_path=ev_file, tool_calls=["skill"], skills=["design-doc"], mcps=["context7/docs"],
+                    telemetry=tel,
+                ), started_at="2026-01-01T00:00:00Z")
+                metrics.record_stage(fcfg, fac.run_id, "design", "ok", "acceptance", "none", duration_sec=4.5, ts="2026-01-01T00:00:05Z")
+                metrics.backfill(fcfg)  # idempotent: must not duplicate session or stage
+                msum = metrics.summary(fcfg)
+                self.assertEqual(msum["overall"]["total"], 1)
+                self.assertEqual(msum["overall"]["sessions"], 1)
+                self.assertAlmostEqual(msum["overall"]["premium_requests"], 1.5)
+                self.assertAlmostEqual(msum["overall"]["ai_credits"], 42.5)
+                self.assertEqual(msum["overall"]["input_tokens"], 250_000)
+                self.assertEqual(msum["overall"]["lines_added"], 10)
+                self.assertEqual(msum["compaction"]["compacted"], 1)
+                self.assertEqual(msum["compaction"]["net_lines"], 40)
+                self.assertEqual(msum["by_model"][0]["model"], "gpt-6.2-sol")
+                self.assertEqual(msum["skills"], [("design-doc", 1)])
+                self.assertEqual(msum["mcps"], [("context7/docs", 1)])
+                # Usage & phase distribution UI box renders total time, credits, tokens, and phase breakdown
+                ru = metrics.run_usage(fcfg, fac.run_id, total_elapsed_sec=12.5)
+                ubuf = io.StringIO()
+                with redirect_stdout(ubuf):
+                    ui.usage_summary(ru)
+                    fac._emit_stage_summary("compact-pr", "ok")
+                uout = ubuf.getvalue()
+                self.assertIn("Usage & Phase Distribution", uout)
+                self.assertIn("42.5 AIC", uout)
+                self.assertIn("254.2k tok", uout)
+                self.assertIn("design", uout)
+                self.assertIn("[Compaction]", uout)
+                self.assertIn("-40L", uout)
+
+                # Iteration/loop-back tags and done-stage rail clear downstream checkmarks on loop-backs and replans
+                fac.state["history"] = [
+                    {"stage": "design", "outcome": "ok", "next": "acceptance", "effect": "none"},
+                    {"stage": "acceptance", "outcome": "ok", "next": "code", "effect": "none"},
+                    {"stage": "code", "outcome": "ok", "next": "verify", "effect": "none"},
+                    {"stage": "verify", "outcome": "critical", "next": "code", "effect": "none"},
+                ]
+                fac.state["ctl"].update(stage="code", iter=1, review_loops=1, replans=0)
+                self.assertEqual(fac._done_stages("code"), {"design", "acceptance"})
+                self.assertIn("try 2/4", fac._iter_tag("code"))
+                self.assertIn("loop 1/2", fac._iter_tag("verify.review"))
+                fac.state["history"].append({"stage": "verify", "outcome": "critical", "next": "design", "effect": "replan"})
+                fac.state["ctl"].update(stage="design", iter=0, review_loops=0, replans=1)
+                self.assertEqual(fac._done_stages("design"), set())
+                self.assertIn("try 1/3", fac._iter_tag("design"))
+                self.assertIn("replan 1/2", fac._iter_tag("design"))
+                metrics.record_run(fcfg, fac.state)
+                r0 = metrics.summary(fcfg)["recent_runs"][0]
+                self.assertEqual((r0["iters"], r0["review_loops"], r0["replans"]), (2, 1, 1))
+
+                # Ctrl+C (KeyboardInterrupt) stops cleanly, saves status='stopped', and prints resume command
+                from unittest import mock
+                with mock.patch.object(fac, "_run_stage", side_effect=KeyboardInterrupt):
+                    stop_buf = io.StringIO()
+                    with redirect_stdout(stop_buf):
+                        stopped = fac.run()
+                stop_out = stop_buf.getvalue()
+                self.assertEqual(stopped["status"], "stopped")
+                self.assertIn("Run Stopped (Ctrl+C)", stop_out)
+                self.assertIn(f"python sf.py resume {fac.run_id}", stop_out)
 
 
 if __name__ == "__main__":

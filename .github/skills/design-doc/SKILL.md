@@ -141,4 +141,5 @@ proof about the model to the real code, and the differential/property tests chec
 - On re-plan: keep ids stable for unchanged items, add new ids for new ones, and say in design.md what changed and why.
 - Filling a gap in the task with your own preference: list it in `open_choices` with the code evidence, or it will be
   read as what the task asked for.
+- Stating how existing code, libraries, locks/leases, timeouts, retries, or backends behave from memory: always read the implementing file first and cite `file:symbol` (or `file:line`) in design.md; mark unverified claims explicitly or omit them.
 - Ids, "Lean", "axiom", "theorem" in design.md: they belong in design.json; reviewers read design.md as a normal doc.

@@ -7,13 +7,14 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import ui
+from . import metrics, ui
 from .config import FACTORY_ROOT, factory_home, load_config, seed_skills_dir
 from .copilot import resolve_copilot
+from .design_html import render_design_html
 from .guardrails import GuardrailContext, run_guardrails
 from .orchestrator import resume_run, start_run
 from .skills import discover_skills, validate_all
-from .util import read_json
+from .util import read_json, read_text
 from .vcs import Git
 
 
@@ -33,21 +34,29 @@ def _build_overrides(args: argparse.Namespace) -> dict:
     return ov
 
 
+def _finish_run(state: dict, *, as_json: bool = False) -> int:
+    if state.get("status") == "stopped":
+        return 130
+    if as_json:
+        out = {"run_id": state["run_id"], "status": state["status"],
+               "verified": state["ctl"]["verified"], "pr": state.get("pr")}
+        if state.get("elapsed_sec") is not None:
+            out["elapsed_sec"] = state["elapsed_sec"]
+        if state.get("usage"):
+            out["usage"] = state["usage"]
+        print(json.dumps(out, indent=2))
+    return 0 if state["ctl"]["verified"] else 1
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve() if args.repo else None
     cfg = load_config(repo if repo and not args.target.startswith("http") else None, _build_overrides(args))
-    state = start_run(args.target, cfg, repo_dir=repo, no_push=args.no_push, no_watch=args.no_watch)
-    print(json.dumps({"run_id": state["run_id"], "status": state["status"],
-                      "verified": state["ctl"]["verified"], "pr": state.get("pr")}, indent=2))
-    return 0 if state["ctl"]["verified"] else 1
+    return _finish_run(start_run(args.target, cfg, repo_dir=repo, no_push=args.no_push, no_watch=args.no_watch), as_json=args.json)
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
     cfg = load_config(overrides=_build_overrides(args))
-    state = resume_run(args.run_id, cfg, no_push=args.no_push, no_watch=args.no_watch)
-    print(json.dumps({"run_id": state["run_id"], "status": state["status"],
-                      "verified": state["ctl"]["verified"], "pr": state.get("pr")}, indent=2))
-    return 0 if state["ctl"]["verified"] else 1
+    return _finish_run(resume_run(args.run_id, cfg, no_push=args.no_push, no_watch=args.no_watch), as_json=args.json)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -116,9 +125,93 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     return 0 if all(v != "MISSING" for k, v in checks.items() if "optional" not in k) else 1
 
 
+def cmd_stats(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if args.backfill:
+        nr, ns = metrics.backfill(cfg)
+        print(f"Backfilled {nr} run(s) and {ns} session(s) into {metrics.db_path(cfg)}")
+    d = metrics.summary(cfg, limit=args.limit)
+    if args.json:
+        print(json.dumps(d, indent=2)); return 0
+    ov, sep = d["overall"], ui.glyph("·", "|")
+    pct = f"{(100 * ov['verified'] / ov['total']):.0f}%" if ov["total"] else "0%"
+    u_ov = ui.fmt_usage_line(ov)
+    lines = [
+        f"[Overall] {ov['total']} run(s) ({ov['verified']} verified / {pct}, {ov['failed']} failed, {ov['running']} running)",
+        f"- {ov['sessions']} session(s)" + (f" {sep} {u_ov}" if u_ov else "")
+        + f" {sep} {ov['tool_calls']} tools {sep} agent time {ui.fmt_dur(ov['total_agent_sec'])} {sep} +{ov['lines_added']}/-{ov['lines_removed']}",
+    ]
+    cp = d.get("compaction") or {}
+    if cp.get("total"):
+        att = int(cp["compacted"]) + int(cp["unchanged"]) + int(cp["rolled_back"])
+        cpct = f" (-{round(100 * cp['net_lines'] / cp['before_lines'])}%)" if cp.get("before_lines") and cp.get("net_lines") else ""
+        bits = [f"{cp['compacted']}/{att} compacted" if att else f"0/{cp['total']} compacted"]
+        for k, lbl in (("unchanged", "unchanged"), ("rolled_back", "rolled back"), ("skipped", "skipped")):
+            if cp.get(k):
+                bits.append(f"{cp[k]} {lbl}")
+        lines.append(f"[Compaction] {', '.join(bits)} {sep} net -{cp['net_lines']} prod lines{cpct}")
+    if d["by_model"]:
+        lines += ["[Models]"] + [
+            f"- {m['model']}: {m['sessions']} session(s), avg {ui.fmt_dur(m['avg_sec'] or 0)}"
+            + (f", {m['ai_credits']} AIC" if m.get("ai_credits") else "")
+            + f", {m['premium_requests']} req" for m in d["by_model"][:5]
+        ]
+    if d.get("by_phase"):
+        lines += ["[Phase Usage]"] + [
+            f"- {p['phase']}: {p['sessions']}x, {ui.fmt_dur(p['duration_sec'])}"
+            + (f", {p['ai_credits']:.1f} AIC ({p['credits_pct']:.0f}%)" if p.get("ai_credits") else f", {p['premium_requests']:g} req")
+            + (f", {ui.fmt_tokens(p['total_tokens'])} tok ({p['tokens_pct']:.0f}%)" if p.get("total_tokens") else "")
+            for p in d["by_phase"]
+        ]
+    if d["by_stage"]:
+        lines += ["[Stages]"] + [f"- {s['stage']}: {s['ok']}/{s['runs']} ok" + (f", avg {ui.fmt_dur(s['avg_sec'])}" if s["avg_sec"] is not None else "") for s in d["by_stage"][:6]]
+    for label, key in (("[Skills]", "skills"), ("[MCPs]", "mcps")):
+        if d[key]:
+            lines.append(f"{label} {', '.join(f'{k} ({v})' for k, v in d[key][:8])}")
+    if d["recent_runs"]:
+        lines += ["[Recent Runs]"] + [
+            f"- {r['run_id']} [{r['status']}{'/verified' if r['verified'] else ''}] {r['source'] or ''} ({r['sessions']} sess"
+            + (f", {r['ai_credits']:.1f} AIC" if r.get("ai_credits") else f", {r['premium_requests']} req")
+            + (f", compact -{r['compact_net_lines']}L" if r.get("compact_status") == "compacted" and r.get("compact_net_lines") else
+               (f", compact {r['compact_status']}" if r.get("compact_status") in ("rolled_back", "unchanged") else ""))
+            + (f", {ui.fmt_dur(r['duration_sec'])}" if r["duration_sec"] else "") + ")" for r in d["recent_runs"]
+        ]
+    ui.stage_summary(f"Factory Metrics ({d['db_path']})", lines, max_lines=50, max_chars=6000)
+    return 0
+
+
 def cmd_config(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.repo).resolve() if args.repo else None)
     print(json.dumps(cfg, indent=2))
+    return 0
+
+
+def cmd_design(args: argparse.Namespace) -> int:
+    import webbrowser
+    cfg = load_config()
+    runs_dir = factory_home(cfg) / "runs"
+    meta: dict[str, str] = {}
+    if args.target and Path(args.target).is_file():
+        md_path = Path(args.target).resolve()
+        out_path = md_path.with_suffix(".html")
+    else:
+        run_dir = (runs_dir / args.target) if args.target else next(iter(sorted(runs_dir.glob("*"), reverse=True)), None)
+        if not run_dir or not (st := read_json(run_dir / "state.json")):
+            print(f"Run not found: {args.target or '(no runs)'}", file=sys.stderr)
+            return 1
+        meta["run"] = st.get("run_id", run_dir.name)
+        repo_md = Path(st["repo_dir"]) / ".factory/design.md" if st.get("repo_dir") else None
+        md_path = repo_md if (repo_md and repo_md.is_file()) else next(iter(sorted(run_dir.glob("archive-*/design.md"), reverse=True)), None)
+        out_path = run_dir / "design.html"
+    if not md_path or not md_path.is_file():
+        print("No design.md found for target.", file=sys.stderr)
+        return 1
+    md, ucfg = read_text(md_path, "") or "", cfg["ui"]
+    info = render_design_html(md, out_path, mmdc_path=ucfg["mmdc"], meta=meta)
+    lines = ui.extract_md_summary(md, ascii_diagrams=False, html_path=info["path"], svg_count=int(info["svg_rendered"]))
+    ui.stage_summary("design summary", lines, max_lines=int(ucfg["design_summary_max_lines"]), max_chars=int(ucfg["design_summary_max_chars"]))
+    if args.open:
+        webbrowser.open(info["path"].resolve().as_uri())
     return 0
 
 
@@ -129,11 +222,12 @@ def main(argv: list[str] | None = None) -> int:
     def add_run_flags(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--model", help="Override Copilot model")
         sp.add_argument("--session-timeout", type=float, help="Session wall-clock timebound (minutes)")
-        sp.add_argument("--max-review-loops", type=int, help="Max critical review/swarm loops back to code")
+        sp.add_argument("--max-review-loops", type=int, help="Max critical review loops back to code")
         sp.add_argument("--skip", action="append", default=[], help="Disable a stage (repeatable)")
         sp.add_argument("--enable-lean", action="store_true", help="Opt into lean_check guardrail")
         sp.add_argument("--no-push", action="store_true", help="Do not push or open PR")
         sp.add_argument("--no-watch", action="store_true", help="Do not watch PR for follow-up feedback")
+        sp.add_argument("--json", action="store_true", help="Also print machine-readable JSON summary at the end")
 
     r = sub.add_parser("run", help="Run the factory on an issue URL/ref, file, or prompt")
     r.add_argument("target", help="GitHub issue URL/ref, task file path, or inline task")
@@ -149,6 +243,12 @@ def main(argv: list[str] | None = None) -> int:
     st = sub.add_parser("status", help="List runs or inspect one run")
     st.add_argument("run_id", nargs="?")
     st.set_defaults(func=cmd_status)
+
+    mt = sub.add_parser("stats", help="Show aggregate metrics and sessions from SQLite")
+    mt.add_argument("--limit", type=int, default=10, help="Number of recent runs to show")
+    mt.add_argument("--json", action="store_true", help="Print JSON output")
+    mt.add_argument("--backfill", action="store_true", help="Import existing run folders into metrics.db first")
+    mt.set_defaults(func=cmd_stats)
 
     chk = sub.add_parser("check", help="Run guardrails directly on a repo")
     chk.add_argument("--repo", help="Repository directory")
@@ -167,5 +267,14 @@ def main(argv: list[str] | None = None) -> int:
     cf.add_argument("--repo", help="Include repo .factory.json")
     cf.set_defaults(func=cmd_config)
 
+    ds = sub.add_parser("design", help="Render a run's design.md to dark-mode HTML with Mermaid SVGs and print summary")
+    ds.add_argument("target", nargs="?", help="Run ID, path to design.md, or omit for latest run")
+    ds.add_argument("--open", action="store_true", help="Open rendered design.html in the default browser")
+    ds.set_defaults(func=cmd_design)
+
     args = p.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
