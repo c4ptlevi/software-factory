@@ -13,6 +13,16 @@ model and the world matches the assumptions.
 - A plan-check says an assumption/decision/requirement has no evidence, or a baseline check is "vacuous" (passes
   before the change) or "broken" (a guard fails before the change).
 
+## Goal checks first
+
+The design is one reading of the task; a plan that only checks the design inherits its misreadings. Before reading
+the design, turn each behaviour the task itself states (its example and expected output, the error that must go away,
+the values it names) into a check with a `goal` field quoting the task, e.g.
+`{"id": "E0", "kind": "usage", "goal": "\"decode([5]) should raise ValueError\"", "expect_baseline": "fail", ...}`.
+For a feature/fix/perf at least one goal check must fail at baseline. Assert only what the task fixes; behaviour the
+task leaves open is the design's choice (`open_choices`) and gets ordinary checks. A design that contradicts the task
+is a design defect, not something to test around.
+
 ## Pick the kind per claim
 
 | Claim in design.json | Strongest practical evidence |
@@ -25,6 +35,7 @@ model and the world matches the assumptions.
 | HTTP/gRPC contract | **api** check against a `service` with a readiness probe |
 | UI behaviour | **browser** (Playwright) against a `service`; install browsers in `setup` (`sandbox_only`) |
 | "nothing else broke" | **regression**: the existing suite, `expect_baseline: "pass"` |
+| "meets the repo's standards" | **static**: the repo's own CI lint/format/type checks on the changed files, `expect_baseline: "pass"` |
 | limits/latency | **performance** with explicit thresholds and generous timeouts |
 | abuse cases | **security**: negative tests (path traversal, injection, authz) |
 

@@ -1,22 +1,33 @@
-"""Small stdlib helpers shared by the factory modules (proofkit's helpers are reused, not duplicated)."""
+"""Small stdlib helpers shared across the factory engine."""
 from __future__ import annotations
 
 import datetime as _dt
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from string import Template
 from typing import Any
 
-from . import proofkit as _pk
-from .console import LogLevel, color_enabled, style
-
 IS_WINDOWS = os.name == "nt"
-read_json, tail, kill_tree = _pk.read_json, _pk.tail, _pk.kill_tree  # one implementation, shared with the proof kit
+REDACTED = "[REDACTED]"
+_START = r"(?:(?<=\\[nrt])|\b)"
+_CRED_NAME = r"((?:[A-Z][A-Z0-9_]*)?(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY)[A-Z0-9_]*)"
+SECRETS = (
+    (re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-----)(?:[A-Za-z0-9+/=\s]|\\[nrt])+"), r"\1" + REDACTED),
+    (re.compile(_START + r"(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9_-]{20,}|"
+                r"AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})\b"), REDACTED),
+    (re.compile(r"(?i)" + _START + r"(authorization\s*:\s*(?:bearer|token|basic)\s+)[A-Za-z0-9._~+/=-]{12,}"),
+     r"\1" + REDACTED),
+    (re.compile(_START + _CRED_NAME + r"(\s*[=:]\s*\\?[\"'])[^\s\"'\\]{8,}"), r"\1\2" + REDACTED),
+    (re.compile(_START + _CRED_NAME + r"(\s*[=:]\s*)(?=[\w\-./+=]*\d)[\w\-./+=]{12,}"), r"\1\2" + REDACTED),
+    (re.compile(r"(://[^/\s:@\"'\\]+:)[^/\s@\"'\\]{6,}@"), r"\1" + REDACTED + "@"),
+)
 
 
 def now_iso() -> str:
@@ -28,11 +39,9 @@ def new_run_id(title: str) -> str:
     return f"{_dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{slug}"
 
 
-def log(msg: str, *, level: LogLevel = "info") -> None:
-    label = {"info": "INFO", "stage": "STAGE", "success": "OK", "warning": "WARN", "error": "FAIL"}[level]
-    text = f"[factory {_dt.datetime.now():%H:%M:%S}] [{label}] {msg}"
-    enabled = color_enabled()
-    print(re.sub(r"[^\r\n]+", lambda row: style(row[0], level, enabled=enabled), text), flush=True)
+def log(msg: str, *, level: str = "info") -> None:
+    from .ui import log_line
+    log_line(msg, level=level)
 
 
 def first_line(text: str, limit: int = 72) -> str:
@@ -45,7 +54,6 @@ def python_exe() -> str:
 
 def read_text(path: Path | str, default: str | None = None) -> str | None:
     p = Path(path)
-    # utf-8-sig drops the BOM Windows PowerShell 5.1 adds (`Set-Content -Encoding utf8`).
     return p.read_text(encoding="utf-8-sig", errors="replace") if p.exists() else default
 
 
@@ -56,6 +64,16 @@ def write_text(path: Path | str, text: str) -> Path:
     tmp.write_text(text, encoding="utf-8", newline="\n")
     os.replace(tmp, p)
     return p
+
+
+def read_json(path: Path | str, default: Any = None) -> Any:
+    text = read_text(path)
+    if text is None:
+        return default
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return default
 
 
 def write_json(path: Path | str, obj: Any) -> Path:
@@ -69,8 +87,23 @@ def append_jsonl(path: Path | str, obj: Any) -> None:
         fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
 
+def tail(text: str, limit: int = 4000) -> str:
+    return text if len(text) <= limit else f"...(truncated {len(text) - limit} chars)\n{text[-limit:]}"
+
+
+def redact(text: str) -> str:
+    for rx, repl in SECRETS:
+        text = rx.sub(repl, text)
+    return text
+
+
+def render(template_path: Path, **values: str) -> str:
+    """Strict `$placeholder` template rendering — fails rather than leak a literal `$name`."""
+    tmpl = Template(template_path.read_text(encoding="utf-8"))
+    return tmpl.substitute({k: "" if v is None else str(v) for k, v in values.items()})
+
+
 def extract_json(text: str | None) -> Any:
-    """Best-effort: a JSON object from free text (fenced block, else the outermost {...})."""
     if not text:
         return None
     blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.S)
@@ -81,6 +114,17 @@ def extract_json(text: str | None) -> Any:
         except json.JSONDecodeError:
             continue
     return None
+
+
+def kill_tree(pid: int) -> None:
+    try:
+        if IS_WINDOWS:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        else:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except Exception:
+        pass
 
 
 @dataclass
@@ -98,12 +142,12 @@ class CmdResult:
 
 def run_cmd(args: list[str] | str, cwd: Path | str | None = None, env: dict[str, str] | None = None,
             timeout: float | None = None, input_text: str | None = None) -> CmdResult:
-    """Run a command with stdout and stderr kept apart (git/gh need both); kills the tree on timeout."""
     start = time.time()
+    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS else {"start_new_session": True}
     proc = subprocess.Popen(args, cwd=str(cwd) if cwd else None, env=env, shell=isinstance(args, str),
                             stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                            errors="replace", **({} if IS_WINDOWS else {"start_new_session": True}))
+                            errors="replace", **group)
     try:
         out, err = proc.communicate(input=input_text, timeout=timeout)
         return CmdResult(proc.returncode, out or "", err or "", time.time() - start)
@@ -115,9 +159,21 @@ def run_cmd(args: list[str] | str, cwd: Path | str | None = None, env: dict[str,
 
 def merged_env(extra: dict[str, str | None] | None = None) -> dict[str, str]:
     env = dict(os.environ)
-    for k, v in (extra or {}).items():
-        if v is None:
-            env.pop(k, None)
+    for key, value in (extra or {}).items():
+        if value is None:
+            env.pop(key, None)
         else:
-            env[k] = str(v)
+            env[key] = str(value)
     return env
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, str] | None, str]:
+    m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n?(.*)$", text, re.S)
+    if not m:
+        return None, text
+    meta: dict[str, str] = {}
+    for line in m.group(1).splitlines():
+        if ":" in line and not line.startswith(" "):
+            k, v = line.split(":", 1)
+            meta[k.strip()] = v.strip().strip('"').strip("'")
+    return meta, m.group(2)

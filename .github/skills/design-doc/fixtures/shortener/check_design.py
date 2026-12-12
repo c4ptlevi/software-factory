@@ -60,8 +60,6 @@ def main():
                if r.get("priority") == "must" and r.get("id") not in satisfied]
     if not d.get("interfaces"):
         errors.append("no interfaces pinned")
-    if not str(d.get("model") or "").strip():
-        errors.append("no model sketch for the verifier")
     errors += [f"design.md uses id {i} (ids belong in design.json)" for i in ids
                if md and re.search(rf"\b{re.escape(i)}\b", md)]
     errors += [f"design.md uses formal vocabulary {w!r}" for w in ("Lean", "theorem", "axiom")

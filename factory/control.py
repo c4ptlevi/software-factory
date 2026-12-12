@@ -1,45 +1,80 @@
-"""The factory's decisions: a mirror of `step` in verification/spec/Factory.lean.
+"""The factory's decisions: exact mirror of `step` and `baselineVerdict` in verification/spec/Factory.lean.
 
-Lean proves the properties (every run terminates; at most `tries` attempts per agent stage, `max_replans` replans per
-round and `max_rounds` revisions; failures loop back to design while the budget lasts; a PR is published as verified
-exactly when validation just passed, and unverified only when the original round fails). tests/test_control.py checks
-this mirror agrees with Lean on every state of a grid. Effects name what the driver does: none | replan |
-abandon_revision | fail_run.
+Stages: design -> acceptance -> code -> verify -> publish -> watch -> done.
+`verify` converges deterministic validation, adversarial stress/swarm testing, and code review:
+- verify.fail retries code while iter + 1 < tries.code
+- verify.critical loops back to code with feedback while review_loops < max_review_loops
+- timeout leaves the loop immediately
+Effects: none | replan | abandon_revision | fail_run.
 """
 from __future__ import annotations
 
-NEXT = {"design": "verify", "verify": "code", "code": "publish"}  # the agent stages and where success leads
-OUTCOMES = ("ok", "fail", "redesign", "feedback")
+STAGES = ("design", "acceptance", "code", "verify", "publish", "watch", "done")
+OUTCOMES = ("ok", "fail", "critical", "redesign", "feedback", "timeout")
+NEXT = {"design": "acceptance", "acceptance": "code", "code": "verify", "verify": "publish"}
+BUDGET = {"verify": "code"}
+CODED = ("code", "verify")
 
 
 def start() -> dict:
-    return {"stage": "design", "iter": 0, "replans": 0, "rev": 0, "verified": False}
+    return {"stage": "design", "iter": 0, "review_loops": 0, "replans": 0, "rev": 0, "verified": False}
 
 
 def after_publish(lim: dict, s: dict) -> str:
-    return "watch" if s["rev"] < lim["max_rounds"] else "wrapup"
+    return "watch" if s["rev"] < lim["max_rounds"] else "done"
 
 
 def replan(lim: dict, s: dict) -> tuple[dict, str]:
     if s["replans"] < lim["max_replans"]:
-        return {**s, "stage": "design", "iter": 0, "replans": s["replans"] + 1, "verified": False}, "replan"
+        return {**s, "stage": "design", "iter": 0, "review_loops": 0,
+                "replans": s["replans"] + 1, "verified": False}, "replan"
     if 0 < s["rev"]:
-        return {**s, "stage": after_publish(lim, s), "iter": 0}, "abandon_revision"
-    return {**s, "stage": "publish" if s["stage"] == "code" else "wrapup", "iter": 0, "verified": False}, "fail_run"
+        return {**s, "stage": after_publish(lim, s), "iter": 0, "review_loops": 0}, "abandon_revision"
+    return {**s, "stage": "publish" if s["stage"] in CODED else "done",
+            "iter": 0, "review_loops": 0, "verified": False}, "fail_run"
+
+
+def on_timeout(s: dict) -> tuple[dict, str]:
+    if s["stage"] in ("publish", "watch", "done"):
+        return {**s, "stage": "done", "iter": 0}, "none"
+    if 0 < s["rev"]:
+        return {**s, "stage": "done", "iter": 0, "review_loops": 0}, "abandon_revision"
+    return {**s, "stage": "publish" if s["stage"] in CODED else "done",
+            "iter": 0, "review_loops": 0, "verified": False}, "fail_run"
 
 
 def step(lim: dict, s: dict, o: str) -> tuple[dict, str]:
+    if o == "timeout":
+        return on_timeout(s)
     stage = s["stage"]
     if stage in NEXT:
+        if o == "ok" and stage == "code":
+            return {**s, "stage": "verify"}, "none"
         if o == "ok":
-            return {**s, "stage": NEXT[stage], "iter": 0, "verified": s["verified"] or stage == "code"}, "none"
-        if o == "fail" and s["iter"] + 1 < lim["tries"][stage]:
-            return {**s, "iter": s["iter"] + 1}, "none"
+            return {**s, "stage": NEXT[stage], "iter": 0,
+                    "verified": True if stage == "verify" else s["verified"]}, "none"
+        if stage == "verify" and o == "critical":
+            if s["review_loops"] < lim["max_review_loops"]:
+                return {**s, "stage": "code", "iter": 0,
+                        "review_loops": s["review_loops"] + 1, "verified": False}, "none"
+            return replan(lim, s)
+        budget = BUDGET.get(stage, stage)
+        if o == "fail" and s["iter"] + 1 < lim["tries"][budget]:
+            return {**s, "stage": budget, "iter": s["iter"] + 1}, "none"
         return replan(lim, s)
     if stage == "publish":
         return {**s, "stage": after_publish(lim, s)}, "none"
     if stage == "watch":
         if o == "feedback" and s["rev"] < lim["max_rounds"]:
             return {**start(), "rev": s["rev"] + 1}, "none"
-        return {**s, "stage": "wrapup"}, "none"
-    return {**s, "stage": "done"}, "none"  # wrapup -> done; done stays done
+        return {**s, "stage": "done"}, "none"
+    return dict(s), "none"
+
+
+def baseline_verdict(expect: str, passed: bool, is_guard: bool) -> str:
+    """Exact mirror of `baselineVerdict` in verification/spec/Factory.lean."""
+    if expect == "fail":
+        return ("guard" if is_guard else "vacuous") if passed else "fails"
+    if expect == "pass":
+        return "holds" if passed else "broken"
+    return "recorded"

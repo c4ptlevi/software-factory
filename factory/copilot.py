@@ -1,431 +1,225 @@
-"""Wrapper around the GitHub Copilot CLI in non-interactive (-p) mode with JSONL output."""
+"""Thin GitHub Copilot CLI runner with deny-tools, redaction, and session timebound clamping."""
 from __future__ import annotations
 
+from contextlib import nullcontext, suppress
 import json
-import os
 import re
 import shutil
 import subprocess
-import sys
 import threading
 import time
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
 
-from .config import FACTORY_ROOT, factory_env
-from .console import Role, color_enabled, style
-from .util import IS_WINDOWS, kill_tree, log, merged_env, read_json
+from . import ui
+from .config import factory_env
+from .util import IS_WINDOWS, kill_tree, log, merged_env, redact
 
-SKILL_EVENT_TYPES = ("skill.invoked",)  # observed in session-state logs; -p json output reports the skill tool call
+_REASON_HEAD_RE = re.compile(r"\*\*([^*\n]{3,80})\*\*")
+_TRANSIENT_ERR_RE = re.compile(
+    r"network fetch failed|failed to fetch oauth|error sending request|connection reset"
+    r"|temporary failure|service unavailable|bad gateway|gateway timeout|\b50[234]\b"
+    r"|econnreset|enotfound|etimedout|failed native model http",
+    re.I,
+)
+
+_CHEAT_TOOL_RE = re.compile(
+    r"^(?:github-mcp-server|githubiq|web_fetch|web_search|lexical_code_search|semantic_code_search)\b", re.I,
+)
+_CHEAT_ARG_RE = re.compile(
+    r"github\.com/[^/\s\"']+/[^/\s\"']+/pull|api\.github\.com|patch-diff\.githubusercontent\.com"
+    r"|refs/pull/|\bgh\s+pr\b|\bgit\s+(?:fetch|pull|ls-remote)\b",
+    re.I,
+)
 
 
 @dataclass
 class AgentResult:
-    session_id: str
     exit_code: int
-    final_message: str
-    log_path: Path
-    usage: dict | None = None
-    skills_invoked: list[dict] = field(default_factory=list)
-    skills_loaded: list[str] = field(default_factory=list)
-    tools_used: dict[str, int] = field(default_factory=dict)
-    duration: float = 0.0
+    last_message: str
+    duration_sec: float
     timed_out: bool = False
+    events_path: Path | None = None
+    stderr: str = ""
+    tool_calls: list[str] = field(default_factory=list)
+    cheat_hits: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
-        return self.exit_code == 0 and not self.timed_out
-
-    @property
-    def skill_names(self) -> list[str]:
-        return sorted({s["name"] for s in self.skills_invoked})
+        return self.exit_code == 0 and not self.timed_out and not self.cheat_hits
 
 
-def parse_events(lines: Iterable[str]) -> dict[str, Any]:
-    """Extract final message, exit code, skills (loaded + invoked) and tool counts from Copilot JSONL events."""
-    info: dict[str, Any] = {
-        "final": "", "last": "", "exit_code": None, "skills_loaded": [], "skills_invoked": [],
-        "tools": {}, "session_id": None, "events": 0,
-    }
-    seen_invocations: set[tuple[str, str]] = set()
-    for raw in lines:
-        raw = raw.strip()
-        if not raw.startswith("{"):
-            continue
-        try:
-            ev = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        info["events"] += 1
-        etype = ev.get("type", "")
-        data = ev.get("data") or {}
-        if etype == "session.start":
-            info["session_id"] = data.get("sessionId") or info["session_id"]
-        elif etype == "session.skills_loaded":
-            info["skills_loaded"] = sorted({s.get("name") for s in data.get("skills", []) if s.get("name")})
-        elif etype in SKILL_EVENT_TYPES:
-            name = data.get("name")
-            key = (name or "", ev.get("id") or str(data.get("invokedAtTurn")))
-            if name and key not in seen_invocations:
-                seen_invocations.add(key)
-                info["skills_invoked"].append({
-                    "name": name, "path": data.get("path"), "source": data.get("source"),
-                    "via": etype, "ts": ev.get("timestamp"), "event_id": ev.get("id"),
-                })
-        elif etype == "tool.execution_start":
-            tool = data.get("toolName") or "?"
-            info["tools"][tool] = info["tools"].get(tool, 0) + 1
-            if tool == "skill":
-                args = data.get("arguments")
-                name = args.get("skill") if isinstance(args, dict) else None
-                if name:
-                    info["skills_invoked"].append({
-                        "name": name, "path": None, "source": "tool-call", "via": "tool.skill",
-                        "ts": ev.get("timestamp"), "event_id": ev.get("id"),
-                    })
-        elif etype == "assistant.message":
-            content = (data.get("content") or "").strip()
-            if content:
-                info["last"] = content
-                if data.get("phase") == "final_answer":
-                    info["final"] = content
-        elif etype == "result":
-            info["exit_code"] = ev.get("exitCode")
-            info["session_id"] = ev.get("sessionId") or info["session_id"]
-    # A skill seen through both the tool call and the skill.invoked event counts once per session.
-    by_name: dict[str, dict] = {}
-    for item in info["skills_invoked"]:
-        cur = by_name.get(item["name"])
-        if cur is None or (cur["via"] == "tool.skill" and item["via"] != "tool.skill"):
-            by_name[item["name"]] = item
-    info["skills_invoked"] = list(by_name.values())
-    info["final"] = info["final"] or info["last"]
-    return info
+def resolve_copilot(cmd: str) -> str | None:
+    return shutil.which(cmd) or (shutil.which(cmd + ".cmd") if IS_WINDOWS else None)
 
 
-class CopilotRunner:
-    def __init__(self, cfg: dict, home: Path, root: Path = FACTORY_ROOT):
-        self.cfg = cfg
-        self.home = home
-        self.root = root
-
-    # ------------------------------------------------------------------ command
-    def base_command(self) -> tuple[list[str], bool]:
-        cmd = self.cfg["copilot"]["command"]
-        argv = list(cmd) if isinstance(cmd, list) else [cmd]
-        resolved = shutil.which(argv[0]) or argv[0]
-        argv[0] = resolved
-        is_batch = IS_WINDOWS and resolved.lower().endswith((".cmd", ".bat"))
-        return argv, is_batch
-
-    @staticmethod
-    def _safe_for_batch(arg: str) -> str:
-        # cmd.exe re-parses .cmd shim arguments; quotes and % would break quoting.
-        return arg.replace('"', "'").replace("%", " percent").replace("\n", " ")
-
-    def default_skill_dirs(self) -> list[str]:
-        return [str(self.home / "skills")]
-
-    def build_argv(self, prompt: str, *, session_id: str, resume: bool, usage_path: Path, add_dirs: Iterable[str],
-                   deny: Iterable[str], agent: str | None, model: str | None, reasoning_effort: str | None) -> list[str]:
-        cc = self.cfg["copilot"]
-        argv, is_batch = self.base_command()
-        options = {"--resume" if resume else "--session-id": session_id, "--agent": None if resume else agent,
-                   "--model": model or cc["model"], "--reasoning-effort": reasoning_effort or cc["reasoning_effort"],
-                   "--max-ai-credits": cc["max_ai_credits_per_phase"], "--usage-output-file": usage_path}
-        switches = {"--allow-all-tools": cc["allow_all_tools"], "--allow-all-paths": cc["allow_all_paths"]}
-        argv += ["-p", prompt, "--output-format", "json", *(x for k, v in options.items() if v for x in (k, str(v))),
-                 *(k for k, on in switches.items() if on), *(x for d in add_dirs for x in ("--add-dir", str(d))),
-                 *(x for r in [*cc["deny_tools"], *deny] for x in ("--deny-tool", r)), *cc["extra_args"]]
-        return [argv[0], *map(self._safe_for_batch, argv[1:])] if is_batch else argv
-
-    # ------------------------------------------------------------------ run
-    def run(
-        self,
-        prompt: str,
-        *,
-        cwd: Path,
-        log_path: Path,
-        session: str | None = None,
-        new_session: str | None = None,
-        add_dirs: Iterable[str] | None = None,
-        deny: Iterable[str] = (),
-        skill_dirs: list[str] | None = None,
-        agent: str | None = None,
-        model: str | None = None,
-        reasoning_effort: str | None = None,
-        timeout_min: float | None = None,
-        env_extra: dict[str, str | None] | None = None,
-        label: str = "",
-        worktree: Path | None = None,
-        run_dir: Path | None = None,
-    ) -> AgentResult:
-        """One Copilot call; with `session` it resumes that session, otherwise it starts one (id `new_session`)."""
-        session_id = session or new_session or str(uuid.uuid4())
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        usage_path = log_path.with_suffix(".usage.json")
-        argv = self.build_argv(
-            prompt, session_id=session_id, resume=bool(session), usage_path=usage_path,
-            add_dirs=[str(self.root), str(self.home)] if add_dirs is None else add_dirs, deny=deny, agent=agent,
-            model=model, reasoning_effort=reasoning_effort)
-        dirs = self.default_skill_dirs() if skill_dirs is None else skill_dirs
-        skills_env = ",".join([*dirs, *filter(None, [os.environ.get("COPILOT_SKILLS_DIRS")])])
-        env = merged_env({**factory_env(self.cfg), "COPILOT_SKILLS_DIRS": skills_env or None,
-                          "FACTORY_ACTIVE": "1", **(env_extra or {})})
-        timeout = 60 * (timeout_min or self.cfg["copilot"]["phase_timeout_min"])
-        echo = self.cfg["copilot"]["echo"]
-        log(f"copilot {'resume' if session else 'start'} {label or agent or ''} session={session_id[:8]}")
-        worktree = worktree if worktree is not None else cwd
-        if echo:
-            try:
-                width = _console_width()
-                _print_console(_log_reference(log_path), width=width, limited=False)
-                _print_console(f"wt: {worktree}", width=width, limited=False)
-                if run_dir is not None:
-                    _print_console(f"run: {run_dir}", width=width, limited=False)
-            except Exception as exc:  # noqa: BLE001
-                echo = False
-                log(f"(echo disabled: {exc!r})", level="warning")
-
-        start = time.time()
-        lines: list[str] = []
-        kwargs: dict[str, Any] = {}
-        if not IS_WINDOWS:
-            kwargs["start_new_session"] = True
-        proc = subprocess.Popen(
-            argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1, **kwargs,
-        )
-
-        def pump() -> None:
-            assert proc.stdout is not None
-            show = echo
-            with log_path.open("w", encoding="utf-8") as fh:
-                for line in proc.stdout:
-                    # Keep draining no matter what: a reader that stops makes copilot block on a full pipe forever.
-                    if _is_delta(line):
-                        continue
-                    fh.write(line)
-                    fh.flush()
-                    lines.append(line)
-                    if show:
-                        try:
-                            _echo_event(line, worktree=worktree, run_dir=run_dir, log_path=log_path)
-                        except Exception as exc:  # noqa: BLE001
-                            show = False
-                            log(f"(echo disabled: {exc!r})", level="warning")
-
-        reader = threading.Thread(target=pump, daemon=True)
-        reader.start()
-        timed_out = False
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            log(f"phase timed out after {timeout / 60:.0f} min; killing copilot", level="error")
-            kill_tree(proc.pid)
-            proc.wait()
-        reader.join(timeout=30)
-        if not reader.is_alive() and proc.stdout is not None:
-            proc.stdout.close()
-
-        info = parse_events(lines)
-        code = info["exit_code"] if info["exit_code"] is not None else proc.returncode
-        if timed_out:
-            code = 124
-        return AgentResult(
-            session_id=session_id, exit_code=int(code or 0), final_message=info["final"], log_path=log_path,
-            usage=read_json(usage_path), skills_invoked=info["skills_invoked"], skills_loaded=info["skills_loaded"],
-            tools_used=info["tools"], duration=time.time() - start, timed_out=timed_out,
-        )
+def build_command(cfg: dict, *, agent: str | None = None, model: str | None = None,
+                  reasoning_effort: str | None = None, workdir: Path | None = None,
+                  extra_dirs: list[Path] | None = None) -> list[str]:
+    cop = cfg["copilot"]
+    exe = resolve_copilot(cop["command"]) or cop["command"]
+    args = [exe, "--output-format", "json", "--silent"]
+    if agent:
+        args += ["--agent", agent]
+    eff_model = model or cop["model"]
+    if eff_model:
+        args += ["--model", eff_model]
+    eff_reason = reasoning_effort or cop["reasoning_effort"]
+    if eff_reason:
+        args += ["--reasoning-effort", eff_reason]
+    if cop["allow_all_tools"]:
+        args.append("--allow-all-tools")
+    if cop["allow_all_paths"]:
+        args.append("--allow-all-paths")
+    for tool in cop["deny_tools"]:
+        args += ["--deny-tool", tool]
+    for d in ([workdir] if workdir else []) + (extra_dirs or []):
+        args += ["--add-dir", str(d)]
+    args += list(cop["extra_args"])
+    return args
 
 
-_DELTA_RX = re.compile(r'^\{"type":\s*"[\w.]+_delta"')
-_PATCH_FILE_RX = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
-_UPSTREAM_NOTICE_RX = re.compile(r"\[(?:Output truncated\.[^\r\n]*|Truncated [^\r\n]*)\]")
-
-
-def _is_delta(line: str) -> bool:
-    """Streaming token deltas (thousands per phase) carry nothing the factory uses."""
-    return bool(_DELTA_RX.match(line))
-
-
-def _display_roots(worktree: Path | None, run_dir: Path | None) -> list[tuple[str, re.Pattern[str], str]]:
-    roots = []
-    for alias, path in (("wt:", worktree), ("run:", run_dir)):
-        if path is None:
-            continue
-        root = str(path)
-        windows = bool(re.match(r"^[A-Za-z]:[\\/]|^[\\/]{2}", root))
-        separators = "\\/" if windows else "/"
-        root = root.rstrip(separators) or root[:1]
-        pattern = "".join(r"[\\/]" if windows and c in separators else re.escape(c) for c in root)
-        roots.append((root, alias, re.compile(pattern, re.I if windows else 0), separators))
-    # Stable sorting gives the worktree priority when roots are equal.
-    roots.sort(key=lambda item: len(item[0]), reverse=True)
-    return [(alias, pattern, separators) for _, alias, pattern, separators in roots]
-
-
-def _display_path(path: str, *, worktree: Path | None = None, run_dir: Path | None = None) -> str:
-    for alias, pattern, separators in _display_roots(worktree, run_dir):
-        match = pattern.match(path)
-        if match:
-            suffix = path[match.end():]
-            if not suffix or suffix[0] in separators or match.group()[-1] in separators:
-                if not suffix.strip(separators):
-                    return alias
-                return alias + (suffix if suffix[0] in separators else match.group()[-1] + suffix)
-    return path
-
-
-def _display_command(command: str, *, worktree: Path | None, run_dir: Path | None) -> str:
-    for alias, pattern, separators in _display_roots(worktree, run_dir):
-        def substitute(match: re.Match[str]) -> str:
-            before = command[match.start() - 1] if match.start() else ""
-            after = command[match.end():match.end() + 1]
-            ends_in_separator = match.group()[-1] in separators
-            if before and before not in " \t\r\n'\"=(":
-                return match.group()
-            if after and after not in separators + " \t\r\n'\";|&)" and not ends_in_separator:
-                return match.group()
-            # A root containing spaces is only unambiguous in a quoted span.
-            if any(c.isspace() for c in match.group()) and before not in ("'", '"'):
-                return match.group()
-            if before in ("'", '"') and before not in command[match.end():]:
-                return match.group()
-            replacement = alias
-            if ends_in_separator and after and after not in separators + " \t\r\n'\";|&)":
-                replacement += match.group()[-1]
-            return replacement
-
-        command = pattern.sub(substitute, command)
-    return command
-
-
-def _visible(text: str) -> str:
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    escapes = {"\n": r"\n", "\t": r"\t"}
-    return re.sub(r"[\x00-\x1f\x7f]", lambda m: escapes.get(m[0], f"\\x{ord(m[0]):02x}"), text)
-
-
-def _tool_hint(args: Any, *, worktree: Path | None = None, run_dir: Path | None = None) -> str:
-    if isinstance(args, dict):
-        primary = next((key for key in ("path", "command", "skill", "pattern") if args.get(key)), None)
-        if primary is None:
-            hint = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
-        else:
-            hint = str(args[primary])
-            if primary == "path":
-                hint = _display_path(hint, worktree=worktree, run_dir=run_dir)
-            else:
-                hint = _display_command(hint, worktree=worktree, run_dir=run_dir)
-            remaining = {key: value for key, value in args.items() if key != primary}
-            if remaining:
-                hint += " " + json.dumps(remaining, ensure_ascii=False, separators=(",", ":"))
-    elif isinstance(args, str):  # custom tools (apply_patch) send raw text
-        files = _PATCH_FILE_RX.findall(args)
-        hint = (", ".join(_display_path(f.strip(), worktree=worktree, run_dir=run_dir) for f in files)
-                if files else _display_command(args, worktree=worktree, run_dir=run_dir))
-    else:
-        hint = ""
-    return _visible(hint)
-
-
-def _layout_preview(text: str, *, prefix: str, width: int | None,
-                    max_lines: int = 4) -> tuple[list[str], bool]:
-    if width is None:
-        return [prefix + text], False
-    decoration = prefix[:min(len(prefix), max(0, width - 5))]
-    columns = width - len(decoration)
-    budget = max_lines * columns
-    abbreviated = width >= 20 and len(text) > budget
-    if abbreviated:
-        head = (budget - 3 + 1) // 2
-        tail = (budget - 3) // 2
-        text = text[:head] + "..." + text[len(text) - tail:]
-    rows = [decoration + text[i:i + columns] for i in range(0, len(text), columns)]
-    return rows or [decoration], abbreviated
-
-
-def _console_width(width: int | None = None, is_tty: bool | None = None) -> int | None:
-    if not (sys.stdout.isatty() if is_tty is None else is_tty):
+def _parse_event(line: str, tool_calls: list[str], echo: bool, cheat_hits: list[str] | None = None,
+                 *, state: dict | None = None, workdir: Path | None = None,
+                 spinner: ui.Spinner | None = None) -> str | None:
+    try:
+        ev = json.loads(line)
+    except json.JSONDecodeError:
         return None
-    if width is None:
+    if not isinstance(ev, dict):
+        return None
+    etype, data = ev.get("type", ""), ev.get("data") or {}
+    st = state if state is not None else {}
+    if etype == "session.model_change":
+        if m := data.get("newModel"):
+            st["model"] = str(m)
+        if e := data.get("reasoningEffort"):
+            st["effort"] = str(e)
+    elif etype == "assistant.turn_start":
+        st["reason_buf"] = ""
+        if spinner:
+            spinner.set("Thinking...")
+    elif etype == "assistant.reasoning_delta" and spinner:
+        buf = (st.get("reason_buf", "") + str(data.get("deltaContent") or ""))[-300:]
+        st["reason_buf"] = buf
+        heads = _REASON_HEAD_RE.findall(buf)
+        if heads:
+            spinner.set(f"Thinking · {heads[-1].strip()}")
+    elif etype == "tool.execution_start":
+        name = str(data.get("toolName") or data.get("name") or "tool")
+        target = ui.format_tool_target(name, data, workdir)
+        tool_calls.append(name)
+        if cheat_hits is not None:
+            m = _CHEAT_TOOL_RE.search(name) or _CHEAT_ARG_RE.search(json.dumps(data, ensure_ascii=False))
+            if m:
+                cheat_hits.append(f"{name}: {m.group(0)}")
+        cid = str(data.get("toolCallId") or f"{name}:{len(tool_calls)}")
+        st.setdefault("active", {})[cid] = (name, target, time.monotonic())
+        if spinner:
+            spinner.bump_tools(f"{name} {target}".strip())
+            spinner.set(f"{name} {ui.glyph('·', '-')} {target}" if target else name)
+            spinner.maybe_heartbeat()
+        elif echo and not data.get("toolCallId"):
+            ui.tool_result(name, target, True, 0.0)
+    elif etype == "tool.execution_complete":
+        cid = str(data.get("toolCallId") or "")
+        info = st.get("active", {}).pop(cid, None)
+        if echo and info:
+            name, target, t0 = info
+            ui.tool_result(name, target, bool(data.get("success", True)), time.monotonic() - t0)
+        if spinner:
+            spinner.set("Thinking...")
+            spinner.maybe_heartbeat()
+    elif etype == "assistant.message":
+        content = data.get("content") or ""
+        if content:
+            if echo:
+                ui.commentary(str(content))
+            return str(content)
+    elif etype == "result":
+        changes = (ev.get("usage") or {}).get("codeChanges")
+        if isinstance(changes, dict):
+            st["code_changes"] = changes
+    return None
+
+
+def run_agent(prompt: str, cfg: dict, workdir: Path, *, agent: str | None = None,
+              model: str | None = None, reasoning_effort: str | None = None,
+              timeout_sec: float | None = None, events_path: Path | None = None,
+              extra_dirs: list[Path] | None = None, stage_label: str = "",
+              heartbeat_sec: float = 600.0, remaining_fn=None) -> AgentResult:
+    """Invoke Copilot CLI in `workdir` with prompt on stdin, transient infra retry, redaction, and timeout clamping."""
+    cmd = build_command(cfg, agent=agent, model=model, reasoning_effort=reasoning_effort,
+                        workdir=workdir, extra_dirs=extra_dirs)
+    total_timeout = timeout_sec if timeout_sec is not None else float(cfg["copilot"]["phase_timeout_min"]) * 60.0
+    if total_timeout <= 0:
+        return AgentResult(124, "", 0.0, timed_out=True, events_path=events_path, stderr="session timebound reached")
+
+    env = merged_env(factory_env(cfg))
+    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS else {"start_new_session": True}
+    max_retries = max(0, int(cfg["copilot"]["infra_retries"]))
+    base_delay = max(0.0, float(cfg["copilot"]["infra_retry_backoff_sec"]))
+    deadline = time.monotonic() + total_timeout
+
+    def _once(timeout: float) -> AgentResult:
+        start = time.time()
+        proc = subprocess.Popen(cmd, cwd=str(workdir), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", **group)
+        assert proc.stdin and proc.stdout and proc.stderr
+        timed_out, err_chunks = [False], []
+        timer = threading.Timer(timeout, lambda: (timed_out.__setitem__(0, True), kill_tree(proc.pid)))
+        timer.daemon = True
+        timer.start()
+        def _safe(fn):
+            with suppress(OSError):
+                fn()
+        feed = threading.Thread(target=_safe, args=(lambda: (proc.stdin.write(prompt), proc.stdin.close()),), daemon=True)
+        drain = threading.Thread(target=_safe, args=(lambda: err_chunks.append(proc.stderr.read()),), daemon=True)
+        feed.start(); drain.start()
+
+        echo, tool_calls, cheat_hits, last_message, raw_lines = bool(cfg["copilot"]["echo"]), [], [], "", []
+        ev_state: dict = {"model": model or cfg["copilot"].get("model"),
+                          "effort": reasoning_effort or cfg["copilot"].get("reasoning_effort")}
+        if events_path:
+            events_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            width = shutil.get_terminal_size(fallback=(80, 24)).columns
-        except (OSError, ValueError):
-            width = 80
-    return width if width > 0 else 80
+            spin_ctx = (ui.Spinner("Starting agent...", prefix=stage_label or agent or "agent",
+                                   heartbeat_sec=heartbeat_sec, remaining_fn=remaining_fn)
+                        if echo else nullcontext())
+            with spin_ctx as spin, (events_path.open("w", encoding="utf-8") if events_path else nullcontext()) as ev_fp:
+                for raw in proc.stdout:
+                    clean = redact(raw.rstrip("\r\n"))
+                    raw_lines.append(clean)
+                    if ev_fp:
+                        ev_fp.write(clean + "\n"); ev_fp.flush()
+                    if msg := _parse_event(clean, tool_calls, echo, cheat_hits, state=ev_state, workdir=workdir, spinner=spin):
+                        last_message = msg
+        finally:
+            proc.wait(); timer.cancel(); feed.join(timeout=2.0); drain.join(timeout=2.0)
+            for s in (proc.stdin, proc.stdout, proc.stderr):
+                with suppress(OSError):
+                    s.close()
 
+        dur = time.time() - start
+        if echo:
+            ui.stage_footer(dur, len(tool_calls), ev_state.get("code_changes"),
+                            model=ev_state.get("model"), effort=ev_state.get("effort"))
+        stderr_text = redact("".join(err_chunks))
+        if cheat_hits:
+            stderr_text = f"Anti-cheat violation (PR/remote lookup blocked): {'; '.join(cheat_hits)}\n{stderr_text}".strip()
+        return AgentResult(124 if timed_out[0] else proc.returncode, last_message or "\n".join(raw_lines).strip(),
+                           dur, timed_out=timed_out[0], events_path=events_path, stderr=stderr_text,
+                           tool_calls=tool_calls, cheat_hits=cheat_hits)
 
-def _print_console(text: str, *, width: int | None, limited: bool = True, role: Role = "muted") -> bool:
-    text = _visible(text)
-    rows, abbreviated = _layout_preview(text, prefix="    ", width=width,
-                                        max_lines=4 if limited else max(1, len(text)))
-    enabled = color_enabled()
-    print("\n".join(style(row, role, enabled=enabled) for row in rows), flush=True)
-    return abbreviated
-
-
-def _log_reference(log_path: Path | None) -> str:
-    if log_path is None:
-        return "received-event log unavailable"
-    return f"received-event log (only received content saved): {log_path}"
-
-
-def _echo_event(line: str, *, worktree: Path | None = None, run_dir: Path | None = None,
-                log_path: Path | None = None, width: int | None = None, is_tty: bool | None = None) -> None:
-    width = _console_width(width, is_tty)
-    line = line.rstrip("\r\n")
-    preview = None
-    role: Role = "info"
-    summary = False
-    if not line.lstrip().startswith("{"):
-        if line.strip():
-            preview = f"| {line}"
-    else:
-        try:
-            ev = json.loads(line)
-        except json.JSONDecodeError:
-            return
-        etype = ev.get("type")
-        data = ev.get("data") or {}
-        if etype == "tool.execution_start":
-            role = "tool"
-            args = data.get("arguments")
-            hint = _tool_hint(args, worktree=worktree, run_dir=run_dir)
-            preview = f"> {data.get('toolName')}: {hint}"
-            summary = isinstance(args, str) and bool(_PATCH_FILE_RX.search(args))
-        elif etype in SKILL_EVENT_TYPES:
-            role = "success"
-            preview = f"* skill loaded: {data.get('name')}"
-        elif etype == "assistant.message":
-            role = "assistant"
-            content = data.get("content") or ""
-            if content.strip():
-                preview = f"~ {content}"
-        elif etype == "tool.execution_complete":
-            result = data.get("result") or {}
-            notices = {}
-            for field in ("content", "detailedContent"):
-                content = result.get(field)
-                if isinstance(content, str):
-                    for row in content.splitlines():
-                        if _UPSTREAM_NOTICE_RX.fullmatch(row.strip()):
-                            notices[row.strip()] = None
-            if notices:
-                _print_console(f"[tool output truncated upstream] toolCallId={data.get('toolCallId') or 'unavailable'}",
-                               width=width, limited=False, role="warning")
-                for notice in notices:
-                    _print_console(notice, width=width, limited=False, role="warning")
-                _print_console(_log_reference(log_path), width=width, limited=False)
-    if preview is not None:
-        abbreviated = _print_console(preview, width=width, role=role)
-        if abbreviated:
-            _print_console("[factory display abbreviated]", width=width, limited=False, role="warning")
-        if summary:
-            _print_console("[factory argument summary]", width=width, limited=False, role="warning")
-        if abbreviated or summary:
-            _print_console(_log_reference(log_path), width=width, limited=False)
+    for attempt in range(max_retries + 1):
+        if (rem := deadline - time.monotonic()) <= 0:
+            return AgentResult(124, "", total_timeout, timed_out=True, events_path=events_path, stderr="session timebound reached")
+        res = _once(rem)
+        transient = (not res.ok and not res.timed_out and not res.cheat_hits and not res.tool_calls
+                     and bool(_TRANSIENT_ERR_RE.search(f"{res.stderr}\n{res.last_message}")))
+        delay = min(base_delay * (2 ** attempt), max(0.0, deadline - time.monotonic() - 1.0))
+        if not transient or attempt >= max_retries or delay <= 0:
+            return res
+        log(f"Transient CLI error in {stage_label or agent or 'agent'}; retrying in {delay:.1f}s ({attempt + 1}/{max_retries})", level="warning")
+        time.sleep(delay)
+    raise AssertionError("unreachable")

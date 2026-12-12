@@ -1,14 +1,183 @@
 {
   "home": null,
+  "memory": {
+    "dir": null,
+    "max_chars": 2200,
+    "max_repo_chars": 1500
+  },
+  "ui": {
+    "heartbeat_min": 10,
+    "summary_max_lines": 14,
+    "summary_max_chars": 1200
+  },
   "env": {},
   "path_prepend": [],
+  "limits": {
+    "tries": {
+      "design": 3,
+      "acceptance": 3,
+      "code": 4
+    },
+    "max_review_loops": 2,
+    "max_replans": 2,
+    "max_rounds": 3,
+    "session_timeout_min": 90
+  },
+  "stages": {
+    "design": {
+      "enabled": true,
+      "brief": "design.md",
+      "agent": "factory-architect",
+      "model": null,
+      "reasoning_effort": null,
+      "timeout_min": 20,
+      "guardrails": ["files_exist:design"]
+    },
+    "acceptance": {
+      "enabled": true,
+      "brief": "acceptance.md",
+      "agent": "factory-acceptance",
+      "model": null,
+      "reasoning_effort": null,
+      "timeout_min": 20,
+      "guardrails": ["plan_valid", "baseline", "freeze"]
+    },
+    "code": {
+      "enabled": true,
+      "brief": "code.md",
+      "agent": "factory-coder",
+      "model": null,
+      "reasoning_effort": null,
+      "timeout_min": 30,
+      "guardrails": []
+    },
+    "verify": {
+      "enabled": true,
+      "steps": [
+        {
+          "name": "validate",
+          "enabled": true,
+          "kind": "guardrails",
+          "guardrails": ["freeze", "protect_existing_tests", "diff_budget", "commands"]
+        },
+        {
+          "name": "swarm",
+          "enabled": true,
+          "kind": "agent",
+          "brief": "swarm.md",
+          "agent": "factory-reviewer",
+          "model": null,
+          "reasoning_effort": null,
+          "timeout_min": 15,
+          "clean_worktree": true,
+          "guardrails": ["files_exist:swarm"]
+        },
+        {
+          "name": "review",
+          "enabled": true,
+          "kind": "agent",
+          "brief": "review.md",
+          "agent": "factory-reviewer",
+          "model": null,
+          "reasoning_effort": null,
+          "timeout_min": 15,
+          "clean_worktree": true,
+          "guardrails": ["review_verdict"]
+        }
+      ]
+    },
+    "respond": {
+      "enabled": true,
+      "brief": "respond.md",
+      "agent": "factory-responder",
+      "model": null,
+      "reasoning_effort": null,
+      "timeout_min": 15
+    },
+    "learn": {
+      "enabled": true,
+      "brief": "learn.md",
+      "agent": "factory-librarian",
+      "model": null,
+      "reasoning_effort": null,
+      "timeout_min": 5
+    }
+  },
+  "guardrails": {
+    "files_exist": {
+      "design": [".factory/design.md"],
+      "swarm": [".factory/swarm.md"]
+    },
+    "plan_valid": {
+      "enabled": true,
+      "plan_path": ".factory/plan.json",
+      "require_goal_check": true
+    },
+    "freeze": {
+      "enabled": true,
+      "paths": [".factory/plan.json"]
+    },
+    "baseline": {
+      "enabled": true,
+      "fail_on_vacuous": true,
+      "fail_on_broken_guard": true,
+      "skip_full_tier": true
+    },
+    "commands": {
+      "enabled": true,
+      "default_timeout_sec": 300,
+      "output_tail_chars": 3000,
+      "evidence_path": ".factory/state/evidence.json",
+      "max_workers": 2,
+      "guard_retries": 1,
+      "guard_retry_max_sec": 120,
+      "cache_by_tree": true,
+      "logs_dir": ".factory/logs",
+      "failure_excerpt_lines": 25
+    },
+    "protect_existing_tests": {
+      "enabled": true,
+      "max_deleted_lines": 0
+    },
+    "diff_budget": {
+      "enabled": true,
+      "max_files": 40,
+      "max_lines": 2500
+    },
+    "review_verdict": {
+      "enabled": true,
+      "path": ".factory/review.json",
+      "required_checks": [
+        "language_specifics",
+        "coding_standards",
+        "repo_guidelines",
+        "predefined_validations",
+        "stress_and_shared_paths"
+      ]
+    },
+    "lean_check": {
+      "enabled": false,
+      "lean": null,
+      "glob": ".factory/**/*.lean",
+      "timeout_sec": 120
+    }
+  },
   "copilot": {
     "command": "copilot",
-    "model": null,
+    "model": "gpt-6.2-sol",
     "reasoning_effort": null,
     "allow_all_tools": true,
     "allow_all_paths": false,
-    "extra_args": ["--no-ask-user", "--no-color"],
+    "extra_args": [
+      "--no-ask-user",
+      "--no-color",
+      "--disable-builtin-mcps",
+      "--excluded-tools",
+      "web_fetch",
+      "web_search",
+      "lexical_code_search",
+      "semantic_code_search"
+    ],
     "deny_tools": [
       "shell(git push)",
       "shell(git commit)",
@@ -16,58 +185,50 @@
       "shell(git rebase)",
       "shell(git checkout)",
       "shell(git switch)",
-      "shell(gh pr)",
-      "shell(gh release)",
-      "shell(gh repo)"
+      "shell(git fetch)",
+      "shell(git pull)",
+      "shell(git ls-remote)",
+      "shell(gh)",
+      "shell(curl)",
+      "shell(wget)",
+      "shell(Invoke-WebRequest)",
+      "shell(Invoke-RestMethod)",
+      "shell(iwr)",
+      "shell(irm)",
+      "url(https://github.com)",
+      "url(https://*.github.com)",
+      "url(https://*.githubusercontent.com)"
     ],
-    "phase_timeout_min": 60,
-    "max_ai_credits_per_phase": null,
+    "phase_timeout_min": 30,
+    "infra_retries": 3,
+    "infra_retry_backoff_sec": 10,
     "echo": true
   },
   "github": {
     "command": "gh"
   },
-  "phases": {
-    "design":    {"agent": "factory-architect",     "model": null, "reasoning_effort": null},
-    "verify":    {"agent": "factory-verifier",      "model": null, "reasoning_effort": null},
-    "code":      {"agent": "factory-coder",         "model": null, "reasoning_effort": null},
-    "respond":   {"agent": "factory-responder",     "model": null, "reasoning_effort": null},
-    "librarian": {"agent": "factory-librarian",     "model": null, "reasoning_effort": null},
-    "curate":    {"agent": "factory-skill-curator", "model": null, "reasoning_effort": null}
-  },
-  "loop": {
-    "tries": {"design": 3, "verify": 3, "code": 3},
-    "max_replans": 2
-  },
-  "validation": {
-    "default_timeout_sec": 600,
-    "allow_trusted_assumptions": true,
-    "require_theorem_for": ["must"],
-    "output_tail_chars": 3000,
-    "env": {}
-  },
-  "lean": {
-    "lean": null,
-    "timeout_sec": 900
-  },
   "publish": {
     "remote": "origin",
+    "repo": null,
     "base": null,
     "branch_prefix": "factory/",
-    "draft": false
+    "draft": false,
+    "exclude_from_commit": [
+      ".factory/", ".venv/", "venv/", "node_modules/", ".pytest_cache/",
+      ".mypy_cache/", ".ruff_cache/", "__pycache__/", "*.pyc", "dist/", "build/",
+      "target/", ".next/", ".nuxt/", ".cache/", ".tox/"
+    ]
+  },
+  "workspace": {
+    "dir": null,
+    "fork_on_readonly": true,
+    "reuse_clones": true
   },
   "watch": {
     "interval_sec": 120,
     "timeout_hours": 24,
-    "max_rounds": 10,
     "allowed_associations": ["OWNER", "MEMBER", "COLLABORATOR"],
     "allow_pr_author": true,
     "respond_to_bots": false
-  },
-  "skills": {
-    "min_evidence": 3,
-    "keep_threshold": 0.7,
-    "update_threshold": 0.45,
-    "max_evals_per_run": 2
   }
 }

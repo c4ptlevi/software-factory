@@ -25,8 +25,17 @@ ones held.
 3. Run the assumption checklist below; write each hit as an assumption with how to check it and what breaks if false.
 4. One decision per real choice: choice, alternatives actually considered, rationale, `depends_on` (A ids),
    `satisfies` (R ids). If you could not name an alternative, it is not a decision.
+   Where the **task leaves a behaviour open** (which error, which value, whether to warn or raise, what an edge case
+   returns), add an `open_choices` entry: resolve it with the task's own words first, then the closest analogous
+   case already in the code (how the sibling function handles it), then the smallest change; `confidence: "low"`
+   when none of these settles it, or when the choice invents a new error, option or behaviour. Maintainers usually
+   pick what the code already does in the analogous place. An existing test that pins "not implemented" (or a
+   similar refusal) for a neighbouring case is not evidence: it marks the gap the fix may be expected to fill, so a
+   choice that keeps it is at most `"medium"`.
 5. Pin `interfaces` (exact module/function signatures, endpoints, CLI flags) so tests can be written before code.
 6. Write design.md (below), then validate design.json parses.
+7. In the factory the same design is then formalized in Lean (`spec`, `lean_map`, `waivers` in design.json; see the
+   lean-design-spec skill) and must kernel-check before it is accepted: phrase `must` requirements so they can be.
 
 ## design.md: the engineering doc
 
@@ -54,13 +63,13 @@ Choose useful visuals at any work size, not only for large changes:
 Copy this small example and adapt it to the change:
 ```mermaid
 flowchart LR
-  Architect --> Design["design.md"] --> Verifier
+  Architect --> Design["design.md"] --> Acceptance
 ```
-The architect writes the engineering design in design.md, which the verifier reads before preparing checks.
+The architect writes the engineering design in design.md, which the acceptance planner reads before preparing checks.
 
 - Real names (files, functions, flags) and short snippets; each alternative with the reason it lost.
 - The edge cases a reviewer would ask about; exhaustive corners (Unicode classes, type quirks) stay in design.json.
-- Testing = the strategy in plain words (which behaviours, which level); the verifier turns it into checks.
+- Testing = the strategy in plain words (which behaviours, which level); the acceptance planner turns it into checks.
 - Good: "`rle_decode([5])` raises `TypeError` because items are unpacked in the loop header, before validation."
   Bad: "D1 normalizes unpacking (A4); R1 is proved over the item model."
 
@@ -70,7 +79,7 @@ When useful, add an optional **Investigation** section to design.md, outside the
 Separate confirmed facts from hypotheses. Record exact commands with working directories (cwd) and results, or
 reference locations and current status; include environment constraints, blockers and remaining uncertainty.
 Summarize large logs without sensitive output. Explain how findings inform requirements, assumptions and decisions,
-and the verifier's independent checks. Exploration is historical context, not passing frozen verification evidence;
+and the acceptance planner's independent checks. Exploration is historical context, not passing frozen verification evidence;
 never automatically execute recorded actions or promote exploratory checks to frozen tests.
 
 The optional top-level design.json `investigation` object has five required fields when present:
@@ -117,8 +126,8 @@ proof about the model to the real code, and the differential/property tests chec
     {"id": "D2", "title": "Fail with exception", "choice": "raise RateLimited", "alternatives": ["return None", "block"], "rationale": "explicit, testable, no silent failure", "depends_on": ["A3"], "satisfies": ["R1", "R3"]}
   ],
   "interfaces": [{"name": "shortener.Shortener.shorten", "signature": "shorten(url: str, client: str = 'anon') -> str", "notes": "raises shortener.RateLimited"}],
+  "open_choices": [{"question": "What does a rate-limited call return or raise?", "choice": "raise RateLimited, a ValueError subclass", "options": ["raise RateLimited", "return None"], "evidence": "shorten() already raises ValueError subclasses for bad input (shortener.py InvalidURL)", "confidence": "high"}],
   "components": [{"name": "limiter", "files": ["shortener.py"], "responsibility": "window counting"}],
-  "model": "State: count per (client, window). step(limit, count) accepts iff count < limit. Prove: accepted calls per window <= limit (R1); a new window starts at 0 (R2).",
   "risks": ["memory grows with distinct clients (out of scope: eviction)"],
   "out_of_scope": ["distributed rate limiting"]
 }
@@ -130,4 +139,6 @@ proof about the model to the real code, and the differential/property tests chec
 - "Works correctly" is not checkable: give numbers and an acceptance example.
 - Environment assumptions are checked **before** coding; if one is false the run re-plans, so only claim what holds.
 - On re-plan: keep ids stable for unchanged items, add new ids for new ones, and say in design.md what changed and why.
-- Ids, "model", "axiom", "theorem" in design.md: they belong in design.json; reviewers read design.md as a normal doc.
+- Filling a gap in the task with your own preference: list it in `open_choices` with the code evidence, or it will be
+  read as what the task asked for.
+- Ids, "Lean", "axiom", "theorem" in design.md: they belong in design.json; reviewers read design.md as a normal doc.

@@ -1,39 +1,59 @@
-"""Differential test: factory/control.py agrees with the Lean controller model on every state of a grid."""
+"""Differential check: `factory/control.py` matches proved `verification/spec/Factory.lean` on every grid state."""
 from __future__ import annotations
 
+import shutil
 import subprocess
-import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+from factory import control
 
-from factory import control  # noqa: E402
-from factory.proofkit import find_tool  # noqa: E402
-
+ROOT = Path(__file__).resolve().parent.parent
 SPEC = ROOT / "verification" / "spec" / "Factory.lean"
-LEAN = find_tool("lean")
 
 
-def parse(words: list[str]) -> dict:
-    stage, it, rp, rev, ver = words
-    return {"stage": stage, "iter": int(it), "replans": int(rp), "rev": int(rev), "verified": ver == "true"}
+class ControlMirrorTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("lean"), "lean not on PATH")
+    def test_lean_spec_proves_and_matches_python_grid(self) -> None:
+        self.assertNotIn(b"\r", SPEC.read_bytes(), "Factory.lean must be LF-only")
+        out = subprocess.run(["lean", "--run", str(SPEC)], capture_output=True, text=True, timeout=180, check=True)
+        lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+        self.assertGreater(len(lines), 5000)
 
-
-@unittest.skipUnless(LEAN, "Lean 4 not found (set ELAN_HOME or put lean on PATH)")
-class ControlMatchesLean(unittest.TestCase):
-    def test_grid(self):
-        out = subprocess.run([LEAN, "--run", str(SPEC)], capture_output=True, text=True, timeout=600)
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        lines = out.stdout.splitlines()
-        self.assertGreater(len(lines), 8000)
+        step_count = baseline_count = 0
         for line in lines:
-            w = line.split()
-            lim = {"tries": dict(zip(control.NEXT, map(int, w[0:3]))), "max_replans": int(w[3]),
-                   "max_rounds": int(w[4])}
-            got = control.step(lim, parse(w[5:10]), w[10])
-            self.assertEqual(got, (parse(w[12:17]), w[17]), line)
+            lhs, rhs = line.split(" -> ")
+            toks = lhs.split()
+            if toks[0] == "step":
+                td, ta, tc, mrl, mr, mo = map(int, toks[1:7])
+                st = {
+                    "stage": toks[7], "iter": int(toks[8]), "review_loops": int(toks[9]),
+                    "replans": int(toks[10]), "rev": int(toks[11]), "verified": toks[12] == "true",
+                }
+                lim = {"tries": {"design": td, "acceptance": ta, "code": tc},
+                       "max_review_loops": mrl, "max_replans": mr, "max_rounds": mo}
+                nxt, eff = control.step(lim, st, toks[13])
+                got = f"{nxt['stage']} {nxt['iter']} {nxt['review_loops']} {nxt['replans']} {nxt['rev']} {str(nxt['verified']).lower()} {eff}"
+                self.assertEqual(got, rhs, f"Mismatch on {line}")
+                step_count += 1
+            elif toks[0] == "baseline":
+                got = control.baseline_verdict(toks[1], toks[2] == "true", toks[3] == "true")
+                self.assertEqual(got, rhs, f"Baseline mismatch on {line}")
+                baseline_count += 1
+        self.assertGreater(step_count, 5000)
+        self.assertEqual(baseline_count, 12)
+
+    def test_verify_critical_loops_back_bounded_and_timeout_exits(self) -> None:
+        lim = {"tries": {"design": 2, "acceptance": 2, "code": 2},
+               "max_review_loops": 2, "max_replans": 1, "max_rounds": 1}
+        s = {"stage": "verify", "iter": 0, "review_loops": 0, "replans": 0, "rev": 0, "verified": False}
+        s1, e1 = control.step(lim, s, "critical")
+        self.assertEqual((s1["stage"], s1["review_loops"], e1), ("code", 1, "none"))
+        s_max = {**s, "review_loops": 2}
+        s2, e2 = control.step(lim, s_max, "critical")
+        self.assertEqual((s2["stage"], s2["replans"], e2), ("design", 1, "replan"))
+        st, et = control.step(lim, s, "timeout")
+        self.assertEqual((st["stage"], st["verified"], et), ("publish", False, "fail_run"))
 
 
 if __name__ == "__main__":

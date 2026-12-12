@@ -9,6 +9,7 @@ from pathlib import Path
 from .util import read_json
 
 FACTORY_ROOT = Path(__file__).resolve().parent.parent
+TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
 
 def deep_merge(base: dict, override: dict) -> dict:
@@ -31,17 +32,12 @@ def load_config(repo_dir: Path | None = None, overrides: dict | None = None, roo
 def factory_home(cfg: dict, root: Path = FACTORY_ROOT) -> Path:
     home = os.environ.get("FACTORY_HOME") or cfg["home"] or str(root / "home")
     path = Path(home).expanduser().resolve()
-    for sub in ("runs", "memory", "skills", "skills-archive", "vault", "worktrees", "evals"):
+    for sub in ("runs", "worktrees", "repos"):
         (path / sub).mkdir(parents=True, exist_ok=True)
     return path
 
 
-def copilot_home() -> Path:
-    return Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
-
-
 def factory_env(cfg: dict) -> dict[str, str | None]:
-    """Environment for the factory and every child (agents, evidence): cfg.env plus PATH additions (lean)."""
     env: dict[str, str | None] = {k: (None if v is None else str(v)) for k, v in cfg["env"].items()}
     prepend = [str(p) for p in cfg["path_prepend"]]
     elan = env.get("ELAN_HOME") or os.environ.get("ELAN_HOME")

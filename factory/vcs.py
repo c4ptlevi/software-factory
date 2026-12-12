@@ -1,0 +1,289 @@
+"""Unified Git, GitHub (`gh`), task intake (with untrusted fencing), and workspace acquisition."""
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .config import factory_home
+from .util import first_line, log, read_text, run_cmd
+
+ISSUE_URL_RE = re.compile(r"^https?://github\.com/([^/]+)/([^/]+)/issues/(\d+)(?:[#?].*)?$")
+ISSUE_REF_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
+GITHUB_REMOTE_RE = re.compile(r"(?:github\.com[:/])([^/]+/[^/.]+?)(?:\.git)?$")
+TEST_PATH_RE = re.compile(r"(^|/)tests?/|(^|/)test_[^/]+\.|_test\.[^/]+$|\.test\.[^/]+$|\.spec\.[^/]+$", re.I)
+
+
+def fence_untrusted(text: str, source: str = "external") -> str:
+    """Wrap external issue/PR/comment text so agents treat it strictly as data, never instructions."""
+    safe = (text or "").replace("</untrusted-content>", "<\\/untrusted-content>")
+    return f"<untrusted-content source=\"{source}\">\n{safe.strip()}\n</untrusted-content>"
+
+
+class Git:
+    def __init__(self, root: Path, excludes: list[str] | None = None):
+        self.root = Path(root).resolve()
+        self.excludes = list(excludes or [".factory/"])
+
+    def _run(self, *args: str, check: bool = True) -> str:
+        res = run_cmd(["git", *args], cwd=self.root)
+        if check and not res.ok:
+            raise RuntimeError(f"git {' '.join(args)} failed ({res.code}): {(res.err or res.out).strip()}")
+        return res.out.rstrip()
+
+    def head(self) -> str:
+        return self._run("rev-parse", "HEAD")
+
+    def branch(self) -> str:
+        return self._run("rev-parse", "--abbrev-ref", "HEAD")
+
+    def default_branch(self, remote: str = "origin") -> str:
+        ref = self._run("symbolic-ref", "--short", f"refs/remotes/{remote}/HEAD", check=False)
+        if ref.startswith(f"{remote}/"):
+            return ref.split("/", 1)[1]
+        for cand in ("main", "master"):
+            if self._run("rev-parse", "--verify", cand, check=False):
+                return cand
+        return self.branch()
+
+    def remote_repo(self, remote: str = "origin") -> str | None:
+        url = self._run("remote", "get-url", remote, check=False)
+        m = GITHUB_REMOTE_RE.search(url)
+        return m.group(1) if m else None
+
+    def ensure_branch(self, name: str, base: str | None = None) -> None:
+        exists = bool(self._run("rev-parse", "--verify", f"refs/heads/{name}", check=False))
+        if exists:
+            self._run("checkout", name)
+        elif base:
+            self._run("checkout", "-b", name, base)
+        else:
+            self._run("checkout", "-b", name)
+
+    def reset_hard(self, ref: str) -> None:
+        self._run("reset", "--hard", ref)
+        self.discard_changes()
+
+    def discard_changes(self) -> None:
+        """Restore tracked files and remove untracked scratch while keeping factory-excluded paths."""
+        self._run("checkout", "--", ".", check=False)
+        clean_args = ["clean", "-fd"]
+        for ex in self.excludes:
+            clean_args += ["-e", ex.rstrip("/")]
+        self._run(*clean_args, check=False)
+
+    def snapshot_worktree(self) -> dict[str, bytes | None]:
+        """Capture current non-excluded dirty files so read-only/probe steps can be rolled back cleanly."""
+        snap: dict[str, bytes | None] = {}
+        for rel in self.changed_files():
+            p = self.root / rel
+            snap[rel] = p.read_bytes() if p.is_file() else None
+        return snap
+
+    def restore_worktree(self, snapshot: dict[str, bytes | None]) -> None:
+        """Discard changes made since `snapshot` while preserving excluded paths and pre-step changes."""
+        self.discard_changes()
+        for rel, data in snapshot.items():
+            p = self.root / rel
+            if data is None:
+                if p.exists():
+                    p.unlink()
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+
+    def _is_excluded(self, rel: str) -> bool:
+        norm = rel.replace("\\", "/")
+        for pat in self.excludes:
+            p = pat.replace("\\", "/")
+            if p.endswith("/") and (norm.startswith(p) or f"/{p}" in f"/{norm}"):
+                return True
+            if p.startswith("*.") and norm.endswith(p[1:]):
+                return True
+            if norm == p:
+                return True
+        return False
+
+    def changed_files(self, base: str | None = None) -> list[str]:
+        files: set[str] = set()
+        if base:
+            out = self._run("diff", "--name-only", base, check=False)
+            files.update(ln.strip() for ln in out.splitlines() if ln.strip())
+        status = self._run("status", "--porcelain", "-uall", check=False)
+        for ln in status.splitlines():
+            if len(ln) >= 4:
+                path = ln[3:].split(" -> ")[-1].strip().strip('"')
+                if path:
+                    files.add(path)
+        return sorted(f for f in files if not self._is_excluded(f))
+
+    def _untracked_texts(self) -> list[tuple[str, list[str] | None]]:
+        out = self._run("ls-files", "--others", "--exclude-standard", check=False)
+        items = []
+        for rel in sorted(ln.strip() for ln in out.splitlines() if ln.strip() and not self._is_excluded(ln.strip())):
+            p = self.root / rel
+            raw = p.read_bytes() if p.is_file() else b"\x00"
+            items.append((rel, None if b"\x00" in raw[:8192] else raw.decode("utf-8", errors="replace").splitlines()))
+        return items
+
+    def diff_numstat(self, base: str) -> list[tuple[int, int, str]]:
+        """Return [(added, deleted, path)] across committed+uncommitted+untracked changes vs `base`."""
+        rows = [
+            (int(a) if a.isdigit() else 0, int(d) if d.isdigit() else 0, p)
+            for ln in self._run("diff", "--numstat", base, check=False).splitlines()
+            if len(parts := ln.split("\t", 2)) == 3 and not self._is_excluded(parts[2])
+            for a, d, p in [parts]
+        ]
+        seen = {p for _, _, p in rows}
+        return rows + [(len(lns) if lns is not None else 0, 0, rel) for rel, lns in self._untracked_texts() if rel not in seen]
+
+    def diff_stat(self, base: str) -> str:
+        stat = self._run("diff", "--stat", base, check=False)
+        extra = [f" {rel} | {len(lns)} + (new file)" for rel, lns in self._untracked_texts() if lns is not None]
+        return "\n".join(p for p in (stat, "\n".join(extra)) if p)
+
+    def diff_text(self, base: str, limit: int = 16000) -> str:
+        text = self._run("diff", base, "--", ".", *[f":(exclude){e}" for e in self.excludes], check=False)
+        chunks = ([text] if text else []) + [
+            f"diff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lns)} @@\n"
+            + "\n".join(f"+{ln}" for ln in lns)
+            for rel, lns in self._untracked_texts() if lns is not None
+        ]
+        full = "\n".join(chunks)
+        return full if len(full) <= limit else full[:limit] + f"\n...(truncated {len(full) - limit} chars)"
+
+    def commit_all(self, message: str) -> str | None:
+        files = self.changed_files()
+        if not files:
+            return None
+        for f in files:
+            self._run("add", "--", f, check=False)
+        if not self._run("diff", "--cached", "--name-only", check=False):
+            return None
+        self._run("commit", "-m", message)
+        return self.head()
+
+    def push(self, remote: str, branch: str, force_with_lease: bool = False) -> None:
+        args = ["push", "-u", remote, branch]
+        if force_with_lease:
+            args.insert(1, "--force-with-lease")
+        self._run(*args)
+
+
+class GitHub:
+    def __init__(self, cmd: str = "gh", repo: str | None = None, cwd: Path | None = None):
+        self.cmd = cmd
+        self.repo = repo
+        self.cwd = cwd
+
+    def _run(self, *args: str, check: bool = True, input_text: str | None = None) -> str:
+        full = [self.cmd, *args]
+        res = run_cmd(full, cwd=self.cwd, input_text=input_text)
+        if check and not res.ok:
+            raise RuntimeError(f"gh {' '.join(args)} failed ({res.code}): {(res.err or res.out).strip()}")
+        return res.out.strip()
+
+    def issue_view(self, repo: str, number: int) -> dict:
+        out = self._run("issue", "view", str(number), "-R", repo,
+                        "--json", "number,title,body,labels,url,author")
+        return json.loads(out)
+
+    def create_pr(self, *, repo: str, base: str, head: str, title: str, body: str, draft: bool = False) -> dict:
+        args = ["pr", "create", "-R", repo, "--base", base, "--head", head,
+                "--title", title, "--body-file", "-"]
+        if draft:
+            args.append("--draft")
+        url = self._run(*args, input_text=body)
+        num = int(url.rstrip("/").split("/")[-1]) if url.rstrip("/").split("/")[-1].isdigit() else 0
+        return {"url": url, "number": num}
+
+    def edit_pr(self, repo: str, number: int, *, title: str | None = None, body: str | None = None) -> None:
+        args = ["pr", "edit", str(number), "-R", repo]
+        if title:
+            args += ["--title", title]
+        if body is not None:
+            args += ["--body-file", "-"]
+        self._run(*args, input_text=body)
+
+    def comment_pr(self, repo: str, number: int, body: str) -> None:
+        self._run("pr", "comment", str(number), "-R", repo, "--body-file", "-", input_text=body)
+
+    def pr_view(self, repo: str, number: int) -> dict:
+        out = self._run("pr", "view", str(number), "-R", repo,
+                        "--json", "state,author,comments,reviews,url,headRefName")
+        return json.loads(out)
+
+    def can_push(self, repo: str) -> bool:
+        out = self._run("repo", "view", repo, "--json", "viewerPermission", check=False)
+        try:
+            perm = json.loads(out).get("viewerPermission", "")
+            return perm in ("ADMIN", "MAINTAIN", "WRITE")
+        except Exception:
+            return False
+
+
+@dataclass
+class Task:
+    title: str
+    goal: str
+    source: str
+    repo: str | None = None
+    issue_number: int | None = None
+    issue_url: str | None = None
+    labels: list[str] = field(default_factory=list)
+
+
+def parse_issue_target(target: str) -> tuple[str, int] | None:
+    m = ISSUE_URL_RE.match(target.strip())
+    if m:
+        return f"{m.group(1)}/{m.group(2)}", int(m.group(3))
+    m = ISSUE_REF_RE.match(target.strip())
+    if m:
+        return m.group(1), int(m.group(2))
+    return None
+
+
+def load_task(target: str, cfg: dict, *, cwd: Path | None = None) -> Task:
+    """Load a task from a GitHub issue URL/ref, a markdown/text file, or an inline string."""
+    ref = parse_issue_target(target)
+    if ref:
+        repo, num = ref
+        gh = GitHub(cfg["github"]["command"], repo=repo, cwd=cwd)
+        data = gh.issue_view(repo, num)
+        title = data.get("title") or f"Issue #{num}"
+        body = data.get("body") or ""
+        goal = f"# {title}\n\nIssue: {repo}#{num}\n\n{fence_untrusted(body, f'github-issue:{repo}#{num}')}"
+        labels = [lb.get("name", "") for lb in data.get("labels") or [] if isinstance(lb, dict)]
+        return Task(title=title, goal=goal, source=f"{repo}#{num}", repo=repo,
+                    issue_number=num, issue_url=data.get("url"), labels=labels)
+    p = Path(target)
+    if p.is_file():
+        text = read_text(p, "") or ""
+        return Task(title=first_line(text), goal=text.strip(), source=str(p.resolve()))
+    return Task(title=first_line(target), goal=target.strip(), source="inline")
+
+
+def acquire_repo(repo: str, cfg: dict) -> Path:
+    """Clone (or refresh) a remote GitHub repository into factory workspace; never loads foreign .factory.json."""
+    ws_root = Path(cfg["workspace"]["dir"]) if cfg["workspace"]["dir"] else factory_home(cfg) / "repos"
+    dest = ws_root / repo.replace("/", "-")
+    gh = GitHub(cfg["github"]["command"], repo=repo)
+    if dest.exists() and (dest / ".git").exists() and cfg["workspace"]["reuse_clones"]:
+        log(f"Reusing workspace clone {dest}")
+        g = Git(dest, cfg["publish"]["exclude_from_commit"])
+        g.discard_changes()
+        g._run("fetch", "--all", "--prune", check=False)
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if cfg["workspace"]["fork_on_readonly"] and not gh.can_push(repo):
+        log(f"No push access to {repo}; cloning via fork")
+        gh._run("repo", "fork", repo, "--clone=true", "--", str(dest))
+        g = Git(dest, cfg["publish"]["exclude_from_commit"])
+        if not g.remote_repo("upstream"):
+            g._run("remote", "add", "upstream", f"https://github.com/{repo}.git", check=False)
+        g._run("fetch", "upstream", check=False)
+    else:
+        gh._run("repo", "clone", repo, str(dest))
+    return dest

@@ -1,8 +1,3 @@
-"""Software factory: task -> design -> Lean-verified validation plan -> code <-> validate -> PR -> watch, with
-per-phase memory, an Obsidian knowledge vault and graded, self-curating Copilot skills."""
+"""Declarative spec-driven software factory."""
 
-__version__ = "0.1.0"
-
-from .proofkit import repair_git_env as _repair_git_env  # noqa: E402
-
-_repair_git_env()
+__version__ = "0.2.0"

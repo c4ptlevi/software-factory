@@ -1,7 +1,7 @@
 [
   {
     "run_id": "run-002",
-    "phase": "verify",
+    "phase": "acceptance",
     "lessons": [
       "Lean: after `unfold step`, `split` splits the pattern match instead of the if-then-else; `simp only [step]` fixes it (same issue as last time).",
       "Created spec/Spec.lean and verification-plan.json; plan-check passed with 6 theorems."

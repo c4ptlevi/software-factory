@@ -1,6 +1,6 @@
 ---
 name: software-factory
-description: Run the software factory (task -> design with explicit assumptions/decisions -> Lean-verified validation plan -> bounded code/validate loop -> PR with proofs -> PR watch -> Obsidian notes and graded skills) on a repository via its `sf` command. Use when the user asks to build, fix or change something "with the factory", to start, resume, inspect or watch a factory run, to grade/evaluate/curate skills, or to see what the factory learned.
+description: Run the software factory (task -> design with explicit assumptions/decisions, formalized and kernel-checked in Lean -> acceptance plan of the validations the code must pass -> bounded code/validate loop -> PR with proofs -> PR watch -> Obsidian notes and graded skills) on a repository via its `sf` command. Use when the user asks to build, fix or change something "with the factory", to start, resume, inspect or watch a factory run, to grade/evaluate/curate skills, or to see what the factory learned.
 ---
 # Software factory
 
@@ -34,19 +34,23 @@ holds only the change: a tests commit, then the code commit.
 
 1. **design** writes design.md, a plain engineering design doc sized to the work (problem or context, design,
    alternatives, risks, testing; no ids or formal vocabulary), and design.json: requirements R*, assumptions A*
-   (environment/domain/implementation), decisions D* (choice, alternatives, rationale) and a `model` sketch for Lean.
-2. **verify** writes a Lean 4 spec (decisions = defs, code = opaque, assumptions = axioms, requirements = theorems)
-   and an evidence plan (unit, property, differential, integration, e2e, api, browser, usage, …) with tests written
-   *before* the code. The plan is kernel-checked, traced to every id, hash-locked and run once on the old code
-   (new-behaviour checks must fail, guards must pass).
-3. **code ↔ validate** loops up to `loop.tries.code`; then it re-plans (back to design), up to `loop.max_replans`.
-   A falsified environment/domain assumption re-plans immediately.
-4. **publish** opens a PR with only code + tests. Its description is sized to the work: a kind badge (feature, fix,
+   (environment/domain/implementation), decisions D* (choice, alternatives, rationale), and formalizes it as a Lean 4
+   spec (decisions = defs, code = opaque, assumptions = axioms, requirements = theorems). The design is accepted only
+   when the Lean kernel checks every must-requirement's theorem (`sf design-check`). With `gates.design` (or
+   `--approve-design`) a person approves it (`sf approve <id>` / `--reject "notes"`) before anything else happens.
+2. **acceptance** plans the verifications and validations the code must pass, not the solution: an evidence plan
+   (unit, property, differential, integration, e2e, api, browser, usage, …) with tests written *before* the code,
+   traced to every id, hash-locked and run once on the old code (new-behaviour checks must fail, guards must pass).
+3. **code** implements against the frozen design, spec and tests, and commits.
+4. **validate** (deterministic, no agent) runs exactly the acceptance plan plus the Lean re-check on that commit. A
+   failure resumes the coder with the report, up to `loop.tries.code`; then it re-plans (back to design), up to
+   `loop.max_replans`. A falsified environment/domain assumption re-plans immediately.
+5. **publish** opens a PR with only code + tests. Its description is sized to the work: a kind badge (feature, fix,
    refactor, …) with examples or before/after cases, the verdict, decisions and what needs judgement; bigger diffs
    add guarantees, a reading order and the design diagram. Checks, design.md and the Lean spec are folded.
-5. Each phase agent also writes a retrospective in the same call (≤2 lessons, skills used, skills wished for)
+6. Each phase agent also writes a retrospective in the same call (≤2 lessons, skills used, skills wished for)
    → `<home>/memory/<id>/`.
-6. **wrapup**: the librarian distills `<home>/vault/Lessons.md` (≤2,500 characters, only what the code does not
+7. **wrapup**: the librarian distills `<home>/vault/Lessons.md` (≤2,500 characters, only what the code does not
    show; included in later briefs) and new skills; skills are graded and curated.
 
 ## Skills

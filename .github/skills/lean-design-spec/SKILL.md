@@ -1,15 +1,15 @@
 ---
 name: lean-design-spec
-description: Encode a software design as a Lean 4 spec (decisions as defs, implementation as opaque, assumptions as axioms, requirements as theorems) and get it to kernel-check. Use when writing or fixing a Spec.lean for a design, proving invariants of a model, or when a Lean proof/plan-check fails.
+description: Optional formal-methods skill usable in any phase (design, acceptance, code, or verify/review) to model tricky state machines or invariants in Lean 4 core and kernel-check them. Use only when formal proofs add real value — never mandatory.
 ---
-# Lean design spec
+# Lean 4 formal modeling (optional skill)
 
-The spec proves *assumptions + decisions ⟹ requirements* with the Lean kernel. Lean 4 core only (no Mathlib).
+Use this optional skill in **any phase** (design, acceptance, code, or verify/review) whenever a state machine, protocol, permission table, or invariant is subtle enough that a small Lean 4 core proof pays for itself. Lean is **not required** for normal designs or validation plans.
 
 ## When to use
 
-- Writing `spec/Spec.lean` for a design with ids R* (requirements), A* (assumptions), D* (decisions).
-- A Lean error or a plan-check error mentions axioms, theorems, `sorry` or unmapped names.
+- Modeling a state machine, transition table, or subtle invariant in any phase.
+- Checking a `.lean` spec with `lean <file>.lean` (exit 0, no `sorry` warning) or when the opt-in `lean_check` guardrail is enabled.
 
 ## Steps
 
@@ -23,7 +23,7 @@ The spec proves *assumptions + decisions ⟹ requirements* with the Lean kernel.
    (`axiom A3_unique_ids : ∀ o1 o2 : Order, o1.id = o2.id → o1 = o2`). Every axiom must appear in `lean_map`.
 5. Prove each **requirement** as a `theorem` about the *model* first (helper lemmas), then transfer it to `implX`
    with `rw [A1_conforms]`. A theorem that uses no assumption says nothing about the code.
-6. Check: `lean spec/Spec.lean` (exit 0, no `sorry` warning), then the factory plan-check.
+6. Check: `lean spec/Spec.lean` (exit 0, no `sorry` warning), then the factory design-check (`sf design-check`).
 
 ## Example (kernel-checked with Lean 4.36)
 
