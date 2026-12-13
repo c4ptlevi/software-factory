@@ -8,7 +8,7 @@ $goal
 ## Previous Feedback (if retrying or replanning)
 $feedback
 
-## Available Skills (optional — use any skill only if genuinely helpful)
+## Available Skills (scan before starting — load any that apply)
 $skills
 
 ## Learned Lessons (prior quirks & dead ends)
@@ -19,8 +19,10 @@ $lessons
    - Inspect repository structure, existing patterns, shared state, available utilities/APIs, and repo guidelines (`AGENTS.md`, linters, CI).
    - **For bugs/issues:** try to reproduce the symptom (run relevant tests/commands, inspect logs/state/traces) to verify the actual behavior and root cause.
    - **For features/other tasks:** trace how related components, APIs, interactions, data flows, and logs currently work and what building blocks already exist.
-   - **Inventory sibling callers/paths:** when fixing a shared-state, lock, lifecycle, or invariant bug, grep for all entry points/callers using that same primitive in the affected package/module (create, update, cancel, complete, rollback, cleanup, dry-run, etc.) so every sibling flow is consciously included or explicitly listed under **Scope & Non-Goals** rather than silently missed.
+   - **Inventory sibling callers, dual methods & parity paths:** when fixing a bug or invariant, grep for (a) **dual/counterpart methods & lifecycles** (`Map`/`Verify`, `Encode`/`Decode`, `Write`/`Erase`, `RangeMap`, `Sync`/`Async`), (b) **caller feature flags / config gates** (`enableX`, modes, composed rules) so gated behavior stays gated and composed rules still interact cleanly, and (c) **sibling backends / fallbacks** (`disk` vs `inmem`, byte/hash fallbacks, create/cancel/rollback/cleanup/dry-run). When the root cause lives in a shared lifecycle/runner/helper mechanism, explicitly weigh fixing that shared mechanism vs patching only the single mode named in the issue; handle each in-scope counterpart or justify why it stays out of scope under **Scope & Non-Goals** rather than silently missing it.
+   - **Check `git blame` before inverting existing tests or guards:** if your fix requires changing or flipping a pre-existing test assertion or removing an existing check, run `git log -S` / `git blame` on it first to verify *why* it exists and cite that evidence in `.factory/design.md` so you do not break a live invariant (e.g., feature-flag gating or copy-phase safety).
    - **Verify every factual claim in code (never guess from memory):** before stating how an existing primitive, lock, lease, retry, timeout, background worker, default, or lower-layer backend behaves, read the implementing file(s) and cite `path:symbol` (or `path:line`) in `.factory/design.md`. If you have not read the implementation, verify it first or explicitly mark it unverified / omit the claim — never assert unverified behavior as fact.
+   - **Scope internal flags/state to their exact lifecycle window:** avoid leaving transient guards, closed/shutdown flags, or fallback toggles active outside the exact window they protect (e.g., post-`__exit__` or post-rollback misuse).
    - Keep tracked files untouched: put any scratch repro script, overlay, or raw logs under `.factory/scratch/`, and write your design to `.factory/design.md`.
 2. **Minimize scope & code changes first, solve completely.**
    - Solve the task at the **right layer** by reusing existing primitives/APIs instead of rewriting lower-layer backends, drivers, or unrelated packages.

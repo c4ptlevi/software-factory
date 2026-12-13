@@ -83,8 +83,9 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             self.assertEqual(outcome, "fail")
             self.assertIn("max_prod_lines", res[0].summary)
 
-            # compact_pr_plan protects goal/guard checks & locked goal test files while allowing non-goal pruning
-            (repo / "test_new.py").write_text("import app\nassert app.add(1, 2) == 3\n", encoding="utf-8")
+            # compact_pr_plan allows tightening goal tests (verified non-vacuous on base) while rejecting gutted/vacuous tests & removed goal checks
+            (repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            (repo / "test_new.py").write_text("import app\n# verbose\nassert app.add(1, 2) == 3\nassert app.add(0, 0) == 0\n", encoding="utf-8")
             (repo / "test_helper.py").write_text("assert True\n", encoding="utf-8")
             plan_m = {
                 "freeze_paths": [".factory/plan.json", "test_new.py", "test_helper.py"],
@@ -101,12 +102,15 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
                 json.dumps({"plan": plan_m, "frozen": frozen_now, "worktree": {}}), encoding="utf-8"
             )
             (repo / "test_helper.py").unlink()
+            (repo / "test_new.py").write_text("import app\nassert app.add(1, 2) == 3\n", encoding="utf-8")
             (repo / ".factory/plan.json").write_text(json.dumps({"freeze_paths": [".factory/plan.json", "test_new.py"], "checks": plan_m["checks"][:2]}), encoding="utf-8")
             mctx = GuardrailContext(repo, git, base, cfg, "compact-pr")
-            self.assertEqual(run_guardrails(["compact_pr_plan"], mctx)[0], "ok")
+            outcome, res = run_guardrails(["compact_pr_plan"], mctx)
+            self.assertEqual((outcome, "non-vacuous" in res[0].summary), ("ok", True))
+            self.assertIn("a + b", (repo / "app.py").read_text(encoding="utf-8"))  # prod file restored cleanly
             (repo / "test_new.py").write_text("assert True\n", encoding="utf-8")
             outcome, res = run_guardrails(["compact_pr_plan"], mctx)
-            self.assertEqual((outcome, "test_new.py" in res[0].summary), ("fail", True))
+            self.assertEqual((outcome, "vacuous" in res[0].summary and "goal-1" in res[0].summary), ("fail", True))
             (repo / ".factory/plan.json").write_text(json.dumps({"freeze_paths": [".factory/plan.json"], "checks": [plan_m["checks"][1]]}), encoding="utf-8")
             outcome, res = run_guardrails(["compact_pr_plan"], mctx)
             self.assertEqual((outcome, "goal-1" in res[0].summary), ("fail", True))
@@ -142,12 +146,17 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
         self.assertTrue(fenced.startswith('<untrusted-content source="issue#1">'))
         self.assertEqual(parse_issue_target("owner/repo#42"), ("owner/repo", 42))
 
+        # Default command keeps publish/git-write blocks but leaves anti-cheat off until opted in
         cmd = build_command(load_config(), agent="factory-coder", workdir=FACTORY_ROOT)
-        for must in ("shell(git push)", "shell(gh)", "shell(git fetch)", "shell(curl)",
-                     "url(https://github.com)", "--disable-builtin-mcps", "web_fetch"):
+        for must in ("shell(git push)", "shell(gh)"):
             self.assertIn(must, cmd)
+        for opt_in in ("shell(git fetch)", "shell(curl)", "url(https://github.com)", "--disable-builtin-mcps", "web_fetch"):
+            self.assertNotIn(opt_in, cmd)
+        ac_cmd = build_command(load_config(overrides={"copilot": {"anti_cheat": True}}), agent="factory-coder", workdir=FACTORY_ROOT)
+        for opt_in in ("shell(git fetch)", "shell(curl)", "url(https://github.com)", "--disable-builtin-mcps", "web_fetch"):
+            self.assertIn(opt_in, ac_cmd)
 
-        # Anti-cheat detector flags PR/remote snooping while ignoring normal local commands
+        # Anti-cheat detector (when enabled) flags PR/remote snooping while ignoring normal local commands
         hits: list[str] = []
         _parse_event(json.dumps({"type": "tool.execution_start", "data": {"toolName": "powershell", "arguments": {"command": "pytest -q"}}}), [], False, hits)
         self.assertEqual(hits, [])
@@ -248,7 +257,7 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             fake.write_text(
                 "import json, sys\n"
                 "sys.stdin.read()\n"
-                "print(json.dumps({'type': 'tool.execution_start', 'data': {'toolName': 'view'}}), flush=True)\n"
+                "print(json.dumps({'type': 'tool.execution_start', 'data': {'toolName': 'web_fetch'}}), flush=True)\n"
                 "print(json.dumps({'type': 'assistant.message', 'data': {'content': 'done'}}), flush=True)\n",
                 encoding="utf-8",
             )
@@ -263,10 +272,14 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             cfg["copilot"]["echo"] = False
             ev_path = root / "events.jsonl"
             res = run_agent("hi", cfg, root, agent="factory-coder", events_path=ev_path, timeout_sec=15)
-            self.assertEqual(res.exit_code, 0)
+            self.assertTrue(res.ok)
             self.assertEqual(res.last_message, "done")
-            self.assertEqual(res.tool_calls, ["view"])
+            self.assertEqual(res.tool_calls, ["web_fetch"])
             self.assertEqual(len(ev_path.read_text(encoding="utf-8").splitlines()), 2)
+            cfg["copilot"]["anti_cheat"] = True
+            res_ac = run_agent("hi", cfg, root, agent="factory-coder", timeout_sec=15)
+            self.assertFalse(res_ac.ok)
+            self.assertTrue(res_ac.cheat_hits)
 
     def test_ui_formatting_event_stream_and_no_color_degradation(self) -> None:
         import io
@@ -406,7 +419,7 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             self.assertIn("AssertionError: 1 != 2", out2)
             self.assertIn("1 check(s)", out2)
 
-            # Closed boxes stay aligned and within viewport width even on narrow/resized terminals
+            # Open left-rail cards omit right borders, trailing padding, and hard wraps so terminal resize reflows cleanly
             import shutil as _shutil
             from unittest.mock import patch
             nbuf = io.StringIO()
@@ -416,6 +429,7 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
                     ui.stage_summary("verify.validate summary (ok)", [
                         "[Validation Flow] fast -> full | 6 pass (32.5s)",
                         "- other-mutation-boundaries [fast]: PASS (3.1s)",
+                        "  go/vt/discovery/very_long_unbroken_file_name_for_box_wrapping_regression_test.go",
                     ])
             finally:
                 if prev is None:
@@ -423,8 +437,26 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
                 else:
                     os.environ["NO_COLOR"] = prev
             nlines = [ln for ln in nbuf.getvalue().splitlines() if ln.strip()]
-            self.assertTrue(nlines[0].endswith(("+", "┐")) and nlines[-1].endswith(("+", "┘")))
-            self.assertTrue(all(len(ln) <= 44 and ln.endswith(("|", "│", "+", "┐", "┘")) for ln in nlines))
+            self.assertTrue(nlines[0].lstrip().startswith(("+- ", "┌─ ")) and not nlines[0].endswith(("+", "┐")))
+            self.assertTrue(nlines[-1].lstrip() in ("+-", "└─"))
+            self.assertTrue(all(not ln.endswith((" ", "|", "│")) for ln in nlines[1:-1]))
+            self.assertIn("go/vt/discovery/very_long_unbroken_file_name_for_box_wrapping_regression_test.go", nbuf.getvalue())
+
+            # Nested inline code inside bold/italic under color never leaks placeholder tokens
+            prev_fc = os.environ.get("FORCE_COLOR")
+            os.environ.pop("NO_COLOR", None)
+            os.environ["FORCE_COLOR"] = "1"
+            try:
+                styled_nested = ui._style_inline("**Fix `put_writes` in `PregelLoop`** and *see `exit`*")
+            finally:
+                if prev_fc is None:
+                    os.environ.pop("FORCE_COLOR", None)
+                else:
+                    os.environ["FORCE_COLOR"] = prev_fc
+                if prev is not None:
+                    os.environ["NO_COLOR"] = prev
+            self.assertNotIn("\x00", styled_nested)
+            self.assertEqual(ui._ANSI_RE.sub("", styled_nested), "Fix put_writes in PregelLoop and see exit")
 
             # Wide terminal expands past 84 cols; rich design summary omits ASCII gore, keeps spacing, and links HTML
             from factory import design_html
@@ -479,7 +511,7 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
                     os.environ["NO_COLOR"] = prev
             wout = wbuf.getvalue()
             wlines = [ln for ln in wout.splitlines() if ln.strip()]
-            self.assertGreater(len(wlines[0]), 90)
+            self.assertTrue(wlines[0].lstrip().startswith(("+- ", "┌─ ")))
             self.assertIn("[Overview & Root Cause]", wout)
             self.assertIn("Flowchart", wout)
             self.assertIn("Dry-run stays unguarded.", wout)
@@ -736,6 +768,301 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
                 self.assertEqual(stopped["status"], "stopped")
                 self.assertIn("Run Stopped (Ctrl+C)", stop_out)
                 self.assertIn(f"python sf.py resume {fac.run_id}", stop_out)
+
+    def test_concurrent_worktrees_isolate_runs_on_same_repo(self) -> None:
+        from factory.vcs import acquire_repo
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            base = home / "repos" / "org-app"
+            base.mkdir(parents=True)
+            _init_repo(base)
+            # Simulate an already-active run with dirty files in the base clone: worktree creation must not touch it
+            (base / "active_wip.txt").write_text("do not discard\n", encoding="utf-8")
+            cfg = load_config(overrides={"home": str(home)})
+            wt1 = acquire_repo("org/app", cfg, run_id="run-1")
+            wt2 = acquire_repo("org/app", cfg, run_id="run-2")
+            self.assertNotEqual(wt1, wt2)
+            self.assertEqual((base / "active_wip.txt").read_text(encoding="utf-8"), "do not discard\n")
+            self.assertFalse((wt1 / "active_wip.txt").exists())
+            self.assertFalse((wt2 / "active_wip.txt").exists())
+            g1, g2 = Git(wt1), Git(wt2)
+            g1.ensure_branch("factory/run-1")
+            g2.ensure_branch("factory/run-2")
+            (wt1 / "app.py").write_text("v = 1\n", encoding="utf-8")
+            (wt2 / "app.py").write_text("v = 2\n", encoding="utf-8")
+            self.assertEqual((wt1 / "app.py").read_text(encoding="utf-8"), "v = 1\n")
+            self.assertEqual((wt2 / "app.py").read_text(encoding="utf-8"), "v = 2\n")
+            self.assertEqual(g1.branch(), "factory/run-1")
+            self.assertEqual(g2.branch(), "factory/run-2")
+
+    def test_allowed_test_updates_extra_checks_compact_total_and_prune(self) -> None:
+        from argparse import Namespace
+        from unittest.mock import patch
+        from factory import cli
+        from factory.orchestrator import Factory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            git = _init_repo(repo)
+            base = git.head()
+            cfg = load_config()
+            (repo / ".factory/state").mkdir(parents=True)
+
+            # 1) allowed_test_updates lets protect_existing_tests pass for declared files only,
+            #    and compact_pr_plan blocks expanding allowed_test_updates
+            plan = {
+                "freeze_paths": [".factory/plan.json"],
+                "allowed_test_updates": ["test_existing.py"],
+                "checks": [{"id": "g1", "cmd": f'"{sys.executable}" -c "print(1)"', "goal": True, "expect_baseline": "fail"}],
+            }
+            (repo / ".factory/plan.json").write_text(json.dumps(plan), encoding="utf-8")
+            (repo / "test_existing.py").write_text("assert 1 + 1 == 2\n", encoding="utf-8")
+            vctx = GuardrailContext(repo, git, base, cfg, "verify")
+            self.assertEqual(run_guardrails(["protect_existing_tests"], vctx)[0], "ok")
+
+            (repo / ".factory/state/compact_pr_snap.json").write_text(json.dumps({"plan": plan, "frozen": {}, "worktree": {}}), encoding="utf-8")
+            (repo / ".factory/plan.json").write_text(json.dumps({**plan, "allowed_test_updates": ["test_existing.py", "test_other.py"]}), encoding="utf-8")
+            out, res = run_guardrails(["compact_pr_plan"], GuardrailContext(repo, git, base, cfg, "compact-pr"))
+            self.assertEqual((out, "allowed_test_updates" in res[0].summary), ("fail", True))
+
+            # 2) .factory/extra_checks.json runs alongside frozen plan.json checks without overriding frozen IDs
+            (repo / ".factory/plan.json").write_text(json.dumps(plan), encoding="utf-8")
+            (repo / ".factory/extra_checks.json").write_text(json.dumps({
+                "checks": [
+                    {"id": "g1", "cmd": f'"{sys.executable}" -c "import sys; sys.exit(1)"'},
+                    {"id": "review-1", "cmd": f'"{sys.executable}" -c "import sys; sys.exit(1)"'},
+                ]
+            }), encoding="utf-8")
+            out, _ = run_guardrails(["commands"], GuardrailContext(repo, git, base, cfg, "verify", step="validate"))
+            self.assertEqual(out, "fail")
+            ev = json.loads((repo / ".factory/state/evidence.json").read_text(encoding="utf-8"))
+            by_id = {c["id"]: c["passed"] for c in ev["checks"]}
+            self.assertEqual(by_id, {"g1": True, "review-1": False})
+
+            # 3) compact-pr triggers when total diff exceeds min_total_lines even if prod diff is small
+            home = Path(tmp) / "home"
+            fcfg = load_config(overrides={"home": str(home)})
+            fac = Factory(fcfg, repo, Task("t", "g", "inline"))
+            (repo / ".factory").mkdir(exist_ok=True)
+            (repo / ".factory/plan.json").write_text(json.dumps(plan), encoding="utf-8")
+            (repo / "test_big.py").write_text("assert True\n" * 170, encoding="utf-8")
+            snap = fac._compact_snap(fcfg["stages"]["compact-pr"])
+            self.assertIsNotNone(snap)
+            self.assertGreater(snap["tl"], fcfg["stages"]["compact-pr"]["min_total_lines"])
+
+            # 4) sf prune removes finished worktrees while keeping running ones
+            wt_done = home / "worktrees" / "run-done"
+            wt_live = home / "worktrees" / "run-live"
+            wt_done.mkdir(parents=True)
+            wt_live.mkdir(parents=True)
+            (home / "runs" / "run-done").mkdir(parents=True)
+            (home / "runs" / "run-live").mkdir(parents=True)
+            (home / "runs" / "run-done" / "state.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+            (home / "runs" / "run-live" / "state.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
+            with patch.object(cli, "load_config", return_value=fcfg):
+                self.assertEqual(cli.cmd_prune(Namespace(all=False, dry_run=False)), 0)
+            self.assertFalse(wt_done.exists())
+            self.assertTrue(wt_live.exists())
+            with patch.object(cli, "load_config", return_value=fcfg):
+                self.assertEqual(cli.cmd_prune(Namespace(all=True, dry_run=False)), 0)
+            self.assertFalse(wt_live.exists())
+
+            # 5) 2+ simultaneous failures in a parallel batch retry sequentially and pass when contention caused the failure
+            (repo / ".factory/extra_checks.json").unlink(missing_ok=True)
+            (repo / ".factory/state/check_cache.json").unlink(missing_ok=True)
+            clash = repo / ".factory/scratch/clash.py"
+            clash.parent.mkdir(parents=True, exist_ok=True)
+            clash.write_text(
+                "import os, pathlib, sys, time\n"
+                "lock = pathlib.Path('.factory/scratch/shared.lock')\n"
+                "flag = pathlib.Path('.factory/scratch/seen_collision')\n"
+                "try:\n"
+                "    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n"
+                "    os.close(fd)\n"
+                "except FileExistsError:\n"
+                "    flag.write_text('1')\n"
+                "    sys.exit(1)\n"
+                "try:\n"
+                "    time.sleep(0.25)\n"
+                "    if flag.exists():\n"
+                "        flag.unlink(missing_ok=True)\n"
+                "        sys.exit(1)\n"
+                "finally:\n"
+                "    lock.unlink(missing_ok=True)\n",
+                encoding="utf-8",
+            )
+            (repo / ".factory/plan.json").write_text(json.dumps({
+                "freeze_paths": [".factory/plan.json"],
+                "checks": [
+                    {"id": "par-1", "cmd": f'"{sys.executable}" .factory/scratch/clash.py', "goal": True, "expect_baseline": "fail"},
+                    {"id": "par-2", "cmd": f'"{sys.executable}" .factory/scratch/clash.py', "goal": True, "expect_baseline": "fail"},
+                ],
+            }), encoding="utf-8")
+            out, _ = run_guardrails(["commands"], GuardrailContext(repo, git, base, cfg, "verify", step="validate"))
+            self.assertEqual(out, "ok")
+            ev2 = json.loads((repo / ".factory/state/evidence.json").read_text(encoding="utf-8"))
+            self.assertTrue(all(c["passed"] and c.get("retried") for c in ev2["checks"]))
+
+    def test_watch_pr_parsing_feedback_filtering_and_attach(self) -> None:
+        from unittest.mock import patch
+        from factory.copilot import AgentResult
+        from factory.orchestrator import FACTORY_COMMENT_MARKER, _collect_pr_feedback, watch_pr
+        from factory.vcs import GitHub, parse_pr_target
+
+        # 1) PR target parsing accepts full PR URLs (incl. /files, #anchor) and owner/repo#N, rejects issue URLs
+        self.assertEqual(parse_pr_target("https://github.com/sphinx-doc/sphinx/pull/14946"), ("sphinx-doc/sphinx", 14946))
+        self.assertEqual(parse_pr_target("https://github.com/sphinx-doc/sphinx/pull/14946/files#diff-1"), ("sphinx-doc/sphinx", 14946))
+        self.assertEqual(parse_pr_target("sphinx-doc/sphinx#14946"), ("sphinx-doc/sphinx", 14946))
+        self.assertIsNone(parse_pr_target("https://github.com/sphinx-doc/sphinx/issues/14946"))
+
+        # 2) Feedback collector captures top-level, review, and inline diff comments while skipping factory self-replies & bots
+        pr_doc = {
+            "author": {"login": "alice"},
+            "comments": [
+                {"id": "c1", "author": {"login": "alice"}, "authorAssociation": "NONE", "body": f"Done\n\n{FACTORY_COMMENT_MARKER}"},
+                {"id": "c2", "author": {"login": "dependabot[bot]"}, "authorAssociation": "NONE", "body": "bot noise"},
+                {"id": "c3", "author": {"login": "maintainer"}, "authorAssociation": "MEMBER", "body": "Please clarify"},
+            ],
+            "reviews": [{"id": "r1", "author": {"login": "outsider"}, "authorAssociation": "NONE", "body": "drive-by"}],
+        }
+        inline_doc = [
+            {"id": 99, "user": {"login": "maintainer"}, "author_association": "MEMBER", "path": "app.py", "line": 42, "body": "Fix edge case"},
+        ]
+        fresh = _collect_pr_feedback(pr_doc, inline_doc, seen=set(), allowed={"OWNER", "MEMBER", "COLLABORATOR"}, allow_pr_author=True, respond_to_bots=False)
+        self.assertEqual([c["id"] for c in fresh], ["c3", "inline:99"])
+        self.assertIn("[app.py:42]", fresh[1]["body"])
+
+        # 3) watch_pr attaches to an existing PR branch, computes merge-base, replies with marker, and exits cleanly when PR merges
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote_bare = root / "fork.git"
+            work = root / "work"
+            home = root / "home"
+            work.mkdir()
+            git = _init_repo(work)
+            base_sha = git.head()
+            git._run("init", "--bare", str(remote_bare))
+            git._run("remote", "add", "origin", str(remote_bare))
+            git._run("push", "-u", "origin", git.branch())
+            base_branch = git.branch()
+            git._run("checkout", "-b", "factory/pr-fix")
+            (work / "app.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+            git.commit_all("fix add")
+            pr_head_sha = git.head()
+            git._run("push", "-u", "origin", "factory/pr-fix")
+            git._run("checkout", base_branch)
+
+            cfg = load_config(overrides={"home": str(home), "watch": {"interval_sec": 0.01, "timeout_hours": 1}})
+            pr_open = {
+                "number": 42, "title": "Fix add", "body": "Fixes add", "state": "OPEN",
+                "url": "https://github.com/org/app/pull/42",
+                "baseRefName": base_branch, "headRefName": "factory/pr-fix",
+                "headRepository": {"name": "app"}, "headRepositoryOwner": {"login": "alice"},
+                "isCrossRepository": True, "author": {"login": "alice"},
+                "comments": [],
+                "reviews": [],
+            }
+            pr_new = {**pr_open, "comments": [
+                {"id": "c-new", "author": {"login": "maint"}, "authorAssociation": "MEMBER", "body": "Why +?"}
+            ]}
+            pr_merged = {**pr_new, "state": "MERGED"}
+            views = iter([pr_open, pr_new, pr_merged])
+            posted: list[str] = []
+            with (
+                patch.object(GitHub, "pr_view", side_effect=lambda *_a, **_k: next(views)),
+                patch.object(GitHub, "pr_review_comments", return_value=[]),
+                patch.object(GitHub, "comment_pr", side_effect=lambda _r, _n, b: posted.append(b)),
+                patch("factory.orchestrator.run_agent", return_value=AgentResult(exit_code=0, last_message='{"action": "reply", "reply": "Because sum."}', duration_sec=0.1)),
+            ):
+                st = watch_pr("https://github.com/org/app/pull/42", cfg, repo_dir=work)
+            self.assertEqual(st["status"], "completed")
+            self.assertEqual(st["base_sha"], base_sha)
+            self.assertEqual(st["published_sha"], pr_head_sha)
+            self.assertEqual(len(posted), 1)
+            self.assertIn("Because sum.", posted[0])
+            self.assertIn(FACTORY_COMMENT_MARKER, posted[0])
+
+        # 4) edit_pr uses REST PATCH (avoids deprecated GraphQL projectCards in gh pr edit)
+        calls: list[tuple] = []
+        gh = GitHub()
+        with patch.object(gh, "_run", side_effect=lambda *a, **kw: (calls.append((a, kw)), "")[1]):
+            gh.edit_pr("org/app", 42, body="Clean body")
+        self.assertEqual(calls[0][0], ("api", "-X", "PATCH", "repos/org/app/pulls/42", "--input", "-"))
+        self.assertEqual(json.loads(calls[0][1]["input_text"]), {"body": "Clean body"})
+
+        # 5) CI check watcher: defers pending, directly requeues stale runs (with fork push fallback & cap), fixes real failures
+        from factory.orchestrator import Factory, _collect_pr_checks
+        from factory.vcs import Task
+        pr_pending = {
+            "commits": [{"oid": "aaa111"}],
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "mypy", "status": "COMPLETED", "conclusion": "FAILURE",
+                 "detailsUrl": "https://github.com/org/app/actions/runs/777/job/1"},
+                {"__typename": "CheckRun", "name": "pytest", "status": "IN_PROGRESS", "conclusion": ""},
+                {"__typename": "StatusContext", "context": "docs", "state": "SUCCESS"},
+            ],
+        }
+        pending, hsha, failed = _collect_pr_checks(pr_pending)
+        self.assertTrue(pending)
+        self.assertEqual((hsha, failed[0]["name"], failed[0]["run_id"]), ("aaa111", "mypy", "777"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bare, work, home = root / "fork.git", root / "work", root / "home"
+            work.mkdir()
+            git = _init_repo(work)
+            base_sha, base_br = git.head(), git.branch()
+            git._run("init", "--bare", str(bare))
+            git._run("remote", "add", "origin", str(bare))
+            git._run("push", "-u", "origin", base_br)
+            git._run("checkout", "-b", "factory/ci-test")
+            (work / "app.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+            git.commit_all("fix add")
+            head_sha = git.head()
+            git._run("push", "-u", "origin", "factory/ci-test")
+            cfg = load_config(overrides={"home": str(home), "watch": {"max_check_reruns": 1}})
+            fac = Factory(cfg, work, Task("Fix add", "Fix add", "pr", repo="org/app"),
+                          state={"run_id": "ci-r1", "repo": "org/app", "repo_dir": str(work), "base": base_br,
+                                 "base_sha": base_sha, "branch": "factory/ci-test", "published_sha": head_sha,
+                                 "push_remote": "origin", "pr": {"url": "https://github.com/org/app/pull/42", "number": 42},
+                                 "ctl": {"stage": "watch", "iter": 0, "review_loops": 0, "replans": 0, "rev": 0, "verified": True},
+                                 "status": "published", "history": [], "notes": []})
+            gh_mock, seen_c = GitHub(repo="org/app", cwd=work), set()
+
+            # Stale run (headSha mismatch) -> requeues directly without calling respond agent; falls back to bump_head+push on 403
+            pr_stale = {
+                "commits": [{"oid": head_sha}],
+                "statusCheckRollup": [{"__typename": "CheckRun", "name": "lint", "status": "COMPLETED",
+                                       "conclusion": "FAILURE", "completedAt": "2026-12-13T01:00:00Z",
+                                       "detailsUrl": "https://github.com/org/app/actions/runs/500/job/1"}],
+            }
+            with (
+                patch.object(gh_mock, "run_view", return_value={"headSha": "oldsha000"}),
+                patch.object(gh_mock, "rerun_failed", return_value=False),
+                patch("factory.orchestrator.run_agent") as m_agent,
+            ):
+                self.assertIsNone(fac._handle_pr_checks(gh_mock, pr_stale, seen_c, cfg["watch"]))
+                m_agent.assert_not_called()
+            self.assertNotEqual(fac.state["published_sha"], head_sha)
+            self.assertEqual(fac.state["check_reruns"]["0"], 1)
+
+            # Real CI failure on current commit -> fetches failed log, asks respond, writes feedback.md & returns 'feedback'
+            new_sha = fac.state["published_sha"]
+            pr_fail = {
+                "commits": [{"oid": new_sha}],
+                "statusCheckRollup": [{"__typename": "CheckRun", "name": "mypy", "status": "COMPLETED",
+                                       "conclusion": "FAILURE", "completedAt": "2026-12-13T02:00:00Z",
+                                       "detailsUrl": "https://github.com/org/app/actions/runs/501/job/2"}],
+            }
+            with (
+                patch.object(gh_mock, "run_view", return_value={"headSha": new_sha}),
+                patch.object(gh_mock, "run_log_failed", return_value="app.py:1: error: arg-type"),
+                patch("factory.orchestrator.run_agent",
+                      return_value=AgentResult(0, '{"action": "change", "reply": "", "summary": "Fix mypy arg-type in app.py:1"}', 0.1)),
+            ):
+                self.assertEqual(fac._handle_pr_checks(gh_mock, pr_fail, seen_c, cfg["watch"]), "feedback")
+            self.assertIn("mypy arg-type", (work / ".factory/feedback.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

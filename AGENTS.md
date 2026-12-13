@@ -23,9 +23,10 @@ Instructions for coding agents working on this repository (the software factory 
   (`design → acceptance → code → verify → compact-pr → publish → watch → done`). `factory/control.py` is its line-by-line mirror,
   and `tests/test_control.py` checks them differentially on a full state grid. Change both together, keep the theorems
   proving (`lean verification/spec/Factory.lean`), and keep the Lean file LF-only.
-- **Rollback-safe `compact-pr` stage.** After `verify` passes (`verified := true`), `compact-pr` shrinks production diffs
-  above `min_prod_lines` while keeping goal/guard checks & locked test files intact (`compact_pr_plan`) and allowing
-  pruning of dead non-goal helper checks/tests. Any failure or timeout emits `.rollback` (restoring the verified
+- **Rollback-safe `compact-pr` stage.** After `verify` passes (`verified := true`), `compact-pr` shrinks bloated code
+  and newly added tests above `min_prod_lines` / `min_total_lines` while keeping goal/guard checks intact
+  (`compact_pr_plan`), re-verifying any edited goal tests still fail against unpatched base production code, and
+  allowing pruning of dead non-goal helper checks/tests. Any failure or timeout emits `.rollback` (restoring the verified
   snapshot) and still publishes `verified = true` — proved in Lean (`compact_pr_preserves_verified`, `compact_pr_never_loses_work`).
 - **Converged `verify` stage.** `verify` runs enabled sub-steps in order (`validate` deterministic guardrails →
   adversarial stress-testing & multi-aspect `review`). Validation failures retry `code` (`tries.code`);

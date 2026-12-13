@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import factory_home
-from .util import first_line, log, read_text, run_cmd
+from .util import first_line, log, merged_env, read_text, run_cmd
 
 ISSUE_URL_RE = re.compile(r"^https?://github\.com/([^/]+)/([^/]+)/issues/(\d+)(?:[#?].*)?$")
+PR_URL_RE = re.compile(r"^https?://github\.com/([^/]+)/([^/]+)/pull/(\d+)(?:[/#?].*)?$")
 ISSUE_REF_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
+ACTIONS_RUN_RE = re.compile(r"/actions/runs/(\d+)")
 GITHUB_REMOTE_RE = re.compile(r"(?:github\.com[:/])([^/]+/[^/.]+?)(?:\.git)?$")
 TEST_PATH_RE = re.compile(r"(^|/)tests?/|(^|/)test_[^/]+\.|_test\.[^/]+$|\.test\.[^/]+$|\.spec\.[^/]+$", re.I)
 
@@ -43,7 +46,8 @@ class Git:
         if ref.startswith(f"{remote}/"):
             return ref.split("/", 1)[1]
         for cand in ("main", "master"):
-            if self._run("rev-parse", "--verify", cand, check=False):
+            if (self._run("rev-parse", "--verify", f"refs/remotes/{remote}/{cand}", check=False)
+                    or self._run("rev-parse", "--verify", cand, check=False)):
                 return cand
         return self.branch()
 
@@ -165,10 +169,20 @@ class Git:
         return self.head()
 
     def push(self, remote: str, branch: str, force_with_lease: bool = False) -> None:
-        args = ["push", "-u", remote, branch]
+        refspec = branch if self.branch() == branch else f"HEAD:{branch}"
+        args = ["push", "-u", remote, refspec]
         if force_with_lease:
             args.insert(1, "--force-with-lease")
         self._run(*args)
+
+    def bump_head(self) -> str:
+        """Amend HEAD with a bumped committer timestamp to retrigger CI without adding a commit."""
+        prev = int(self._run("log", "-1", "--format=%ct", check=False) or "0")
+        res = run_cmd(["git", "commit", "--amend", "--no-edit"], cwd=self.root,
+                      env=merged_env({"GIT_COMMITTER_DATE": f"{max(int(time.time()), prev + 1)} +0000"}))
+        if not res.ok:
+            raise RuntimeError(f"git commit --amend failed ({res.code}): {(res.err or res.out).strip()}")
+        return self.head()
 
 
 class GitHub:
@@ -199,20 +213,42 @@ class GitHub:
         return {"url": url, "number": num}
 
     def edit_pr(self, repo: str, number: int, *, title: str | None = None, body: str | None = None) -> None:
-        args = ["pr", "edit", str(number), "-R", repo]
-        if title:
-            args += ["--title", title]
-        if body is not None:
-            args += ["--body-file", "-"]
-        self._run(*args, input_text=body)
+        payload = {k: v for k, v in (("title", title), ("body", body)) if v is not None}
+        if payload:
+            self._run("api", "-X", "PATCH", f"repos/{repo}/pulls/{number}", "--input", "-",
+                      input_text=json.dumps(payload))
 
     def comment_pr(self, repo: str, number: int, body: str) -> None:
         self._run("pr", "comment", str(number), "-R", repo, "--body-file", "-", input_text=body)
 
     def pr_view(self, repo: str, number: int) -> dict:
-        out = self._run("pr", "view", str(number), "-R", repo,
-                        "--json", "state,author,comments,reviews,url,headRefName")
+        out = self._run(
+            "pr", "view", str(number), "-R", repo, "--json",
+            "number,title,body,state,author,comments,reviews,commits,statusCheckRollup,url,baseRefName,headRefName,headRepository,headRepositoryOwner,isCrossRepository",
+        )
         return json.loads(out)
+
+    def pr_review_comments(self, repo: str, number: int) -> list[dict]:
+        out = self._run("api", f"repos/{repo}/pulls/{number}/comments", "--paginate", check=False)
+        try:
+            data = json.loads(re.sub(r"\]\s*\[", ",", out)) if out else []
+            return [c for c in data if isinstance(c, dict)] if isinstance(data, list) else []
+        except ValueError:
+            return []
+
+    def run_view(self, repo: str, run_id: str) -> dict:
+        out = self._run("run", "view", str(run_id), "-R", repo, "--json", "headSha,status,conclusion,name,url", check=False)
+        try:
+            return json.loads(out) if out else {}
+        except ValueError:
+            return {}
+
+    def run_log_failed(self, repo: str, run_id: str, max_chars: int = 4000) -> str:
+        out = self._run("run", "view", str(run_id), "-R", repo, "--log-failed", check=False)
+        return out[-max_chars:] if len(out) > max_chars else out
+
+    def rerun_failed(self, repo: str, run_id: str) -> bool:
+        return run_cmd([self.cmd, "run", "rerun", str(run_id), "-R", repo, "--failed"], cwd=self.cwd).ok
 
     def can_push(self, repo: str) -> bool:
         out = self._run("repo", "view", repo, "--json", "viewerPermission", check=False)
@@ -244,6 +280,16 @@ def parse_issue_target(target: str) -> tuple[str, int] | None:
     return None
 
 
+def parse_pr_target(target: str) -> tuple[str, int] | None:
+    m = PR_URL_RE.match(target.strip())
+    if m:
+        return f"{m.group(1)}/{m.group(2)}", int(m.group(3))
+    m = ISSUE_REF_RE.match(target.strip())
+    if m:
+        return m.group(1), int(m.group(2))
+    return None
+
+
 def load_task(target: str, cfg: dict, *, cwd: Path | None = None) -> Task:
     """Load a task from a GitHub issue URL/ref, a markdown/text file, or an inline string."""
     ref = parse_issue_target(target)
@@ -264,25 +310,32 @@ def load_task(target: str, cfg: dict, *, cwd: Path | None = None) -> Task:
     return Task(title=first_line(target), goal=target.strip(), source="inline")
 
 
-def acquire_repo(repo: str, cfg: dict) -> Path:
-    """Clone (or refresh) a remote GitHub repository into factory workspace; never loads foreign .factory.json."""
+def acquire_repo(repo: str, cfg: dict, run_id: str | None = None) -> Path:
+    """Clone (or refresh) a remote GitHub repo and allocate an isolated per-run git worktree."""
     ws_root = Path(cfg["workspace"]["dir"]) if cfg["workspace"]["dir"] else factory_home(cfg) / "repos"
     dest = ws_root / repo.replace("/", "-")
     gh = GitHub(cfg["github"]["command"], repo=repo)
     if dest.exists() and (dest / ".git").exists() and cfg["workspace"]["reuse_clones"]:
         log(f"Reusing workspace clone {dest}")
-        g = Git(dest, cfg["publish"]["exclude_from_commit"])
-        g.discard_changes()
-        g._run("fetch", "--all", "--prune", check=False)
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if cfg["workspace"]["fork_on_readonly"] and not gh.can_push(repo):
-        log(f"No push access to {repo}; cloning via fork")
-        gh._run("repo", "fork", repo, "--clone=true", "--", str(dest))
-        g = Git(dest, cfg["publish"]["exclude_from_commit"])
-        if not g.remote_repo("upstream"):
-            g._run("remote", "add", "upstream", f"https://github.com/{repo}.git", check=False)
-        g._run("fetch", "upstream", check=False)
+        Git(dest, cfg["publish"]["exclude_from_commit"])._run("fetch", "--all", "--prune", check=False)
     else:
-        gh._run("repo", "clone", repo, str(dest))
-    return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if cfg["workspace"]["fork_on_readonly"] and not gh.can_push(repo):
+            log(f"No push access to {repo}; cloning via fork")
+            gh._run("repo", "fork", repo, "--clone=true", "--", str(dest))
+            g = Git(dest, cfg["publish"]["exclude_from_commit"])
+            if not g.remote_repo("upstream"):
+                g._run("remote", "add", "upstream", f"https://github.com/{repo}.git", check=False)
+            g._run("fetch", "upstream", check=False)
+        else:
+            gh._run("repo", "clone", repo, str(dest))
+    if not run_id:
+        return dest
+    g = Git(dest, cfg["publish"]["exclude_from_commit"])
+    remote = "upstream" if g.remote_repo("upstream") else cfg["publish"]["remote"]
+    base = cfg["publish"]["base"] or g.default_branch(remote)
+    ref = next((r for r in (f"{remote}/{base}", base) if g._run("rev-parse", "--verify", r, check=False)), "HEAD")
+    wt = factory_home(cfg) / "worktrees" / run_id
+    log(f"Creating isolated worktree {wt} ({ref})")
+    g._run("worktree", "add", "--detach", str(wt), ref)
+    return wt

@@ -21,7 +21,67 @@ from .util import (
     IS_WINDOWS, append_jsonl, extract_json, log, new_run_id, now_iso, read_json, read_text,
     render, write_json, write_text,
 )
-from .vcs import TEST_PATH_RE, Git, GitHub, Task, acquire_repo, fence_untrusted, load_task
+from .vcs import ACTIONS_RUN_RE, TEST_PATH_RE, Git, GitHub, Task, acquire_repo, fence_untrusted, load_task, parse_pr_target
+
+FACTORY_COMMENT_MARKER = "<!-- software-factory -->"
+_FAIL_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "STALE", "CANCELLED"})
+
+
+def _collect_pr_checks(pr: dict) -> tuple[bool, str, list[dict]]:
+    """Return `(any_pending, head_sha, failed_checks)` from `pr['statusCheckRollup']`."""
+    commits = [c for c in (pr.get("commits") or []) if isinstance(c, dict)]
+    head_sha = str(commits[-1].get("oid") or "") if commits else ""
+    pending, failed = False, []
+    for c in pr.get("statusCheckRollup") or []:
+        if not isinstance(c, dict):
+            continue
+        if c.get("__typename") == "StatusContext" or ("context" in c and "status" not in c):
+            st = str(c.get("state") or "").upper()
+            if st in ("PENDING", "EXPECTED"):
+                pending = True
+            elif st in ("FAILURE", "ERROR"):
+                failed.append({"name": str(c.get("context") or "status"), "conclusion": st,
+                               "url": str(c.get("targetUrl") or ""), "description": str(c.get("description") or ""),
+                               "completed": str(c.get("createdAt") or ""), "run_id": ""})
+        else:
+            st, concl = str(c.get("status") or "").upper(), str(c.get("conclusion") or "").upper()
+            if st and st != "COMPLETED":
+                pending = True
+            elif concl in _FAIL_CONCLUSIONS:
+                url = str(c.get("detailsUrl") or "")
+                m = ACTIONS_RUN_RE.search(url)
+                failed.append({"name": str(c.get("name") or "check"), "conclusion": concl, "url": url,
+                               "description": "", "completed": str(c.get("completedAt") or ""),
+                               "run_id": m.group(1) if m else ""})
+    return pending, head_sha, failed
+
+
+def _pr_comments(pr: dict, inline: list[dict] | None = None) -> list[dict]:
+    """Normalize PR conversation comments, review summaries, and inline diff comments."""
+    rows = [
+        (str(c.get("id") or f"{c.get('createdAt')}:{(c.get('body') or '')[:40]}"),
+         (c.get("author") or {}).get("login", ""), c.get("authorAssociation", ""), (c.get("body") or "").strip(), "")
+        for c in (pr.get("comments") or []) + (pr.get("reviews") or []) if isinstance(c, dict)
+    ] + [
+        (f"inline:{c.get('id') or c.get('created_at')}", (c.get("user") or {}).get("login", ""),
+         c.get("author_association", ""), (c.get("body") or "").strip(),
+         f"{c['path']}:{c.get('line') or c.get('original_line') or '?'}" if c.get("path") else "")
+        for c in (inline or []) if isinstance(c, dict)
+    ]
+    return [{"id": cid, "author": a, "assoc": assoc, "raw": body, "body": f"[{loc}]\n{body}" if loc else body}
+            for cid, a, assoc, body, loc in rows]
+
+
+def _collect_pr_feedback(pr: dict, inline: list[dict] | None, *, seen: set[str],
+                         allowed: set[str], allow_pr_author: bool, respond_to_bots: bool) -> list[dict]:
+    pr_author = (pr.get("author") or {}).get("login")
+    return [
+        {"id": c["id"], "author": c["author"], "body": c["body"]}
+        for c in _pr_comments(pr, inline)
+        if c["id"] not in seen and c["raw"] and FACTORY_COMMENT_MARKER not in c["raw"]
+        and (respond_to_bots or not c["author"].endswith("[bot]"))
+        and (c["assoc"] in allowed or (allow_pr_author and c["author"] == pr_author))
+    ]
 
 
 def _limits(cfg: dict) -> dict:
@@ -353,8 +413,10 @@ class Factory:
                 self._emit_stage_summary(stage, "ok", res.last_message)
                 return "ok"
             apf, apl, atf, atl = self._diff_counts()
-            if apl >= snap["pl"] and apf >= snap["pf"]:
-                msg = f"prod diff did not shrink ({snap['pf']}f/{snap['pl']}L -> {apf}f/{apl}L)"
+            shrank = (apl <= snap["pl"] and apf <= snap["pf"]
+                      and (apl < snap["pl"] or apf < snap["pf"] or atl < snap["tl"] or atf < snap["tf"]))
+            if not shrank:
+                msg = f"diff did not shrink (prod {snap['pf']}f/{snap['pl']}L -> {apf}f/{apl}L, total {snap['tf']}f/{snap['tl']}L -> {atf}f/{atl}L)"
                 write_text(self.repo_dir / ".factory/feedback.md", f"# compact-pr rejected\n\n- {msg}\n")
                 self._set_compact("rolled_back", snap, reason=msg)
                 self._note_attempt("compact-pr", "fail", msg)
@@ -461,8 +523,11 @@ class Factory:
         st, arr, sep = cp.get("status", ""), ui.glyph("→", "->"), ui.glyph("·", "|")
         bpf, bpl = int(cp.get("before_prod_files", 0)), int(cp.get("before_prod_lines", 0))
         apf, apl = int(cp.get("after_prod_files", bpf)), int(cp.get("after_prod_lines", bpl))
+        btl, atl = int(cp.get("before_total_lines", bpl)), int(cp.get("after_total_lines", apl))
         nf, nl, ntl = int(cp.get("net_prod_files", 0)), int(cp.get("net_prod_lines", 0)), int(cp.get("net_total_lines", 0))
         if st == "compacted":
+            if nl == 0 and nf == 0 and ntl > 0:
+                return f"compacted {sep} tests/total {btl}L {arr} {atl}L (net -{ntl}L)"
             pct = f" / -{round(100 * nl / bpl)}%" if bpl > 0 and nl > 0 else ""
             fpart = f"-{nf}f, " if nf > 0 else (f"+{-nf}f, " if nf < 0 else "")
             tpart = f"; total -{ntl}L" if ntl > 0 and ntl != nl else ""
@@ -482,10 +547,10 @@ class Factory:
         if sp.is_file():
             return read_json(sp, {}) or {}
         pf, pl, tf, tl = self._diff_counts()
-        min_l = int(spec.get("min_prod_lines", 0))
-        if pl <= min_l:
-            self._set_compact("skipped", {"pf": pf, "pl": pl, "tf": tf, "tl": tl}, reason=f"<= {min_l} prod lines")
-            log(f"compact-pr: prod diff already compact ({pf}f/{pl}L) -- skipping")
+        min_l, min_tl = int(spec["min_prod_lines"]), int(spec["min_total_lines"])
+        if pl <= min_l and tl <= min_tl:
+            self._set_compact("skipped", {"pf": pf, "pl": pl, "tf": tf, "tl": tl}, reason=f"<= {min_l} prod and <= {min_tl} total lines")
+            log(f"compact-pr: diff already compact (prod {pf}f/{pl}L, total {tf}f/{tl}L) -- skipping")
             return None
         fdir, pp = self.repo_dir / ".factory", self.cfg["guardrails"]["plan_valid"]["plan_path"]
         snap = {
@@ -525,10 +590,11 @@ class Factory:
                 ignore=shutil.ignore_patterns("scratch", "venv", ".venv", "node_modules", "__pycache__", "*cache*"),
             )
         if effect == "abandon_revision":
-            self.git.reset_hard(self.state["base_sha"])
+            self.git.reset_hard(self.state.get("published_sha") or self.state["base_sha"])
         if effect in ("replan", "abandon_revision"):
             for rel in ("state", "logs"):
                 shutil.rmtree(fdir / rel, ignore_errors=True)
+            (fdir / "extra_checks.json").unlink(missing_ok=True)
         if effect == "fail_run":
             self.state["status"] = "failed"
 
@@ -537,11 +603,14 @@ class Factory:
         verified = bool(ctl["verified"])
         changed = self.git.changed_files(self.state["base_sha"])
         sha = self.git.commit_all(f"factory: {self.task.title}")
+        self.state["published_sha"] = sha or self.git.head()
         log(f"Published commit={sha or 'none'} verified={verified} files={len(changed)}", level="success" if verified else "warning")
-        body = render_pr_body(self.task, self.repo_dir, verified=verified, changed_files=changed)
+        body = (read_text(self.repo_dir / ".factory/pr_body.md", "") or "").strip() or render_pr_body(
+            self.task, self.repo_dir, verified=verified, changed_files=changed
+        )
         write_text(self.run_dir / "pr_body.md", body)
         if not self.no_push and self.state.get("repo"):
-            remote = self.cfg["publish"]["remote"]
+            remote = self.state.get("push_remote") or self.cfg["publish"]["remote"]
             self.git.push(remote, self.state["branch"], force_with_lease=bool(ctl["rev"]))
             gh = GitHub(self.cfg["github"]["command"], repo=self.state["repo"], cwd=self.repo_dir)
             draft = bool(self.cfg["publish"]["draft"] or not verified)
@@ -562,6 +631,74 @@ class Factory:
             self.state["status"] = "published"
         return "ok"
 
+    def _requeue_pr_checks(self, gh: GitHub, run_ids: list[str], wcfg: dict) -> bool:
+        reruns = self.state.setdefault("check_reruns", {})
+        rev_key, cap = str(self.state["ctl"]["rev"]), int(wcfg["max_check_reruns"])
+        if int(reruns.get(rev_key, 0)) >= cap:
+            log(f"CI check rerun cap ({cap}) reached for rev {rev_key}; skipping requeue.", level="warning")
+            return False
+        repo = self.state["repo"]
+        if run_ids and all(gh.rerun_failed(repo, rid) for rid in run_ids):
+            reruns[rev_key] = int(reruns.get(rev_key, 0)) + 1
+            self._save()
+            log(f"Requeued failed CI workflow run(s): {', '.join(run_ids)}", level="success")
+            return True
+        if not self.no_push and self.git.head() != self.state["base_sha"]:
+            new_sha = self.git.bump_head()
+            remote = self.state.get("push_remote") or self.cfg["publish"]["remote"]
+            self.git.push(remote, self.state["branch"], force_with_lease=True)
+            self.state["published_sha"] = new_sha
+            reruns[rev_key] = int(reruns.get(rev_key, 0)) + 1
+            self._save()
+            log(f"Retriggered CI via force-push ({new_sha[:8]}).", level="success")
+            return True
+        log("Unable to requeue failed CI checks (rerun denied and push disabled/unavailable).", level="warning")
+        return False
+
+    def _handle_pr_checks(self, gh: GitHub, pr: dict, seen_checks: set[str], wcfg: dict) -> str | None:
+        pending, head_sha, failed = _collect_pr_checks(pr)
+        pub_sha = self.state.get("published_sha") or ""
+        if pending or not failed or (pub_sha and head_sha and head_sha != pub_sha):
+            return None
+        sig = f"{head_sha}|" + ";".join(f"{c['name']}={c['conclusion']}@{c['completed'] or c['url']}" for c in failed)
+        if sig in seen_checks:
+            return None
+        repo = self.state["repo"]
+        run_ids = list(dict.fromkeys(c["run_id"] for c in failed if c["run_id"]))
+        run_info = {rid: gh.run_view(repo, rid) for rid in run_ids}
+        is_stale = lambda c: c["conclusion"] == "STALE" or bool(
+            c["run_id"] and head_sha and (sha := run_info.get(c["run_id"], {}).get("headSha")) and sha != head_sha
+        )
+        seen_checks.add(sig)
+        self.state["seen_checks"] = sorted(seen_checks)
+        self._save()
+        if all(is_stale(c) for c in failed):
+            log(f"Detected {len(failed)} stale CI check(s); requeuing.", level="warning")
+            self._requeue_pr_checks(gh, run_ids, wcfg)
+            return None
+        logs = {rid: gh.run_log_failed(repo, rid) for rid in run_ids}
+        sections = [f"Failed PR CI checks for commit `{head_sha[:8] or '?'}`:"]
+        for c in failed:
+            stale_note = " (stale run)" if is_stale(c) else ""
+            sections.append(f"- **{c['name']}**: `{c['conclusion']}`{stale_note} {c['url']}" + (f" — {c['description']}" if c["description"] else ""))
+        for rid, txt in logs.items():
+            if txt.strip():
+                sections.append(f"### Workflow run {rid} failed log\n{fence_untrusted(txt, f'ci-log-{rid}')}")
+        ci_report = "\n\n".join(sections)
+        res, timed_out = self._run_agent_spec("respond", self.cfg["stages"]["respond"], {"pr_comments": ci_report})
+        if timed_out:
+            return "timeout"
+        triage = extract_json(res.last_message if res else "") or {}
+        action = str(triage.get("action") or "").lower()
+        if triage.get("reply"):
+            gh.comment_pr(repo, self.state["pr"]["number"], f"{str(triage['reply']).rstrip()}\n\n{FACTORY_COMMENT_MARKER}")
+        if action == "change":
+            write_text(self.repo_dir / ".factory/feedback.md", str(triage.get("summary") or ci_report))
+            return "feedback"
+        if action == "requeue":
+            self._requeue_pr_checks(gh, run_ids, wcfg)
+        return None
+
     def _watch(self) -> str:
         if self.no_watch or self.no_push or not self.state.get("pr") or not self.state.get("repo"):
             return "ok"
@@ -569,24 +706,21 @@ class Factory:
         gh = GitHub(self.cfg["github"]["command"], repo=self.state["repo"], cwd=self.repo_dir)
         watch_end = min(self.deadline, time.monotonic() + float(wcfg["timeout_hours"]) * 3600.0)
         seen = set(self.state.get("seen_comments", []))
+        seen_checks = set(self.state.get("seen_checks", []))
         allowed = set(wcfg["allowed_associations"])
+        ui.stage_header("watch", done=self._done_stages("watch"))
+        log(f"Watching {self.state['pr']['url']} (poll every {int(wcfg['interval_sec'])}s, timeout {ui.fmt_dur(max(0.0, watch_end - time.monotonic()))})")
         while time.monotonic() < watch_end:
             pr = gh.pr_view(self.state["repo"], self.state["pr"]["number"])
             if pr.get("state") in ("MERGED", "CLOSED"):
+                log(f"PR {self.state['pr']['url']} is {pr.get('state')} -- stopping watch.", level="success")
                 return "ok"
-            pr_author = (pr.get("author") or {}).get("login")
-            fresh: list[dict] = []
-            for item in (pr.get("comments") or []) + (pr.get("reviews") or []):
-                cid = str(item.get("id") or f"{item.get('createdAt')}:{item.get('body', '')[:40]}")
-                author = (item.get("author") or {}).get("login", "")
-                assoc = item.get("authorAssociation", "")
-                if cid in seen or not (item.get("body") or "").strip():
-                    continue
-                if not wcfg["respond_to_bots"] and author.endswith("[bot]"):
-                    continue
-                if assoc not in allowed and not (wcfg["allow_pr_author"] and author == pr_author):
-                    continue
-                fresh.append({"id": cid, "author": author, "body": item["body"]})
+            inline = gh.pr_review_comments(self.state["repo"], self.state["pr"]["number"])
+            fresh = _collect_pr_feedback(
+                pr, inline, seen=seen, allowed=allowed,
+                allow_pr_author=bool(wcfg["allow_pr_author"]),
+                respond_to_bots=bool(wcfg["respond_to_bots"]),
+            )
             if fresh:
                 for c in fresh:
                     seen.add(c["id"])
@@ -598,10 +732,13 @@ class Factory:
                     return "timeout"
                 triage = extract_json(res.last_message if res else "") or {}
                 if triage.get("reply"):
-                    gh.comment_pr(self.state["repo"], self.state["pr"]["number"], str(triage["reply"]))
+                    reply = str(triage["reply"]).rstrip()
+                    gh.comment_pr(self.state["repo"], self.state["pr"]["number"], f"{reply}\n\n{FACTORY_COMMENT_MARKER}")
                 if triage.get("action") == "change":
                     write_text(self.repo_dir / ".factory/feedback.md", str(triage.get("summary") or fb))
                     return "feedback"
+            elif wcfg["check_ci"] and (ci_outcome := self._handle_pr_checks(gh, pr, seen_checks, wcfg)):
+                return ci_outcome
             sleep_s = min(float(wcfg["interval_sec"]), max(0.0, watch_end - time.monotonic()))
             if sleep_s <= 0:
                 break
@@ -822,11 +959,18 @@ class Factory:
             ui.set_log_file(None)
 
 
+def _alloc_run_id(cfg: dict, label: str) -> str:
+    run_id = new_run_id(label)
+    home = factory_home(cfg)
+    return f"{run_id}-{os.getpid()}" if (home / "runs" / run_id).exists() or (home / "worktrees" / run_id).exists() else run_id
+
+
 def start_run(target: str, cfg: dict, *, repo_dir: Path | None = None,
               no_push: bool = False, no_watch: bool = False) -> dict:
     task = load_task(target, cfg, cwd=repo_dir)
-    rdir = repo_dir.resolve() if repo_dir else (acquire_repo(task.repo, cfg) if task.repo else Path.cwd().resolve())
-    return Factory(cfg, rdir, task, no_push=no_push, no_watch=no_watch).run()
+    run_id = _alloc_run_id(cfg, task.title)
+    rdir = repo_dir.resolve() if repo_dir else (acquire_repo(task.repo, cfg, run_id=run_id) if task.repo else Path.cwd().resolve())
+    return Factory(cfg, rdir, task, run_id=run_id, no_push=no_push, no_watch=no_watch).run()
 
 
 def resume_run(run_id: str, cfg: dict, *, no_push: bool = False, no_watch: bool = False) -> dict:
@@ -841,3 +985,58 @@ def resume_run(run_id: str, cfg: dict, *, no_push: bool = False, no_watch: bool 
                 repo=t.get("repo"), issue_number=t.get("issue_number"), issue_url=t.get("issue_url"))
     return Factory(cfg, Path(state["repo_dir"]), task, run_id=run_id, state=state,
                    no_push=no_push, no_watch=no_watch).run()
+
+
+def watch_pr(target: str, cfg: dict, *, repo_dir: Path | None = None,
+             prompt: str | None = None, no_push: bool = False, no_watch: bool = False) -> dict:
+    """Attach the factory to an existing GitHub pull request to watch or revise it."""
+    ref = parse_pr_target(target)
+    if not ref:
+        raise ValueError(f"Invalid PR target (expected PR URL or owner/repo#N): {target}")
+    repo, num = ref
+    gh = GitHub(cfg["github"]["command"], repo=repo, cwd=repo_dir)
+    pr = gh.pr_view(repo, num)
+    pr_url = pr.get("url") or f"https://github.com/{repo}/pull/{num}"
+    if pr.get("state") in ("MERGED", "CLOSED"):
+        log(f"PR {pr_url} is already {pr.get('state')} -- nothing to do.", level="warning")
+        return {"run_id": "", "status": "completed", "ctl": {**control.start(), "stage": "done", "verified": True},
+                "pr": {"url": pr_url, "number": num}}
+
+    title = pr.get("title") or f"PR #{num}"
+    goal = f"# {title}\n\nPull Request: {repo}#{num} ({pr_url})\n\n{fence_untrusted(pr.get('body') or '', f'github-pr:{repo}#{num}')}"
+    task = Task(title=title, goal=goal, source=f"{repo}#{num}", repo=repo, issue_url=pr_url)
+    run_id = _alloc_run_id(cfg, f"watch-{num}-{title}")
+    rdir = repo_dir.resolve() if repo_dir else acquire_repo(repo, cfg, run_id=run_id)
+    git = Git(rdir, cfg["publish"]["exclude_from_commit"])
+
+    base_ref, head_ref = pr.get("baseRefName") or cfg["publish"]["base"] or "main", pr.get("headRefName") or f"pr-{num}"
+    h_owner, h_name = (pr.get("headRepositoryOwner") or {}).get("login") or "", (pr.get("headRepository") or {}).get("name") or ""
+    head_repo = f"{h_owner}/{h_name}" if (h_owner and h_name) else repo
+    default_remote = cfg["publish"]["remote"]
+    remotes = {r: (git.remote_repo(r) or "").lower() for r in (default_remote, "upstream")}
+    base_remote = "upstream" if remotes["upstream"] == repo.lower() else default_remote
+    push_remote = next((r for r, slug in remotes.items() if slug == head_repo.lower()), None) or (
+        default_remote if git._run("ls-remote", "--heads", default_remote, head_ref, check=False) else f"https://github.com/{head_repo}.git"
+    )
+    try:
+        git._run("fetch", push_remote, head_ref)
+    except RuntimeError:
+        git._run("fetch", base_remote, f"pull/{num}/head")
+    try:
+        git._run("checkout", "-B", head_ref, "FETCH_HEAD")
+    except RuntimeError:
+        git._run("checkout", "-B", f"watch/{run_id}", "FETCH_HEAD")
+    git._run("fetch", base_remote, base_ref, check=False)
+    base_sha = git._run("merge-base", f"{base_remote}/{base_ref}", "HEAD", check=False) or git._run("merge-base", base_ref, "HEAD", check=False) or git.head()
+    if prompt:
+        write_text(rdir / ".factory/feedback.md", prompt.strip() + "\n")
+    ctl = {**control.start(), "rev": 1} if prompt else {**control.start(), "stage": "watch", "verified": True}
+    state = {
+        "run_id": run_id, "created_at": now_iso(), "status": "running",
+        "repo_dir": str(rdir), "repo": repo, "base": base_ref, "base_sha": base_sha,
+        "published_sha": git.head(), "branch": head_ref, "push_remote": push_remote,
+        "task": {"title": task.title, "goal": task.goal, "source": task.source,
+                 "repo": task.repo, "issue_number": task.issue_number, "issue_url": task.issue_url},
+        "ctl": ctl, "pr": {"url": pr_url, "number": num}, "seen_comments": [], "history": [],
+    }
+    return Factory(cfg, rdir, task, run_id=run_id, state=state, no_push=no_push, no_watch=no_watch).run()

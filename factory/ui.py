@@ -6,7 +6,6 @@ import os
 import re
 import shutil
 import sys
-import textwrap
 import threading
 import time
 from contextlib import suppress
@@ -19,6 +18,7 @@ _VERBOSE = False
 _LOG: Any = None
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m|\x1b\]8;;[^\x1b]*\x1b\\")
 _FLOW_RE = re.compile(r"(->|-->|<-|<--|=>|==>|->>|──|╌╌|▶|◀|│|├|└|┌|┐|┘|─{3,}|\+--|\|[^|\n]+\|)")
+_DIAG_BOX_RE = re.compile(r"(──|╌╌|▶|◀|│|├|└|┌|┐|┘|─{3,}|\+--|\|[^|\n]+\|)")
 _DECISION_HEAD_RE = re.compile(r"(?i)(decision|choice|alternative|option|trade|chosen|approach)")
 _OVERVIEW_HEAD_RE = re.compile(r"(?i)(overview|summary|problem|root cause|symptom|fix|architect)")
 _DIAG_HEAD_RE = re.compile(r"(?i)^diagrams?$")
@@ -131,22 +131,17 @@ def _term_cols(default: int = 100) -> int:
 
 
 def _box(title: str, lines: list[str], *, indent: str = "", rounded: bool = False) -> None:
-    tl, tr, h, v, bl, br = (
-        (glyph("╭", "+"), glyph("╮", "+"), glyph("─", "-"), glyph("│", "|"), glyph("╰", "+"), glyph("╯", "+"))
+    """Open left-rail card: no right border or full-width rules, so terminal reflow on resize never shatters it."""
+    tl, h, v, bl = (
+        (glyph("╭", "+"), glyph("─", "-"), glyph("│", "|"), glyph("╰", "+"))
         if rounded else
-        (glyph("┌", "+"), glyph("┐", "+"), glyph("─", "-"), glyph("│", "|"), glyph("└", "+"), glyph("┘", "+"))
+        (glyph("┌", "+"), glyph("─", "-"), glyph("│", "|"), glyph("└", "+"))
     )
-    avail = max(16, _term_cols() - len(indent) - 4)
-    ttl = _clip(title, max(4, avail - 3))
-    max_vis = max((len(_ANSI_RE.sub("", ln)) for ln in lines), default=0)
-    inner = min(avail, max(len(ttl) + 3, max_vis))
-    top = f"{tl}{h} {ttl} {h * max(1, inner - len(ttl) - 1)}{tr}"
-    emit(f"{indent}{style(top, 'bold' if rounded else 'cyan', 'cyan')}")
+    emit(f"{indent}{style(f'{tl}{h} {title}', 'bold' if rounded else 'cyan', 'cyan')}")
+    bar = style(v, "cyan")
     for ln in lines:
-        vis = len(_ANSI_RE.sub("", ln))
-        right = f"{' ' * (inner - vis)} {style(v, 'cyan')}" if vis <= inner else ""
-        emit(f"{indent}{style(v, 'cyan')} {ln}{right}")
-    emit(f"{indent}{style(f'{bl}{h * (inner + 2)}{br}', 'cyan')}")
+        emit(f"{indent}{bar} {ln}" if ln else f"{indent}{bar}")
+    emit(f"{indent}{style(f'{bl}{h}', 'cyan')}")
 
 
 class Spinner:
@@ -258,12 +253,7 @@ def log_line(msg: str, *, level: str = "info") -> None:
 
 def banner(title: str, rows: list[tuple[str, str]]) -> None:
     emit("")
-    val_w = max(20, min(79, _term_cols() - 13))
-    out: list[str] = []
-    for k, v in rows:
-        wrapped = textwrap.wrap(" ".join(str(v).split()), width=val_w, break_long_words=False, break_on_hyphens=False) or [""]
-        out.append(f"{style(f'{k:<8}', 'dim')} {wrapped[0]}")
-        out.extend(f"{' ' * 9}{ln}" for ln in wrapped[1:])
+    out = [f"{style(f'{k:<8}', 'dim')} {' '.join(str(v).split())}" for k, v in rows]
     _box(title, out, rounded=True)
 
 
@@ -436,9 +426,12 @@ def _style_inline(text: str) -> str:
     hold = lambda st: (toks.append(st), f"\x00S{len(toks) - 1}\x00")[1]
     s = re.sub(r"``([^`]+)``|`([^`]+)`", lambda m: hold(style((m.group(1) or m.group(2) or "").strip(), "cyan")), body)
     s = re.sub(r"\*\*([^*]+)\*\*", lambda m: hold(style(m.group(1).replace("\x00S", "\x00B"), "bold", "white")), s)
-    s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", lambda m: hold(style(m.group(1), "dim")), s)
-    for i, t in enumerate(toks):
-        s = s.replace(f"\x00B{i}\x00", t + _ANSI["bold"] + _ANSI["white"]).replace(f"\x00S{i}\x00", t)
+    s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", lambda m: hold(style(m.group(1).replace("\x00S", "\x00I"), "dim")), s)
+    for i in range(len(toks) - 1, -1, -1):
+        t = toks[i]
+        s = (s.replace(f"\x00B{i}\x00", t + _ANSI["bold"] + _ANSI["white"])
+              .replace(f"\x00I{i}\x00", t + _ANSI["dim"])
+              .replace(f"\x00S{i}\x00", t))
     return lead + s
 
 
@@ -769,22 +762,6 @@ def extract_goal_summary(goal: str, *, max_lines: int = 8) -> list[str]:
     return (lines or fallback)[: max_lines + 4]
 
 
-def _wrap_ansi(styled: str, width: int, sub: str = "") -> list[str]:
-    lead_n = len(styled) - len(styled.lstrip(" "))
-    out, cur, vis, active = [], styled[:lead_n], lead_n, ""
-    for w in styled[lead_n:].split(" "):
-        wv = len(_ANSI_RE.sub("", w))
-        sep = 1 if vis > (lead_n if not out else len(sub)) else 0
-        if sep and vis + sep + wv > width:
-            out.append(cur + (_ANSI["reset"] if active else ""))
-            cur, vis = sub + active + w, len(sub) + wv
-        else:
-            cur, vis = cur + (" " if sep else "") + w, vis + sep + wv
-        for seq in re.findall(r"\x1b\[[0-9;]*m", w):
-            active = "" if seq == _ANSI["reset"] else active + seq
-    return out + ([cur] if cur or not out else [])
-
-
 def _style_summary_line(ln: str) -> str:
     if not ln:
         return ""
@@ -797,22 +774,9 @@ def _style_summary_line(ln: str) -> str:
         return style(ln, c)
     if s.startswith(f"{glyph('◈', '*')} "):
         return ln[: len(ln) - len(s)] + style(glyph("◈", "*"), "magenta") + " " + _style_inline(s[2:])
-    if _FLOW_RE.search(ln) and not s.startswith(("- ", "• ", "· ", "✓ ", "✗ ", "! ", "+ ", "x ")):
+    if _DIAG_BOX_RE.search(ln) and not s.startswith(("- ", "• ", "· ", "✓ ", "✗ ", "! ", "+ ", "x ")):
         return style(ln, "cyan")
     return _style_inline(ln)
-
-
-def _wrap_line(ln: str, inner: int) -> list[str]:
-    if not ln:
-        return [""]
-    styled = _style_summary_line(ln)
-    plain = _ANSI_RE.sub("", styled)
-    s = plain.lstrip(" ")
-    is_bullet = s.startswith(("- ", "• ", "✓ ", "✗ ", "! ", "· ", "+ ", "x ", "◈ ", "* "))
-    is_heading = s.startswith("[") and "] " in s and not re.search(r"\]\s*(?:──|╌╌|->|-->|→)", s)
-    if len(plain) <= inner or "\x1b]8;;" in styled or (_FLOW_RE.search(plain) and not is_bullet and not is_heading):
-        return [styled]
-    return _wrap_ansi(styled, inner, " " * (len(plain) - len(s) + (2 if is_bullet else 0)))
 
 
 def stage_summary(title: str, lines: list[str], *, max_lines: int = 200, max_chars: int = 24000) -> None:
@@ -828,18 +792,17 @@ def stage_summary(title: str, lines: list[str], *, max_lines: int = 200, max_cha
         clean.pop()
     if not clean:
         return
-    inner = max(20, min(140, _term_cols() - 6))
-    expanded = [w for ln in clean for w in _wrap_line(ln, inner)]
+    styled = [_style_summary_line(ln) for ln in clean]
     kept, used = [], 0
-    for txt in expanded:
+    for txt in styled:
         v = len(_ANSI_RE.sub("", txt))
         if len(kept) >= max_lines or (used + v + 1 > max_chars and kept):
             break
         kept.append(txt); used += v + 1
     while kept and kept[-1] == "":
         kept.pop()
-    if (hidden := len(expanded) - len(kept)) > 0:
-        kept.append(style(_clip(f"{glyph('…', '...')} (+{hidden} more line{'s' if hidden != 1 else ''}; full details in run.log)", inner), "dim"))
+    if (hidden := len(styled) - len(kept)) > 0:
+        kept.append(style(f"{glyph('…', '...')} (+{hidden} more line{'s' if hidden != 1 else ''}; full details in run.log)", "dim"))
     _box(title, kept, indent="  ")
 
 

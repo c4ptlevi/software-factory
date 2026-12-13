@@ -12,9 +12,9 @@ from .config import FACTORY_ROOT, factory_home, load_config, seed_skills_dir
 from .copilot import resolve_copilot
 from .design_html import render_design_html
 from .guardrails import GuardrailContext, run_guardrails
-from .orchestrator import resume_run, start_run
+from .orchestrator import resume_run, start_run, watch_pr
 from .skills import discover_skills, validate_all
-from .util import read_json, read_text
+from .util import read_json, read_text, run_cmd
 from .vcs import Git
 
 
@@ -31,6 +31,8 @@ def _build_overrides(args: argparse.Namespace) -> dict:
             ov.setdefault("stages", {}).setdefault(s, {})["enabled"] = False
     if getattr(args, "enable_lean", False):
         ov.setdefault("guardrails", {}).setdefault("lean_check", {})["enabled"] = True
+    if getattr(args, "anti_cheat", False):
+        ov.setdefault("copilot", {})["anti_cheat"] = True
     return ov
 
 
@@ -57,6 +59,17 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_resume(args: argparse.Namespace) -> int:
     cfg = load_config(overrides=_build_overrides(args))
     return _finish_run(resume_run(args.run_id, cfg, no_push=args.no_push, no_watch=args.no_watch), as_json=args.json)
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    cfg = load_config(overrides=_build_overrides(args))
+    if args.session_timeout is None and not args.no_watch:
+        cfg["limits"]["session_timeout_min"] = max(float(cfg["limits"]["session_timeout_min"]), float(cfg["watch"]["timeout_hours"]) * 60.0)
+    return _finish_run(
+        watch_pr(args.target, cfg, repo_dir=Path(args.repo).resolve() if args.repo else None,
+                 prompt=args.prompt, no_push=args.no_push, no_watch=args.no_watch),
+        as_json=args.json,
+    )
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -215,6 +228,26 @@ def cmd_design(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_prune(args: argparse.Namespace) -> int:
+    home = factory_home(load_config())
+    wt_root, runs_dir, repos_dir = home / "worktrees", home / "runs", home / "repos"
+    removed = 0
+    if wt_root.is_dir():
+        for wt in sorted(p for p in wt_root.iterdir() if p.is_dir()):
+            st = read_json(runs_dir / wt.name / "state.json", {}) or {}
+            if not args.all and st.get("status") == "running":
+                continue
+            print(f"{'would remove' if args.dry_run else 'removing'} {wt}")
+            if not args.dry_run:
+                shutil.rmtree(wt, ignore_errors=True)
+            removed += 1
+    if not args.dry_run and repos_dir.is_dir():
+        for repo in sorted(p for p in repos_dir.iterdir() if (p / ".git").exists()):
+            run_cmd(["git", "worktree", "prune"], cwd=repo, timeout=30)
+    print(f"{'Would prune' if args.dry_run else 'Pruned'} {removed} worktree(s).")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="sf", description="Declarative spec-driven software factory")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -225,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--max-review-loops", type=int, help="Max critical review loops back to code")
         sp.add_argument("--skip", action="append", default=[], help="Disable a stage (repeatable)")
         sp.add_argument("--enable-lean", action="store_true", help="Opt into lean_check guardrail")
+        sp.add_argument("--anti-cheat", action="store_true", help="Block web/PR/remote lookups (for benchmark testing)")
         sp.add_argument("--no-push", action="store_true", help="Do not push or open PR")
         sp.add_argument("--no-watch", action="store_true", help="Do not watch PR for follow-up feedback")
         sp.add_argument("--json", action="store_true", help="Also print machine-readable JSON summary at the end")
@@ -239,6 +273,13 @@ def main(argv: list[str] | None = None) -> int:
     res.add_argument("run_id")
     add_run_flags(res)
     res.set_defaults(func=cmd_resume)
+
+    w = sub.add_parser("watch", help="Watch or revise an existing GitHub PR")
+    w.add_argument("target", help="GitHub PR URL or owner/repo#N")
+    w.add_argument("-m", "--prompt", help="Immediately revise the PR with these instructions")
+    w.add_argument("--repo", help="Local git repository path")
+    add_run_flags(w)
+    w.set_defaults(func=cmd_watch)
 
     st = sub.add_parser("status", help="List runs or inspect one run")
     st.add_argument("run_id", nargs="?")
@@ -271,6 +312,11 @@ def main(argv: list[str] | None = None) -> int:
     ds.add_argument("target", nargs="?", help="Run ID, path to design.md, or omit for latest run")
     ds.add_argument("--open", action="store_true", help="Open rendered design.html in the default browser")
     ds.set_defaults(func=cmd_design)
+
+    pr = sub.add_parser("prune", help="Remove finished per-run git worktrees under <home>/worktrees")
+    pr.add_argument("--all", action="store_true", help="Also remove worktrees for runs marked running")
+    pr.add_argument("--dry-run", action="store_true", help="List worktrees that would be removed without deleting")
+    pr.set_defaults(func=cmd_prune)
 
     args = p.parse_args(argv)
     try:

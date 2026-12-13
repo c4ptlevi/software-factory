@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import base64
 import hashlib
 import re
 import shutil
+import subprocess
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -102,32 +102,58 @@ def _is_protected(chk: dict) -> bool:
 
 
 def check_compact_pr_plan(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
-    """Lock goal/guard checks & their frozen test files while allowing compact-pr to prune dead helper checks/tests."""
+    """Keep goal/guard checks intact while allowing compact-pr to tighten tests (re-verifying edited goal tests still fail on base)."""
     plan_path = _gcfg(ctx, "plan_valid")["plan_path"]
     snap = read_json(ctx.repo_dir / ".factory/state/compact_pr_snap.json", {}) or {}
     before, now = snap.get("plan") or {}, read_json(ctx.repo_dir / plan_path, {}) or {}
     cur = {c["id"]: c for c in now.get("checks", []) if isinstance(c, dict) and "id" in c}
     prot = [c for c in before.get("checks", []) if isinstance(c, dict) and "id" in c and _is_protected(c)]
-    if bad := [c["id"] for c in prot if c["id"] not in cur or cur[c["id"]].get("cmd") != c.get("cmd") or not _is_protected(cur[c["id"]])]:
-        return GuardrailResult(False, "compact_pr_plan", "fail", f"protected goal/guard check(s) altered or removed: {', '.join(bad)}")
-    cmds = [str(c.get("cmd") or "") for c in prot]
-    toks = {m.strip("\"'") for cmd in cmds for m in re.findall(r"(?:-(?:run|k|t)\s+|::)([A-Za-z0-9_.-]+)", cmd)}
-    wt, tampered = snap.get("worktree") or {}, []
-    for p, h in (snap.get("frozen") or {}).items():
-        norm = p.replace("\\", "/")
-        if norm == plan_path.replace("\\", "/"):
-            continue
-        in_base = bool(ctx.git._run("ls-tree", "--name-only", ctx.base_sha, "--", norm, check=False).strip())
-        raw = base64.b64decode(wt[p]).decode("utf-8", errors="ignore") if isinstance(wt.get(p), str) else (read_text(ctx.repo_dir / p, "") or "")
-        if in_base or any(norm in c or Path(p).name in c for c in cmds) or any(t in raw for t in toks):
-            if not (ctx.repo_dir / p).is_file() or _sha256(ctx.repo_dir / p) != h:
-                tampered.append(p)
-    if tampered:
-        return GuardrailResult(False, "compact_pr_plan", "fail", f"locked goal/guard test file(s) modified: {', '.join(tampered)}")
+    is_goal = lambda c: bool(c.get("goal") or c.get("from_goal") or c.get("kind") == "goal")
+    is_guard = lambda c: bool(c.get("guard") or c.get("kind") == "regression")
+    if bad_guards := [c["id"] for c in prot if is_guard(c) and (c["id"] not in cur or cur[c["id"]].get("cmd") != c.get("cmd") or not _is_protected(cur[c["id"]]))]:
+        return GuardrailResult(False, "compact_pr_plan", "fail", f"protected guard check(s) altered or removed: {', '.join(bad_guards)}")
+    if bad_goals := [c["id"] for c in prot if is_goal(c) and (c["id"] not in cur or not is_goal(cur[c["id"]]))]:
+        return GuardrailResult(False, "compact_pr_plan", "fail", f"protected goal check(s) removed: {', '.join(bad_goals)}")
+    if set(now.get("allowed_test_updates") or []) - set(before.get("allowed_test_updates") or []):
+        return GuardrailResult(False, "compact_pr_plan", "fail", "cannot expand allowed_test_updates during compact-pr")
+    goal_cmd_changed = any(is_goal(c) and cur[c["id"]].get("cmd") != c.get("cmd") for c in prot)
+    frozen_before = snap.get("frozen") or {}
+    tests_changed = goal_cmd_changed or any(
+        p.replace("\\", "/") != plan_path.replace("\\", "/")
+        and (not (ctx.repo_dir / p).is_file() or _sha256(ctx.repo_dir / p) != h)
+        for p, h in frozen_before.items()
+        if TEST_PATH_RE.search(p.replace("\\", "/")) or any(p.replace("\\", "/") in str(c.get("cmd") or "") or Path(p).name in str(c.get("cmd") or "") for c in prot)
+    )
+    if tests_changed:
+        goal_chks = [cur[c["id"]] for c in prot if is_goal(c) and cur[c["id"]].get("expect_baseline", "fail") == "fail"]
+        if goal_chks:
+            prod_files = [p for p in ctx.git.changed_files(ctx.base_sha) if not TEST_PATH_RE.search(p)]
+            saved_prod = {p: ((ctx.repo_dir / p).read_bytes() if (ctx.repo_dir / p).is_file() else None) for p in prod_files}
+            try:
+                for p in prod_files:
+                    r = subprocess.run(["git", "show", f"{ctx.base_sha}:{p}"], cwd=str(ctx.repo_dir), capture_output=True)
+                    if r.returncode == 0:
+                        (ctx.repo_dir / p).parent.mkdir(parents=True, exist_ok=True)
+                        (ctx.repo_dir / p).write_bytes(r.stdout)
+                    else:
+                        (ctx.repo_dir / p).unlink(missing_ok=True)
+                env, g = merged_env(factory_env(ctx.cfg)), _gcfg(ctx, "commands")
+                vacuous = [chk["id"] for chk in goal_chks if _run_one(ctx, chk, env, g)["passed"]]
+            finally:
+                for p, raw in saved_prod.items():
+                    if raw is None:
+                        (ctx.repo_dir / p).unlink(missing_ok=True)
+                    else:
+                        (ctx.repo_dir / p).parent.mkdir(parents=True, exist_ok=True)
+                        (ctx.repo_dir / p).write_bytes(raw)
+            if vacuous:
+                return GuardrailResult(False, "compact_pr_plan", "fail",
+                                       f"goal check(s) became vacuous after test edits: {', '.join(vacuous)}")
     targets = list(dict.fromkeys(list(_gcfg(ctx, "freeze").get("paths", [])) + list(now.get("freeze_paths", []))))
     write_json(ctx.repo_dir / ".factory/state/frozen.json", {p: _sha256(ctx.repo_dir / p) for p in targets if (ctx.repo_dir / p).is_file()})
     dropped = max(0, len(before.get("checks", [])) - len(now.get("checks", [])))
-    return GuardrailResult(True, "compact_pr_plan", "ok", "goal/guard checks & locked tests intact" + (f", pruned {dropped} non-goal check(s)" if dropped else ""))
+    notes = (["compacted tests verified non-vacuous"] if tests_changed else []) + ([f"pruned {dropped} non-goal check(s)"] if dropped else [])
+    return GuardrailResult(True, "compact_pr_plan", "ok", "goal/guard checks intact" + (f" ({', '.join(notes)})" if notes else ""))
 
 
 _FAIL_RE = re.compile(r"(?i)(^--- FAIL:|^FAIL\b|\bFAILED\b|^ERROR\b|Error:|AssertionError|Traceback|panic:|Exception:|fatal error|^\s*E\s+)")
@@ -180,11 +206,12 @@ def _run_one(ctx: GuardrailContext, chk: dict, env: dict[str, str], g: dict) -> 
 
 
 def _run_batch(ctx: GuardrailContext, checks: list[dict], *, tier: str = "", fp: str = "", cache: dict | None = None,
-               reuse_failed: bool = False) -> list[dict]:
+               reuse_failed: bool = False, max_workers: int | None = None) -> list[dict]:
     if not checks:
         return []
     g, env = _gcfg(ctx, "commands"), merged_env(factory_env(ctx.cfg))
     lock, active, done, total, tag, sep = threading.Lock(), [], 0, len(checks), (f"{tier} " if tier else ""), ui.glyph("·", "|")
+    workers = max(1, min(int(g["max_workers"]) if max_workers is None else int(max_workers), total))
     with ui.Spinner(f"{tag}0/{total}", prefix=ctx.step or ctx.stage, heartbeat_sec=float(ctx.cfg["ui"]["heartbeat_min"]) * 60.0,
                     remaining_fn=ctx.remaining_fn, unit="check") as spin:
         def _upd() -> None:
@@ -209,7 +236,7 @@ def _run_batch(ctx: GuardrailContext, checks: list[dict], *, tier: str = "", fp:
                     active.remove(cid); done += 1; _upd()
                 spin.bump_tools(cid)
 
-        with ThreadPoolExecutor(max_workers=max(1, min(int(g["max_workers"]), total))) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             return list(pool.map(_exec, checks))
 
 
@@ -239,22 +266,44 @@ def check_commands(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
     g = _gcfg(ctx, "commands")
     if not g.get("enabled", True):
         return GuardrailResult(True, "commands", "ok", "disabled")
-    checks = (read_json(ctx.repo_dir / _gcfg(ctx, "plan_valid")["plan_path"], {}) or {}).get("checks", [])
+    checks = list((read_json(ctx.repo_dir / _gcfg(ctx, "plan_valid")["plan_path"], {}) or {}).get("checks", []))
+    extra = read_json(ctx.repo_dir / g["extra_checks_path"])
+    extra_list = extra.get("checks", []) if isinstance(extra, dict) else (extra if isinstance(extra, list) else [])
+    seen = {c["id"] for c in checks if isinstance(c, dict) and c.get("id")}
+    for c in extra_list:
+        if isinstance(c, dict) and c.get("id") and c.get("cmd") and c["id"] not in seen:
+            checks.append(c); seen.add(c["id"])
     fast = [c for c in checks if str(c.get("tier", "fast")).lower() != "full"]
     full = [c for c in checks if str(c.get("tier", "fast")).lower() == "full"]
     fp = _worktree_fp(ctx) if g["cache_by_tree"] else ""
     cache_path = ctx.repo_dir / ".factory/state/check_cache.json"
     cache = (read_json(cache_path, {}) or {}) if fp else {}
 
-    rows = _run_batch(ctx, fast, tier="fast", fp=fp, cache=cache, reuse_failed=True)
+    by_id, max_retry_s = {c["id"]: c for c in checks}, float(g["guard_retry_max_sec"])
+
+    def _run_tier(batch: list[dict], tier: str) -> list[dict]:
+        res = _run_batch(ctx, batch, tier=tier, fp=fp, cache=cache, reuse_failed=True)
+        # Re-run once sequentially if 2+ fresh checks failed together in a parallel batch (e.g. temp-file/port contention)
+        if len(batch) > 1 and int(g["max_workers"]) > 1:
+            collided = [
+                r["id"] for r in res
+                if not r["passed"] and not r.get("cached") and not r.get("timed_out")
+                and float(r.get("duration_sec", 0)) <= max_retry_s
+            ]
+            if len(collided) >= 2:
+                ui.check_line(", ".join(collided), "retry", "parallel collision retry (sequential)")
+                seq = {r["id"]: {**r, "retried": True} for r in _run_batch(ctx, [by_id[i] for i in collided], tier="retry", fp=fp, cache=cache, max_workers=1)}
+                res = [seq.get(r["id"], r) for r in res]
+        return res
+
+    rows = _run_tier(fast, "fast")
     if all(r["passed"] for r in rows):
-        rows += _run_batch(ctx, full, tier="full", fp=fp, cache=cache, reuse_failed=True)
+        rows += _run_tier(full, "full")
     else:
         for c in full:
             ui.check_line(c["id"], "skip", "(skipped: fast failed)", tier="full")
         rows += [_check_row(c, skipped=True) for c in full]
 
-    by_id, max_retry_s = {c["id"]: c for c in checks}, float(g["guard_retry_max_sec"])
     for _ in range(max(0, int(g["guard_retries"]))):
         if not all(r["passed"] for r in rows if not r["is_guard"] and not r.get("skipped")):
             break
@@ -266,7 +315,7 @@ def check_commands(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
         if not retry_ids:
             break
         ui.check_line(", ".join(retry_ids), "retry", "flaky guard retry")
-        retried = {r["id"]: {**r, "retried": True} for r in _run_batch(ctx, [by_id[i] for i in retry_ids], tier="retry", fp=fp, cache=cache)}
+        retried = {r["id"]: {**r, "retried": True} for r in _run_batch(ctx, [by_id[i] for i in retry_ids], tier="retry", fp=fp, cache=cache, max_workers=1)}
         rows = [retried.get(r["id"], r) for r in rows]
 
     if fp:
@@ -313,9 +362,11 @@ def check_protect_existing_tests(ctx: GuardrailContext, _arg: str = "") -> Guard
     g = _gcfg(ctx, "protect_existing_tests")
     if not g.get("enabled", True):
         return GuardrailResult(True, "protect_existing_tests", "ok", "disabled")
+    plan = read_json(ctx.repo_dir / _gcfg(ctx, "plan_valid")["plan_path"], {}) or {}
+    allowed = {p.replace("\\", "/") for p in (plan.get("allowed_test_updates") or []) if isinstance(p, str)}
     max_del = int(g.get("max_deleted_lines", 0))
     violations = [f"{p} (-{d} lines)" for _, d, p in ctx.git.diff_numstat(ctx.base_sha)
-                  if TEST_PATH_RE.search(p) and d > max_del]
+                  if TEST_PATH_RE.search(p) and p.replace("\\", "/") not in allowed and d > max_del]
     if violations:
         return GuardrailResult(False, "protect_existing_tests", "fail",
                                f"deleted existing test lines: {', '.join(violations)}")

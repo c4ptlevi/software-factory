@@ -22,9 +22,9 @@ flowchart LR
 | **acceptance** | `factory-acceptance` | Writes `.factory/plan.json` (goal + guard checks discovered from the repo) and focused tests before code exists; runs `plan_valid`, `baseline` (goal checks must fail on base, guards must pass), and `freeze` (SHA-256 hash lock). |
 | **code** | `factory-coder` | Implements the minimal change against the goal, design, and frozen acceptance plan. Replans and review loops keep existing worktree edits so the model decides what to revise. |
 | **verify** | `validate` → `factory-reviewer` | Converged verification stage: **(1) `validate`** runs deterministic guardrails (`freeze`, `protect_existing_tests`, `diff_budget`, tiered `commands` with tree-hash caching, fail-fast fast→full tiers, lossless logs, and flaky-guard retry); **(2) `review`** runs adversarial stress-testing and multi-aspect code review (`.factory/review.json`, optional Mermaid diagrams) and restores any throwaway probe edits (`git.restore_worktree`). |
-| **compact-pr** | `factory-coder` | Rollback-safe pass after `verify` passes (`verified = true`). Skipped when production diff is `<= min_prod_lines` (default 40). Shrinks bloated changes while `compact_pr_plan` locks goal/guard checks & tests and lets dead helper checks/tests be pruned. Any failure or timeout rolls back to the verified snapshot and still publishes `verified = true`. |
+| **compact-pr** | `factory-coder` | Rollback-safe pass after `verify` passes (`verified = true`). Skipped when production diff is `<= min_prod_lines` (default 40) **and** total diff is `<= min_total_lines` (default 100). Shrinks bloated code and newly added tests while `compact_pr_plan` keeps goal/guard checks intact and verifies any edited goal tests still fail on unpatched base production code. Any failure or timeout rolls back to the verified snapshot and still publishes `verified = true`. |
 | **publish** | Factory engine (no agent) | Commits only non-excluded changes (never `.factory/`), pushes to `factory/<run_id>`, and opens/updates the PR (draft if unverified or `publish.draft`). |
-| **watch** | `factory-responder` | Polls the PR for human review comments, triages questions vs change requests, replies, and triggers a fresh revision round when changes are requested. |
+| **watch** | `factory-responder` | Polls the PR for human review comments and failed CI checks: replies to questions, requeues stale/flaky CI runs, and triggers a revision round when reviews or real CI failures require code changes. |
 | **learn** | `factory-librarian` | Best-effort post-run hook that distills non-obvious quirks/dead ends into class-separated bounded files (`<memory.dir>/global/<class>.md` and `repos/<repo>/<class>.md` for `setup`, `domain`, `code`, `workflow`), stage-filtered and injected into future briefs as `$lessons`. |
 
 > **Lean is optional for target repos.** Target designs and acceptance plans never require Lean specs or Lean proofs, and PR bodies never attach Lean proofs. Agents can load `.github/skills/lean-design-spec` whenever formal modeling helps, and users can opt into the `lean_check` guardrail via `--enable-lean` or `factory.json`.
@@ -71,6 +71,9 @@ python sf.py run owner/project#123 --model gpt-6.2-sol --session-timeout 60
 # Resume after Ctrl+C, crash, or timeout (Ctrl+C prints the exact resume command)
 python sf.py resume <run_id>
 
+# Watch or revise an existing GitHub PR
+python sf.py watch https://github.com/owner/project/pull/123 [-m "Review and fix ..."] [--no-watch]
+
 # Inspect runs, aggregate SQLite metrics, guardrails, skills, and resolved config
 python sf.py status [run_id]
 python sf.py stats [--limit 10] [--json] [--backfill]
@@ -85,12 +88,14 @@ python sf.py config [--repo D:\src\my-repo]
 |---|---|
 | `run <target> [--repo DIR] [--model M] [--session-timeout MIN] [--max-review-loops N] [--skip STAGE] [--enable-lean] [--no-push] [--no-watch]` | Start a run from a GitHub issue URL/`owner/repo#N`, task file, or inline prompt. |
 | `resume <run_id> [run flags...]` | Resume a saved or interrupted (`Ctrl+C`) run from `<home>/runs/<run_id>/state.json`. |
+| `watch <pr_target> [-m PROMPT] [--repo DIR] [run flags...]` | Watch or revise an existing GitHub PR (`https://github.com/owner/repo/pull/N` or `owner/repo#N`). |
 | `status [run_id]` | List recent runs or print full JSON state for one run. |
 | `stats [--limit N] [--json] [--backfill]` | Aggregate run, session, model, stage, skill, and MCP metrics from `<home>/metrics.db`. |
 | `check [--repo DIR] [--base REF] [--stage S] [guardrails...]` | Run guardrails directly against a repo (defaults to `verify.validate` guardrails). |
 | `skills list\|validate` | List seed skills or validate `.github/skills/*` against the Agent Skills contract. |
 | `doctor` | Verify `python`, `git`, `gh`, `copilot`, and optional `lean`. |
 | `config [--repo DIR]` | Print the merged configuration. |
+| `prune [--all] [--dry-run]` | Remove finished per-run git worktrees under `<home>/worktrees` and prune git worktree metadata. |
 
 ### Terminal UI & logs
 
@@ -121,7 +126,7 @@ All guardrails are declarative and opt-in via `factory.json`:
 - **`plan_valid`** — validates `.factory/plan.json` schema and requires at least one goal check written from the task.
 - **`baseline`** — runs fast-tier checks on base (goal checks must fail, guard checks must pass).
 - **`freeze`** — SHA-256 locks `.factory/plan.json` and `freeze_paths` at acceptance and verifies integrity before code is accepted.
-- **`compact_pr_plan`** — protects goal/guard checks and their test files during `compact-pr` while allowing dead non-goal helper checks/tests to be pruned.
+- **`compact_pr_plan`** — keeps goal/guard checks intact during `compact-pr`, lets dead non-goal checks and verbose new tests be tightened, and re-verifies any edited goal tests still fail against unpatched base production code (preventing vacuous tests).
 - **`protect_existing_tests`** — prevents deleting lines from pre-existing test files.
 - **`diff_budget`** — caps total files/lines and production files/lines.
 - **`commands`** — executes tiered checks (`fast` → `full` fail-fast) in parallel with git-tree result caching, per-check log files under `.factory/logs/`, and automatic retry for flaky guards.
@@ -129,7 +134,7 @@ All guardrails are declarative and opt-in via `factory.json`:
 - **`lean_check`** *(disabled by default)* — runs `lean` over `.factory/**/*.lean`.
 
 Security boundaries:
-- Agents run with `copilot.deny_tools` (no `git push/commit/reset/rebase/checkout/fetch/pull`, no `gh`, no web downloads) and anti-cheat detection against PR/remote lookups.
+- Agents run with `copilot.deny_tools` (no `git push/commit/reset/rebase/checkout/switch`, no `gh`). Optional benchmark anti-cheat (blocking web/MCP/PR/remote lookups) is off by default and opt-in via `--anti-cheat` or `copilot.anti_cheat: true`.
 - External issue and PR comment text is wrapped in `<untrusted-content>` fences.
 - Remote repositories cloned for issue URLs never load the foreign repository's `.factory.json`.
 
@@ -166,8 +171,7 @@ factory/
 factory/templates/              Stage briefs (design, acceptance, code, review, compact-pr, respond, learn)
 verification/spec/Factory.lean  Proved 8-stage controller & baseline classifier
 .github/agents/                 One-line agent personas (architect, acceptance, coder, reviewer, responder, librarian)
-.github/skills/                 Seed Agent Skills (SKILL.md + evals.json + fixtures)
-evals/                          Sealed SWE-bench / PR evaluation harness (bench.py)
+.github/skills/                 Seed Agent Skills (SKILL.md)
 tests/                          Unit, end-to-end pipeline, and Lean differential controller tests
 AGENTS.md                       Instructions and invariants for agents working on this repo
 ```

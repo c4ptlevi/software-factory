@@ -98,6 +98,7 @@
       "reasoning_effort": null,
       "timeout_min": 15,
       "min_prod_lines": 40,
+      "min_total_lines": 100,
       "guardrails": ["plan_valid", "compact_pr_plan", "protect_existing_tests", "diff_budget", "commands"]
     },
     "respond": {
@@ -141,6 +142,7 @@
       "default_timeout_sec": 300,
       "output_tail_chars": 3000,
       "evidence_path": ".factory/state/evidence.json",
+      "extra_checks_path": ".factory/extra_checks.json",
       "max_workers": 2,
       "guard_retries": 1,
       "guard_retry_max_sec": 120,
@@ -184,15 +186,10 @@
     "reasoning_effort": null,
     "allow_all_tools": true,
     "allow_all_paths": false,
+    "anti_cheat": false,
     "extra_args": [
       "--no-ask-user",
-      "--no-color",
-      "--disable-builtin-mcps",
-      "--excluded-tools",
-      "web_fetch",
-      "web_search",
-      "lexical_code_search",
-      "semantic_code_search"
+      "--no-color"
     ],
     "deny_tools": [
       "shell(git push)",
@@ -201,19 +198,7 @@
       "shell(git rebase)",
       "shell(git checkout)",
       "shell(git switch)",
-      "shell(git fetch)",
-      "shell(git pull)",
-      "shell(git ls-remote)",
-      "shell(gh)",
-      "shell(curl)",
-      "shell(wget)",
-      "shell(Invoke-WebRequest)",
-      "shell(Invoke-RestMethod)",
-      "shell(iwr)",
-      "shell(irm)",
-      "url(https://github.com)",
-      "url(https://*.github.com)",
-      "url(https://*.githubusercontent.com)"
+      "shell(gh)"
     ],
     "phase_timeout_min": 30,
     "infra_retries": 3,
@@ -245,6 +230,8 @@
     "timeout_hours": 24,
     "allowed_associations": ["OWNER", "MEMBER", "COLLABORATOR"],
     "allow_pr_author": true,
-    "respond_to_bots": false
+    "respond_to_bots": false,
+    "check_ci": true,
+    "max_check_reruns": 2
   }
 }

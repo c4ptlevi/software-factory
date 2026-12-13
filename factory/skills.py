@@ -1,10 +1,10 @@
-"""Agent skills discovery and validation (SKILL.md front matter + evals.json)."""
+"""Agent skills discovery and validation (SKILL.md front matter)."""
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
-from .util import parse_frontmatter, read_json, read_text
+from .util import parse_frontmatter, read_text
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
@@ -51,11 +51,6 @@ def validate_skill(skill_dir: Path) -> list[str]:
         errors.append(f"{skill_dir.name}: description too short ({len(desc)} chars)")
     if len(body.strip()) < 40:
         errors.append(f"{skill_dir.name}: SKILL.md body too short")
-    evals = read_json(skill_dir / "evals.json")
-    if evals is None:
-        errors.append(f"{skill_dir.name}: missing or invalid evals.json")
-    elif not isinstance(evals, dict) or not evals.get("cases"):
-        errors.append(f"{skill_dir.name}: evals.json needs non-empty 'cases'")
     return errors
 
 

@@ -33,6 +33,28 @@ _CHEAT_ARG_RE = re.compile(
     r"|refs/pull/|\bgh\s+pr\b|\bgit\s+(?:fetch|pull|ls-remote)\b",
     re.I,
 )
+_ANTI_CHEAT_EXTRA_ARGS = (
+    "--disable-builtin-mcps",
+    "--excluded-tools",
+    "web_fetch",
+    "web_search",
+    "lexical_code_search",
+    "semantic_code_search",
+)
+_ANTI_CHEAT_DENY_TOOLS = (
+    "shell(git fetch)",
+    "shell(git pull)",
+    "shell(git ls-remote)",
+    "shell(curl)",
+    "shell(wget)",
+    "shell(Invoke-WebRequest)",
+    "shell(Invoke-RestMethod)",
+    "shell(iwr)",
+    "shell(irm)",
+    "url(https://github.com)",
+    "url(https://*.github.com)",
+    "url(https://*.githubusercontent.com)",
+)
 
 
 @dataclass
@@ -76,11 +98,12 @@ def build_command(cfg: dict, *, agent: str | None = None, model: str | None = No
         args.append("--allow-all-tools")
     if cop["allow_all_paths"]:
         args.append("--allow-all-paths")
-    for tool in cop["deny_tools"]:
+    deny_tools = list(cop["deny_tools"]) + (list(_ANTI_CHEAT_DENY_TOOLS) if cop["anti_cheat"] else [])
+    for tool in deny_tools:
         args += ["--deny-tool", tool]
     for d in ([workdir] if workdir else []) + (extra_dirs or []):
         args += ["--add-dir", str(d)]
-    args += list(cop["extra_args"])
+    args += list(cop["extra_args"]) + (list(_ANTI_CHEAT_EXTRA_ARGS) if cop["anti_cheat"] else [])
     return args
 
 
@@ -289,7 +312,8 @@ def run_agent(prompt: str, cfg: dict, workdir: Path, *, agent: str | None = None
         reader = threading.Thread(target=_read_out, daemon=True)
         feed.start(); drain.start(); reader.start()
 
-        echo, tool_calls, cheat_hits, last_message, raw_lines = bool(cfg["copilot"]["echo"]), [], [], "", []
+        echo, anti_cheat = bool(cfg["copilot"]["echo"]), bool(cfg["copilot"]["anti_cheat"])
+        tool_calls, cheat_hits, last_message, raw_lines = [], [], "", []
         ev_state: dict = {"model": model or cfg["copilot"].get("model"),
                           "effort": reasoning_effort or cfg["copilot"].get("reasoning_effort")}
         if events_path:
@@ -312,7 +336,8 @@ def run_agent(prompt: str, cfg: dict, workdir: Path, *, agent: str | None = None
                     raw_lines.append(clean)
                     if ev_fp:
                         ev_fp.write(clean + "\n"); ev_fp.flush()
-                    if msg := _parse_event(clean, tool_calls, echo, cheat_hits, state=ev_state, workdir=workdir, spinner=spin):
+                    if msg := _parse_event(clean, tool_calls, echo, cheat_hits if anti_cheat else None,
+                                           state=ev_state, workdir=workdir, spinner=spin):
                         last_message = msg
         finally:
             timer.cancel()

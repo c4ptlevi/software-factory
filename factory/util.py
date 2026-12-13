@@ -57,7 +57,7 @@ def read_text(path: Path | str, default: str | None = None) -> str | None:
 def write_text(path: Path | str, text: str) -> Path:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
     tmp.write_text(text, encoding="utf-8", newline="\n")
     os.replace(tmp, p)
     return p
