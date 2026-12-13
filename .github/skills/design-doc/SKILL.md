@@ -12,8 +12,8 @@ description: Write or revise .factory/design.md (overview & root cause, decision
 2. **Inventory symmetry, callers & parity:** grep for (a) dual/counterpart methods (`Map`/`Verify`, `Encode`/`Decode`, `Write`/`Erase`, `RangeMap`, `Sync`/`Async`), (b) caller feature flags, config gates, and composed rules, and (c) sibling backends or fallbacks (`disk` vs `inmem`, byte/hash fallback). Either handle them in-scope or explicitly record why they stay out of scope.
 3. **Verify every factual claim in code:** before stating how a lock, lease, retry, timeout, default, or lower-layer helper behaves, read its implementation and cite `path:symbol` (or `path:line`). Never assert unverified behavior from memory.
 4. **Scope internal flags & lifecycles tightly:** avoid leaving transient state, shutdown/closed flags, or fallback toggles active outside the exact window they protect.
-5. **Resolve open choices from the codebase first:** follow the task wording first, then the closest analogous sibling in the repo, then the smallest localized change.
-6. **Keep scope minimal:** solve at the right layer using existing primitives instead of inventing new wrappers or modifying untouched lower layers.
+5. **Resolve open choices from the codebase first:** follow the underlying invariant and task requirements first, then the closest analogous sibling in the repo.
+6. **Close the invariant cleanly:** fix every adjacent seam where the new behavior would silently return wrong answers, OOM, bypass resource limits, or leave subsystem conformance tests skipped or failing — even across module boundaries — keeping edits focused on the invariant.
 
 ## Sections & visuals
 

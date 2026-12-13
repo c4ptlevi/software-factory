@@ -10,6 +10,17 @@ from .util import read_json
 
 FACTORY_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+STAGE_MODEL_KEYS = ("design", "acceptance", "code", "verify", "review", "compact-pr", "respond", "learn")
+
+
+def parse_stage_models(specs: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in (p.strip() for raw in (specs or []) for p in str(raw).split(",") if p.strip()):
+        stage, sep, model = (x.strip() for x in item.partition("="))
+        if not sep or stage not in STAGE_MODEL_KEYS or not model:
+            raise ValueError(f"Invalid --stage-model {item!r}: use STAGE=MODEL ({', '.join(STAGE_MODEL_KEYS)})")
+        out[stage] = model
+    return out
 
 
 def deep_merge(base: dict, override: dict) -> dict:

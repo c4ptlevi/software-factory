@@ -24,6 +24,7 @@ from .util import (
 from .vcs import ACTIONS_RUN_RE, TEST_PATH_RE, Git, GitHub, Task, acquire_repo, fence_untrusted, load_task, parse_pr_target
 
 FACTORY_COMMENT_MARKER = "<!-- software-factory -->"
+RESUME_STAGES = ("design", "acceptance", "code", "verify", "compact-pr", "publish", "watch")
 _FAIL_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "STALE", "CANCELLED"})
 
 
@@ -234,7 +235,8 @@ class Factory:
         line = " ".join((detail or "").split())[:160]
         self.state["notes"] = (list(self.state.get("notes") or []) + [f"{label} ({outcome})" + (f": {line}" if line else "")])[-12:]
 
-    def _run_agent_spec(self, label: str, spec: dict, extra_vars: dict[str, str] | None = None) -> tuple[AgentResult | None, bool]:
+    def _run_agent_spec(self, label: str, spec: dict, extra_vars: dict[str, str] | None = None,
+                        parent_spec: dict | None = None) -> tuple[AgentResult | None, bool]:
         rem = self._remaining_sec()
         if rem <= 0:
             return None, True
@@ -246,7 +248,8 @@ class Factory:
         ev_path = self.run_dir / f"{label}-{len(self.state['history'])}.jsonl"
         started_at = now_iso()
         extra_dirs = ([FACTORY_ROOT] if FACTORY_ROOT != self.repo_dir else []) + ([self.run_dir] if label == "learn" else [])
-        res = run_agent(prompt, self.cfg, self.repo_dir, agent=spec.get("agent"), model=spec.get("model"),
+        res = run_agent(prompt, self.cfg, self.repo_dir, agent=spec.get("agent"),
+                        model=(parent_spec or {}).get("model") or spec.get("model"),
                         reasoning_effort=spec.get("reasoning_effort"), timeout_sec=timeout, events_path=ev_path,
                         extra_dirs=extra_dirs or None, stage_label=label,
                         heartbeat_sec=float(self.cfg["ui"]["heartbeat_min"]) * 60.0,
@@ -289,10 +292,10 @@ class Factory:
             parts.append(f"rev {int(ctl['rev'])}/{int(lim['max_rounds'])}")
         return f" {ui.glyph('·', '|')} ".join(parts)
 
-    def _model_tag(self, spec: dict | None = None) -> str:
+    def _model_tag(self, spec: dict | None = None, parent: dict | None = None) -> str:
         cop = self.cfg["copilot"]
-        model = (spec or {}).get("model") or cop.get("model") or "default"
-        effort = (spec or {}).get("reasoning_effort") or cop.get("reasoning_effort")
+        model = (parent or {}).get("model") or (spec or {}).get("model") or cop.get("model") or "default"
+        effort = (spec or {}).get("reasoning_effort") or (parent or {}).get("reasoning_effort") or cop.get("reasoning_effort")
         return f"{model} ({effort})" if effort else str(model)
 
     def _emit_stage_summary(self, label: str, outcome: str, last_msg: str = "",
@@ -442,7 +445,8 @@ class Factory:
         ctx = GuardrailContext(self.repo_dir, self.git, self.state["base_sha"], self.cfg, stage,
                                step="validate" if stage == "compact-pr" else None,
                                remaining_fn=self._remaining_sec, last_message=res.last_message,
-                               replan=bool(ctl.get("replans") or ctl.get("rev")))
+                               replan=bool(ctl.get("replans") or ctl.get("rev")
+                                           or (stage == "acceptance" and any(h.get("stage") == "code" for h in self.state.get("history", [])))))
         outcome, results = run_guardrails(spec.get("guardrails", []), ctx)
         final = "timeout" if self._remaining_sec() <= 0 else outcome
         if final != "ok":
@@ -481,7 +485,7 @@ class Factory:
                 continue
             if self._remaining_sec() <= 0:
                 return "timeout"
-            tag = self._model_tag(step_cfg) if step_cfg.get("kind") == "agent" else "deterministic"
+            tag = self._model_tag(step_cfg, spec) if step_cfg.get("kind") == "agent" else "deterministic"
             it = self._iter_tag(f"verify.{name}")
             meta = f" {sep} ".join(p for p in (tag, it, f"{ui.fmt_dur(self._remaining_sec())} left") if p)
             ui.stage_header(f"verify.{name}", done=self._done_stages("verify"), meta=meta)
@@ -489,7 +493,7 @@ class Factory:
             if step_cfg.get("kind") == "agent":
                 snap = self.git.snapshot_worktree() if step_cfg.get("clean_worktree", False) else None
                 try:
-                    res, timed_out = self._run_agent_spec(f"verify-{name}", step_cfg)
+                    res, timed_out = self._run_agent_spec(f"verify-{name}", step_cfg, parent_spec=spec)
                 finally:
                     if snap is not None:
                         self.git.restore_worktree(snap)
@@ -895,11 +899,15 @@ class Factory:
         log_path = self.run_dir / "run.log"
         ui.set_log_file(log_path)
         try:
+            sm = {k: v["model"] for k, v in self.cfg["stages"].items() if isinstance(v, dict) and v.get("model")}
+            if "verify" not in sm and (rm := next((s.get("model") for s in self.cfg["stages"]["verify"].get("steps", []) if s.get("name") == "review"), None)):
+                sm["review"] = rm
+            model_line = self._model_tag() + (f" [{', '.join(f'{k}={v}' for k, v in sm.items())}]" if sm else "")
             ui.banner("Software Factory", [
                 ("task", f"{self.task.source} {dash} {self.task.title}" if self.task.source != "inline" else self.task.title),
                 ("repo", str(self.repo_dir)),
                 ("branch", f"{self.state['branch']} (base: {self.state['base']}) {sep} timeout {ui.fmt_dur(self._remaining_sec())}"),
-                ("model", f"{self._model_tag()} {sep} heartbeat {self.cfg['ui']['heartbeat_min']}m"),
+                ("model", f"{model_line} {sep} heartbeat {self.cfg['ui']['heartbeat_min']}m"),
                 ("log", str(log_path)),
             ])
             ctl, resuming = self.state["ctl"], bool(self.state["history"]) or self.state["ctl"]["stage"] != "design"
@@ -993,10 +1001,14 @@ class Factory:
 
         try:
             (self.repo_dir / ".factory").mkdir(parents=True, exist_ok=True)
+            verify_cfg = self.cfg["stages"]["verify"]
+            step_cfg = next((s for s in verify_cfg.get("steps", []) if s.get("name") == "review"), {
+                "name": "review", "brief": "review.md", "agent": "factory-reviewer", "timeout_min": 20, "guardrails": ["review_verdict"],
+            })
             ui.banner(f"Software Factory {dash} PR Review", [
                 ("pr", f"{repo}#{num} {dash} {self.task.title}"), ("url", pr_url), ("repo", str(self.repo_dir)),
                 ("branch", f"{self.state['branch']} (base: {self.state['base']}) {sep} timeout {ui.fmt_dur(self._remaining_sec())}"),
-                ("model", f"{self._model_tag()} {sep} mode {'local only (--no-post)' if no_post else 'review & post comments'}"),
+                ("model", f"{self._model_tag(step_cfg, verify_cfg)} {sep} mode {'local only (--no-post)' if no_post else 'review & post comments'}"),
                 ("log", str(log_path)),
             ])
             pending, _, failed_ci = _collect_pr_checks(pr_info)
@@ -1026,13 +1038,10 @@ class Factory:
             elif pending:
                 ctx_parts.append("Note: some PR CI checks are still pending.")
 
-            step_cfg = next((s for s in self.cfg["stages"]["verify"].get("steps", []) if s.get("name") == "review"), {
-                "name": "review", "brief": "review.md", "agent": "factory-reviewer", "timeout_min": 20, "guardrails": ["review_verdict"],
-            })
-            ui.stage_header("verify.review", done=set(), meta=f"{self._model_tag(step_cfg)} {sep} {ui.fmt_dur(self._remaining_sec())} left")
+            ui.stage_header("verify.review", done=set(), meta=f"{self._model_tag(step_cfg, verify_cfg)} {sep} {ui.fmt_dur(self._remaining_sec())} left")
             snap = self.git.snapshot_worktree()
             try:
-                res, timed_out = self._run_agent_spec("verify-review", step_cfg, extra_vars={"review_context": "\n".join(ctx_parts)})
+                res, timed_out = self._run_agent_spec("verify-review", step_cfg, extra_vars={"review_context": "\n".join(ctx_parts)}, parent_spec=verify_cfg)
             finally:
                 self.git.restore_worktree(snap)
             if timed_out or res is None or not res.ok:
@@ -1094,17 +1103,40 @@ def start_run(target: str, cfg: dict, *, repo_dir: Path | None = None,
     return Factory(cfg, rdir, task, run_id=run_id, no_push=no_push, no_watch=no_watch).run()
 
 
-def resume_run(run_id: str, cfg: dict, *, no_push: bool = False, no_watch: bool = False) -> dict:
+def resume_run(run_id: str, cfg: dict, *, from_stage: str | None = None,
+               no_push: bool = False, no_watch: bool = False) -> dict:
+    if from_stage is not None and from_stage not in RESUME_STAGES:
+        raise ValueError(f"invalid resume stage: {from_stage!r}")
+    if run_id in ("", ".", "..") or Path(run_id).name != run_id:
+        raise ValueError(f"invalid run ID: {run_id!r}")
     sfile = factory_home(cfg) / "runs" / run_id / "state.json"
     state = read_json(sfile)
     if not state:
         raise FileNotFoundError(f"run not found: {run_id}")
     state["status"] = "running"
-    state.setdefault("ctl", control.start()).setdefault("review_loops", 0)
+    ctl = state.setdefault("ctl", control.start())
+    ctl.setdefault("review_loops", 0)
+    repo_dir = Path(state["repo_dir"])
+    if from_stage is not None:
+        snap = repo_dir / ".factory/state/compact_pr_snap.json"
+        if ctl.get("stage") == "compact-pr" and from_stage in ("publish", "watch") and snap.exists():
+            raise ValueError("interrupted compact-pr has unverified edits; resume compact-pr or use --from verify")
+        if from_stage != "compact-pr":
+            snap.unlink(missing_ok=True)
+        ctl.update(stage=from_stage, iter=0)
+        if from_stage in ("design", "acceptance", "code", "verify"):
+            ctl["verified"] = False
+            if from_stage in ("design", "acceptance"):
+                ctl["review_loops"] = 0
+            (repo_dir / cfg["guardrails"]["review_verdict"]["path"]).unlink(missing_ok=True)
+            if from_stage == "verify":
+                (repo_dir / ".factory/state/check_cache.json").unlink(missing_ok=True)
+        elif from_stage == "compact-pr":
+            ctl["verified"] = True
     t = state["task"]
     task = Task(title=t["title"], goal=t["goal"], source=t["source"],
                 repo=t.get("repo"), issue_number=t.get("issue_number"), issue_url=t.get("issue_url"))
-    return Factory(cfg, Path(state["repo_dir"]), task, run_id=run_id, state=state,
+    return Factory(cfg, repo_dir, task, run_id=run_id, state=state,
                    no_push=no_push, no_watch=no_watch).run()
 
 

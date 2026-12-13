@@ -8,11 +8,11 @@ import sys
 from pathlib import Path
 
 from . import evals, metrics, ui
-from .config import FACTORY_ROOT, factory_home, load_config, seed_skills_dir
+from .config import FACTORY_ROOT, factory_home, load_config, parse_stage_models, seed_skills_dir
 from .copilot import resolve_copilot
 from .design_html import render_design_html
 from .guardrails import GuardrailContext, run_guardrails
-from .orchestrator import resume_run, review_pr, start_run, watch_pr
+from .orchestrator import RESUME_STAGES, resume_run, review_pr, start_run, watch_pr
 from .skills import discover_skills, validate_all
 from .util import read_json, read_text, run_cmd
 from .vcs import Git
@@ -22,6 +22,8 @@ def _build_overrides(args: argparse.Namespace) -> dict:
     ov: dict = {}
     if getattr(args, "model", None):
         ov.setdefault("copilot", {})["model"] = args.model
+    for stage, model in parse_stage_models(getattr(args, "stage_model", None)).items():
+        ov.setdefault("stages", {}).setdefault("verify" if stage == "review" else stage, {})["model"] = model
     if getattr(args, "session_timeout", None) is not None:
         ov.setdefault("limits", {})["session_timeout_min"] = args.session_timeout
     if getattr(args, "max_review_loops", None) is not None:
@@ -60,7 +62,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_resume(args: argparse.Namespace) -> int:
     cfg = load_config(overrides=_build_overrides(args))
-    return _finish_run(resume_run(args.run_id, cfg, no_push=args.no_push, no_watch=args.no_watch), as_json=args.json)
+    state = resume_run(args.run_id, cfg, from_stage=args.from_stage, no_push=args.no_push, no_watch=args.no_watch)
+    return _finish_run(state, as_json=args.json)
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
@@ -75,7 +78,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 
 def cmd_review(args: argparse.Namespace) -> int:
-    cfg = load_config(overrides=_build_overrides(args))
+    ov = _build_overrides(args)
+    if args.model:
+        ov.setdefault("stages", {}).setdefault("verify", {})["model"] = args.model
+    cfg = load_config(overrides=ov)
     state = review_pr(args.target, cfg, repo_dir=Path(args.repo).resolve() if args.repo else None,
                       prompt=args.prompt, no_post=args.no_post)
     if state.get("status") == "stopped":
@@ -306,9 +312,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
             return 1
         batch_id = args.batch or f"eval-{evals.now_iso()[:19].replace(':', '').replace('-', '')}"
         anti_cheat = False if args.no_anti_cheat else None
+        sm = parse_stage_models(getattr(args, "stage_model", None))
+        extra_flags = [a for k, v in sm.items() for a in ("--stage-model", f"{k}={v}")] or None
         outcomes = evals.run_eval_batch(
             cfg, cases, root=root, batch_id=batch_id, concurrency=args.jobs,
             model=args.model, anti_cheat=anti_cheat, cleanup_after=args.cleanup_after,
+            extra_flags=extra_flags,
         )
         recs = [o.record for o in outcomes if o.record]
         if getattr(args, "diagnose", False) and recs:
@@ -414,7 +423,9 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add_run_flags(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("--model", help="Override Copilot model")
+        sp.add_argument("--model", help="Override global default Copilot model")
+        sp.add_argument("--stage-model", action="append", default=[], metavar="STAGE=MODEL",
+                        help="Override model for a stage (repeatable/comma-separated: design, acceptance, code, verify, review, compact-pr, respond, learn)")
         sp.add_argument("--session-timeout", type=float, help="Session wall-clock timebound (minutes)")
         sp.add_argument("--max-review-loops", type=int, help="Max critical review loops back to code")
         sp.add_argument("--skip", action="append", default=[], help="Disable a stage (repeatable)")
@@ -433,6 +444,7 @@ def main(argv: list[str] | None = None) -> int:
 
     res = sub.add_parser("resume", help="Resume a saved run")
     res.add_argument("run_id")
+    res.add_argument("--from", dest="from_stage", choices=RESUME_STAGES, help="Restart at the selected stage")
     add_run_flags(res)
     res.set_defaults(func=cmd_resume)
 
@@ -508,7 +520,9 @@ def main(argv: list[str] | None = None) -> int:
     ev_run.add_argument("--suite", help="Suite manifest JSON path")
     ev_run.add_argument("--cases", help="Comma-separated case slugs to run")
     ev_run.add_argument("--jobs", "-j", type=int, help="Concurrent eval runs (e.g. 1 or 2; default from factory.json)")
-    ev_run.add_argument("--model", help="Override Copilot model")
+    ev_run.add_argument("--model", help="Override global default Copilot model")
+    ev_run.add_argument("--stage-model", action="append", default=[], metavar="STAGE=MODEL",
+                        help="Override model for a stage (repeatable/comma-separated: design, acceptance, code, verify, review, compact-pr, respond, learn)")
     ev_run.add_argument("--batch", help="Batch ID for grouping runs in metrics.db")
     ev_run.add_argument("--no-anti-cheat", action="store_true", help="Disable --anti-cheat on benchmark runs")
     ev_run.add_argument("--cleanup-after", action="store_true", help="Remove finished run worktree after analysis")
@@ -566,6 +580,9 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     try:
         return args.func(args)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         return 130

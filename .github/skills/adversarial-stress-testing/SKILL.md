@@ -6,6 +6,8 @@ description: Stress-test diffs or acceptance plans touching concurrency, shutdow
 
 Example tests prove one happy path works. Adversarial stress probes actively try to break the fix across timings, interleavings, state combinations, and injected faults. Put throwaway probe scripts under `.factory/scratch/` (or outside `.factory/` during `verify.review`, where the engine restores tracked files automatically).
 
+**Applicability:** Use this playbook when the diff touches concurrency/races, untrusted external inputs, network/IPC, locks/leases/timeouts, parsers/codecs, or multi-step storage transactions. Focus probes on realistic inputs and failure modes at the code's actual trust boundary, keeping findings and fixes proportional to the change.
+
 ## 1. Source × Sink state matrix (build before writing probes)
 
 Do not invent ad-hoc cases — cross every relevant **Source** state, **Sink** state, and **Config/Flag** state, and probe every non-trivial cell:

@@ -66,10 +66,10 @@ python sf.py run D:\specs\task.md --repo D:\src\my-repo --no-push
 
 # GitHub issue URL or owner/repo#num (clones/forks automatically into <home>/repos)
 python sf.py run https://github.com/owner/project/issues/123 --no-watch
-python sf.py run owner/project#123 --model gpt-6.2-sol --session-timeout 60
+python sf.py run owner/project#123 --model claude-opus-5.5 --stage-model review=gpt-6.2-sol --session-timeout 60
 
-# Resume after Ctrl+C, crash, or timeout (Ctrl+C prints the exact resume command)
-python sf.py resume <run_id>
+# Resume after Ctrl+C, crash, or timeout (or rewind to a specific stage with --from)
+python sf.py resume <run_id> [--from verify]
 
 # Watch or revise an existing GitHub PR
 python sf.py watch https://github.com/owner/project/pull/123 [-m "Review and fix ..."] [--no-watch]
@@ -89,8 +89,8 @@ python sf.py config [--repo D:\src\my-repo]
 
 | Command | Description |
 |---|---|
-| `run <target> [--repo DIR] [--model M] [--session-timeout MIN] [--max-review-loops N] [--skip STAGE] [--enable-lean] [--playwright] [--no-push] [--no-watch]` | Start a run from a GitHub issue URL/`owner/repo#N`, task file, or inline prompt (`--playwright` attaches headless Playwright MCP for agent-driven UI/browser testing). |
-| `resume <run_id> [run flags...]` | Resume a saved or interrupted (`Ctrl+C`) run from `<home>/runs/<run_id>/state.json`. |
+| `run <target> [--repo DIR] [--model M] [--stage-model STAGE=M] [--session-timeout MIN] [--max-review-loops N] [--skip STAGE] [--enable-lean] [--playwright] [--no-push] [--no-watch]` | Start a run from a GitHub issue URL/`owner/repo#N`, task file, or inline prompt (`--stage-model` overrides one or more phases while keeping `--model` / `copilot.model` as fallback; `--playwright` attaches headless Playwright MCP). |
+| `resume <run_id> [--from STAGE] [run flags...]` | Resume a saved or interrupted (`Ctrl+C`) run from `<home>/runs/<run_id>/state.json`, or rewind to `design\|acceptance\|code\|verify\|compact-pr\|publish\|watch`. |
 | `watch <pr_target> [-m PROMPT] [--repo DIR] [run flags...]` | Watch or revise an existing GitHub PR (`https://github.com/owner/repo/pull/N` or `owner/repo#N`). |
 | `review <pr_target> [-m PROMPT] [--repo DIR] [--model M] [--playwright] [--no-post] [--json]` | Review and locally validate an existing PR (posts bugs & inline comments, leaves/pushes no code changes). |
 | `status [run_id]` | List recent runs or print full JSON state for one run. |
@@ -153,9 +153,9 @@ Precedence: `factory.json` (all defaults) ← `factory.local.json` ← `<repo>/.
 | `home`, `memory` | `home: ./home` (`FACTORY_HOME` overrides); class-wise bounded memory (`setup`, `domain`, `code`, `workflow`) in `global/<class>.md` + `repos/<repo>/<class>.md` (1500 chars/class) with per-stage `stage_classes` filtering |
 | `ui` | `heartbeat_min: 10`, `summary_max_lines: 14`, `design_summary_max_lines: 120` / `12000` chars, `review_summary_max_lines: 120` / `12000` chars |
 | `limits` | `tries`: design `3`, acceptance `3`, code `4`, compact-pr `1`; `max_review_loops: 2`, `max_replans: 2`, `max_rounds: 3`, `session_timeout_min: 90` |
-| `stages` | Per-stage `enabled`, `brief`, `agent`, `model`, `reasoning_effort`, `timeout_min`, `guardrails` (`compact-pr.min_prod_lines: 40`). Tip: override `stages.verify.steps[1].model` in `factory.local.json` to a different model family than `copilot.model` for cross-model review. |
+| `stages` | Per-stage `enabled`, `brief`, `agent`, `model`, `reasoning_effort`, `timeout_min`, `guardrails` (`compact-pr.min_prod_lines: 40`). Set `stages.<stage>.model` (including `stages.verify.model`) in `factory.json`/`factory.local.json`, or pass `--stage-model STAGE=MODEL` per run, to override `copilot.model` for specific phases. |
 | `guardrails` | Settings for `files_exist`, `plan_valid`, `freeze`, `baseline`, `commands`, `protect_existing_tests`, `diff_budget`, `review_verdict`, `lean_check` |
-| `copilot` | `model: "gpt-6.2-sol"`, `deny_tools`, `extra_args`, `phase_timeout_min: 30`, `infra_retries: 3`, `echo: true` |
+| `copilot` | `model: "claude-opus-5.5"`, `deny_tools`, `extra_args`, `phase_timeout_min: 30`, `infra_retries: 3`, `echo: true` |
 | `publish`, `workspace`, `watch` | `branch_prefix: "factory/"`, `exclude_from_commit`, `fork_on_readonly: true`, `interval_sec: 120`, `timeout_hours: 24` |
 
 ## Repository layout

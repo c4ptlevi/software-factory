@@ -49,9 +49,10 @@ Write executable checks in `.factory/plan.json` (plus focused repo-native tests)
 - `"expect_baseline": "pass"` — regression/lint guard; MUST already pass on base code (otherwise flagged broken).
 - `"tier": "full"` — skipped during baseline and run after `"fast"` checks pass during `verify.validate`.
 
-## Rules for robust checks
+## Rules for robust, lean checks
 
-- **Extend existing test files by default** instead of creating extra `*_issue_*_test.*` files; use `"allowed_test_updates"` only when the fix genuinely flips an obsolete pre-existing test assertion.
+- **Compact, high-signal tests:** write a small, table-driven/parametrized set of cases targeting real behavioral contracts, state transitions, and non-trivial edge cases proportional to the change's risk.
+- **Extend one existing test file by default** instead of creating extra `*_issue_*_test.*` files; use `"allowed_test_updates"` only when the fix genuinely flips an obsolete pre-existing test assertion.
 - **Preflight every command on this exact host** (including `"tier": "full"`). On Windows `cmd.exe`, NEVER wrap regexes or `|` arguments in single quotes (use `go test -run "A|B"`, not `-run 'A|B'`).
 - **OS-skipped integration substitutes:** if an integration test must be skipped on the host OS, cover the full input-shape matrix in the unit substitute (objects, primitives, arrays, `null`, empty, malformed/error cases).
 - **Deterministic & bounded:** fixed random seeds, no external network unless required, explicit `timeout_sec`.

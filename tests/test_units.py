@@ -599,9 +599,10 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
         from factory.guardrails import evidence_digest
         from factory.orchestrator import Factory
 
+        expected_model = json.loads((FACTORY_ROOT / "factory.json").read_text(encoding="utf-8"))["copilot"]["model"]
         cfg = load_config()
-        self.assertEqual(cfg["copilot"]["model"], "gpt-6.2-sol")
-        self.assertIn("gpt-6.2-sol", build_command(cfg, agent="factory-coder", workdir=FACTORY_ROOT))
+        self.assertEqual(cfg["copilot"]["model"], expected_model)
+        self.assertIn(expected_model, build_command(cfg, agent="factory-coder", workdir=FACTORY_ROOT))
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -1213,6 +1214,101 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
                 st2 = review_pr("https://github.com/org/app/pull/7", cfg, repo_dir=work, no_post=True)
             self.assertEqual((st2["status"], st2["posted"]), ("completed", False))
             m_post.assert_not_called()
+
+    def test_resume_from_stage(self) -> None:
+        from unittest.mock import patch
+        from factory import cli, control
+        from factory.orchestrator import Factory, resume_run
+
+        with tempfile.TemporaryDirectory() as td:
+            home, repo = Path(td) / "home", Path(td) / "repo"
+            repo.mkdir()
+            sfile = home / "runs" / "r1" / "state.json"
+            sfile.parent.mkdir(parents=True)
+            cfg = load_config(overrides={"home": str(home)})
+
+            def _seed(stage="done", verified=True, loops=1, snap=False):
+                st = {
+                    "run_id": "r1", "repo_dir": str(repo), "status": "completed",
+                    "base": "main", "base_sha": "a" * 40, "branch": "factory/r1",
+                    "task": {"title": "T", "goal": "G", "source": "inline"},
+                    "ctl": {**control.start(), "stage": stage, "iter": 2, "review_loops": loops, "verified": verified},
+                }
+                sfile.write_text(json.dumps(st), encoding="utf-8")
+                for rel in (".factory/review.json", ".factory/state/check_cache.json", ".factory/state/compact_pr_snap.json"):
+                    p = repo / rel
+                    if rel.endswith("snap.json") and not snap:
+                        p.unlink(missing_ok=True)
+                        continue
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("{}", encoding="utf-8")
+
+            # 1) CLI forwards --from and rejects invalid stages
+            with patch("factory.cli.resume_run", return_value={"status": "completed", "ctl": {"verified": True}}) as m_res:
+                self.assertEqual(cli.main(["resume", "r1", "--from", "verify", "--no-push"]), 0)
+            self.assertEqual(m_res.call_args.kwargs["from_stage"], "verify")
+            with self.assertRaises(SystemExit):
+                cli.main(["resume", "r1", "--from", "done"])
+
+            # 2) --from verify clears verified, review.json, check_cache.json, and stale compact snap
+            _seed(stage="done", verified=True, loops=1, snap=True)
+            with patch.object(Factory, "run", lambda self: self.state):
+                st = resume_run("r1", cfg, from_stage="verify")
+            self.assertEqual((st["ctl"]["stage"], st["ctl"]["iter"], st["ctl"]["verified"], st["ctl"]["review_loops"]),
+                             ("verify", 0, False, 1))
+            self.assertFalse((repo / ".factory/review.json").exists())
+            self.assertFalse((repo / ".factory/state/check_cache.json").exists())
+            self.assertFalse((repo / ".factory/state/compact_pr_snap.json").exists())
+
+            # 3) --from acceptance resets review_loops; --from compact-pr sets verified=True
+            _seed(stage="code", verified=False, loops=2)
+            with patch.object(Factory, "run", lambda self: self.state):
+                st_a = resume_run("r1", cfg, from_stage="acceptance")
+            self.assertEqual((st_a["ctl"]["stage"], st_a["ctl"]["review_loops"], st_a["ctl"]["verified"]), ("acceptance", 0, False))
+            self.assertTrue((repo / ".factory/state/check_cache.json").exists())
+
+            _seed(stage="verify", verified=False, loops=1, snap=True)
+            with patch.object(Factory, "run", lambda self: self.state):
+                st_c = resume_run("r1", cfg, from_stage="compact-pr")
+            self.assertEqual((st_c["ctl"]["stage"], st_c["ctl"]["verified"]), ("compact-pr", True))
+            self.assertTrue((repo / ".factory/state/compact_pr_snap.json").exists())
+
+            # 4) Interrupted compact-pr with snapshot blocks --from publish/watch; omitted --from preserves ctl
+            _seed(stage="compact-pr", verified=True, snap=True)
+            with self.assertRaises(ValueError):
+                resume_run("r1", cfg, from_stage="publish")
+            with patch.object(Factory, "run", lambda self: self.state):
+                st_plain = resume_run("r1", cfg)
+            self.assertEqual((st_plain["ctl"]["stage"], st_plain["ctl"]["iter"]), ("compact-pr", 2))
+
+            # 5) Invalid stage and path-traversal run_id are rejected
+            with self.assertRaises(ValueError):
+                resume_run("r1", cfg, from_stage="done")
+            with self.assertRaises(ValueError):
+                resume_run("../escape", cfg, from_stage="verify")
+
+    def test_stage_models_config_and_cli(self) -> None:
+        from argparse import Namespace
+        from factory.cli import _build_overrides
+        from factory.config import parse_stage_models
+        from factory.orchestrator import Factory
+
+        ov = _build_overrides(Namespace(model="m-global", stage_model=["design=m-des,review=m-rev"]))
+        cfg = load_config(overrides=ov)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _init_repo(repo)
+            cfg["home"] = str(Path(tmp) / "home")
+            fac = Factory(cfg, repo, Task("T", "T", "inline"), run_id="m1")
+            rev_step = next(s for s in cfg["stages"]["verify"]["steps"] if s["name"] == "review")
+            self.assertEqual(fac._model_tag(cfg["stages"]["code"]), "m-global")
+            self.assertEqual(fac._model_tag(cfg["stages"]["design"]), "m-des")
+            self.assertEqual(fac._model_tag(rev_step, cfg["stages"]["verify"]), "m-rev")
+
+        for bad in (["design"], ["design="], ["bogus=m-1"]):
+            with self.assertRaises(ValueError):
+                parse_stage_models(bad)
 
 
 if __name__ == "__main__":
