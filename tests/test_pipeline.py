@@ -127,6 +127,16 @@ class PipelineEndToEndTest(unittest.TestCase):
         self.assertEqual(state["status"], "failed")
         self.assertEqual(state["ctl"]["stage"], "done")
 
+    def test_review_minor_loops_once_then_ignores_subsequent_minor(self) -> None:
+        state, _, calls = self._run("always_minor")
+        self.assertTrue(state["ctl"]["verified"])
+        self.assertEqual(state["ctl"]["stage"], "done")
+        self.assertEqual(state["ctl"]["review_loops"], 1)
+        verify_steps = [(h["outcome"], h["next"], h["review_loops"]) for h in state["history"] if h["stage"] == "verify"]
+        self.assertEqual(verify_steps, [("minor", "code", 0), ("minor", "compact-pr", 1)])
+        code_calls = [c for c in calls if c["prompt_head"].startswith("# Stage: code")]
+        self.assertEqual(len(code_calls), 2)
+
     def test_opt_in_stages_and_steps_can_be_disabled_in_spec(self) -> None:
         state, _, calls = self._run("happy", {
             "stages": {

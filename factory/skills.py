@@ -1,6 +1,7 @@
 """Agent skills discovery and validation (SKILL.md front matter)."""
 from __future__ import annotations
 
+from collections.abc import Collection
 import re
 from pathlib import Path
 
@@ -27,12 +28,27 @@ def discover_skills(*roots: Path) -> dict[str, dict]:
     return found
 
 
-def catalog_text(*roots: Path) -> str:
-    """Compact bullet catalog of available skills rendered into every stage brief."""
+def catalog_text(
+    *roots: Path,
+    only: Collection[str] | None = None,
+    always_roots: Collection[Path] = (),
+) -> str:
+    """Compact bullet catalog of available skills rendered into a stage brief.
+
+    When `only` is given, skills from `roots` are filtered to those names (preserving
+    `only` order); skills from `always_roots` (e.g. target repo skills) are always kept.
+    """
     skills = discover_skills(*roots)
-    if not skills:
+    if only is not None:
+        ordered = [skills[n] for n in only if n in skills]
+        chosen = {s["name"]: s for s in ordered}
+    else:
+        chosen = dict(skills)
+    if always_roots:
+        chosen.update(discover_skills(*always_roots))
+    if not chosen:
         return "(no skills installed)"
-    return "\n".join(f"- **{s['name']}** (`{s['path']}`): {s['description']}" for s in skills.values())
+    return "\n".join(f"- **{s['name']}** (`{s['path']}`): {s['description']}" for s in chosen.values())
 
 
 def validate_skill(skill_dir: Path) -> list[str]:

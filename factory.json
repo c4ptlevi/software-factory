@@ -37,13 +37,14 @@
     "max_review_loops": 2,
     "max_replans": 2,
     "max_rounds": 3,
-    "session_timeout_min": 90
+    "session_timeout_min": 180
   },
   "stages": {
     "design": {
       "enabled": true,
       "brief": "design.md",
       "agent": "factory-architect",
+      "skills": ["design-doc", "empirical-experimentation", "variant-and-parity-hunt", "security-review", "lean-proving"],
       "model": null,
       "reasoning_effort": null,
       "timeout_min": 20,
@@ -53,15 +54,17 @@
       "enabled": true,
       "brief": "acceptance.md",
       "agent": "factory-acceptance",
+      "skills": ["verification-evidence-plan", "property-and-differential-testing", "adversarial-stress-testing", "security-review", "playwright-browser-testing"],
       "model": null,
       "reasoning_effort": null,
       "timeout_min": 20,
-      "guardrails": ["plan_valid", "baseline", "freeze"]
+      "guardrails": ["plan_valid", "protect_existing_tests", "baseline", "freeze"]
     },
     "code": {
       "enabled": true,
       "brief": "code.md",
       "agent": "factory-coder",
+      "skills": ["empirical-experimentation", "code-simplification", "variant-and-parity-hunt", "security-review"],
       "model": null,
       "reasoning_effort": null,
       "timeout_min": 30,
@@ -82,6 +85,7 @@
           "kind": "agent",
           "brief": "review.md",
           "agent": "factory-reviewer",
+          "skills": ["security-review", "variant-and-parity-hunt", "adversarial-stress-testing", "property-and-differential-testing", "playwright-browser-testing", "code-simplification"],
           "model": null,
           "reasoning_effort": null,
           "timeout_min": 20,
@@ -94,6 +98,7 @@
       "enabled": true,
       "brief": "compact-pr.md",
       "agent": "factory-coder",
+      "skills": ["code-simplification", "lean-proving", "property-and-differential-testing"],
       "model": null,
       "reasoning_effort": null,
       "timeout_min": 15,
@@ -105,6 +110,7 @@
       "enabled": true,
       "brief": "respond.md",
       "agent": "factory-responder",
+      "skills": ["empirical-experimentation"],
       "model": null,
       "reasoning_effort": null,
       "timeout_min": 15
@@ -147,6 +153,7 @@
       "guard_retries": 1,
       "guard_retry_max_sec": 120,
       "cache_by_tree": true,
+      "fail_on_skipped_goal": true,
       "logs_dir": ".factory/logs",
       "failure_excerpt_lines": 25
     },
@@ -157,9 +164,9 @@
     "diff_budget": {
       "enabled": true,
       "max_files": 40,
-      "max_lines": 2500,
+      "max_lines": 3500,
       "max_prod_files": 15,
-      "max_prod_lines": 800
+      "max_prod_lines": 1500
     },
     "review_verdict": {
       "enabled": true,
@@ -187,6 +194,13 @@
     "allow_all_tools": true,
     "allow_all_paths": false,
     "anti_cheat": false,
+    "playwright": false,
+    "playwright_mcp": {
+      "type": "local",
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest", "--headless"],
+      "tools": ["*"]
+    },
     "extra_args": [
       "--no-ask-user",
       "--no-color"
@@ -233,5 +247,13 @@
     "respond_to_bots": false,
     "check_ci": true,
     "max_check_reruns": 2
+  },
+  "eval": {
+    "dir": null,
+    "concurrency": 2,
+    "min_free_gb": 1.0,
+    "prune_pdb_below_gb": 2.0,
+    "anti_cheat": true,
+    "keep_build_caches": true
   }
 }

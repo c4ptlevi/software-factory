@@ -1,6 +1,6 @@
 ---
 name: property-and-differential-testing
-description: Design non-vacuous property-based, metamorphic, and differential tests over whole input domains with reachability markers, tautology/vacuity detection, and dependency-free seeded harnesses. Use in acceptance or verify.review when writing or auditing tests for parsers, normalizers, codecs, routers, vindexes, state machines, or optimizations.
+description: Write or audit property-based, metamorphic, and differential tests for tasks or diffs touching parsers, normalizers, codecs, math/range/slice logic, routers, state machines, or behavior-preserving refactors—using reachability markers, non-vacuous oracles, and seeded stdlib harnesses. Use in acceptance, verify.review, or compact-pr.
 ---
 # Property & differential testing
 

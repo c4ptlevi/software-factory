@@ -103,6 +103,8 @@ def build_command(cfg: dict, *, agent: str | None = None, model: str | None = No
         args += ["--deny-tool", tool]
     for d in ([workdir] if workdir else []) + (extra_dirs or []):
         args += ["--add-dir", str(d)]
+    if cop["playwright"]:
+        args += ["--additional-mcp-config", json.dumps({"mcpServers": {"playwright": cop["playwright_mcp"]}})]
     args += list(cop["extra_args"]) + (list(_ANTI_CHEAT_EXTRA_ARGS) if cop["anti_cheat"] else [])
     return args
 

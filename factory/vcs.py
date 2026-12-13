@@ -221,6 +221,16 @@ class GitHub:
     def comment_pr(self, repo: str, number: int, body: str) -> None:
         self._run("pr", "comment", str(number), "-R", repo, "--body-file", "-", input_text=body)
 
+    def create_pr_review(self, repo: str, number: int, *, body: str, commit_id: str | None = None,
+                         comments: list[dict] | None = None, event: str = "COMMENT") -> None:
+        payload: dict = {"body": body, "event": event}
+        if commit_id:
+            payload["commit_id"] = commit_id
+        if comments:
+            payload["comments"] = comments
+        self._run("api", "-X", "POST", f"repos/{repo}/pulls/{number}/reviews", "--input", "-",
+                  input_text=json.dumps(payload))
+
     def pr_view(self, repo: str, number: int) -> dict:
         out = self._run(
             "pr", "view", str(number), "-R", repo, "--json",

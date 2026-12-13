@@ -10,7 +10,7 @@ from pathlib import Path
 from factory.config import FACTORY_ROOT, TEMPLATES_DIR, load_config, seed_skills_dir
 from factory.copilot import _parse_event, build_command, run_agent
 from factory.guardrails import GuardrailContext, render_pr_body, run_guardrails
-from factory.skills import validate_all
+from factory.skills import catalog_text, validate_all
 from factory.util import redact, render
 from factory.vcs import Git, Task, fence_untrusted, parse_issue_target
 
@@ -30,13 +30,34 @@ def _init_repo(path: Path) -> Git:
 class GuardrailsAndSecurityTest(unittest.TestCase):
     def test_seed_skills_valid_and_lean_is_optional_skill(self) -> None:
         report = validate_all(seed_skills_dir(FACTORY_ROOT))
-        self.assertIn("lean-design-spec", report)
+        self.assertIn("lean-proving", report)
+        self.assertIn("playwright-browser-testing", report)
         for name, errs in report.items():
             self.assertEqual(errs, [], f"Skill {name} invalid: {errs}")
+        self.assertIn("empirical-experimentation", report)
+        self.assertIn("security-review", report)
+        self.assertIn("code-simplification", report)
         cfg = load_config()
+        self.assertIn("protect_existing_tests", cfg["stages"]["acceptance"]["guardrails"])
         self.assertFalse(cfg["guardrails"]["lean_check"]["enabled"])
         self.assertNotIn("lean_check", cfg["stages"]["design"]["guardrails"])
         self.assertNotIn("lean_check", cfg["stages"]["acceptance"]["guardrails"])
+        # Stage-scoped skill lists reference valid seed skills and filter catalog_text while keeping repo skills
+        for st_name in ("design", "acceptance", "code", "compact-pr", "respond"):
+            for sk in cfg["stages"][st_name]["skills"]:
+                self.assertIn(sk, report, f"Unknown skill {sk!r} in stage {st_name}")
+        for step in cfg["stages"]["verify"]["steps"]:
+            for sk in step.get("skills", []):
+                self.assertIn(sk, report, f"Unknown skill {sk!r} in verify.{step['name']}")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_sk = Path(tmp) / "repo-local"
+            repo_sk.mkdir()
+            (repo_sk / "SKILL.md").write_text("---\nname: repo-local\ndescription: Repo-local custom skill.\n---\nBody.\n", encoding="utf-8")
+            cat = catalog_text(seed_skills_dir(FACTORY_ROOT), only=["design-doc", "security-review"], always_roots=(Path(tmp),))
+            self.assertIn("**design-doc**", cat)
+            self.assertIn("**security-review**", cat)
+            self.assertIn("**repo-local**", cat)
+            self.assertNotIn("**playwright-browser-testing**", cat)
 
     def test_plan_baseline_freeze_protect_tests_and_diff_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -64,10 +85,11 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             self.assertEqual(outcome, "fail")
             self.assertIn("test_new.py", res[0].summary)
 
-            # Deleting existing test lines fails protect_existing_tests
+            # Deleting existing test lines fails protect_existing_tests with allowed_test_updates guidance
             (repo / "test_existing.py").write_text("assert 1 + 1 == 2\n", encoding="utf-8")
-            outcome, _ = run_guardrails(["protect_existing_tests"], vctx)
+            outcome, res = run_guardrails(["protect_existing_tests"], vctx)
             self.assertEqual(outcome, "fail")
+            self.assertIn("allowed_test_updates", res[0].summary)
 
             # diff_budget caps production changes separately from tests
             cfg_tight = load_config()
@@ -132,6 +154,18 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             self.assertEqual(outcome, "critical")
             self.assertIn("Fix lock", (repo / ".factory/feedback.md").read_text(encoding="utf-8"))
 
+            # Minor verdict routes to "minor" and writes actionable polish feedback
+            (repo / ".factory/review.json").write_text(json.dumps({
+                "verdict": "minor", "summary": "Two edge cases to polish",
+                "checks": {**base_checks, "predefined_validations": "minor — add zero-length case"},
+                "minor": [{"area": "language_specifics", "location": "app.py:4", "detail": "Handle empty input"}],
+            }), encoding="utf-8")
+            outcome, _ = run_guardrails(["review_verdict"], ctx)
+            self.assertEqual(outcome, "minor")
+            fb = (repo / ".factory/feedback.md").read_text(encoding="utf-8")
+            self.assertIn("Handle empty input", fb)
+            self.assertIn("add zero-length case", fb)
+
             # Missing required review dimension (including docs_and_claims) fails schema check
             self.assertIn("docs_and_claims", base_checks)
             without_docs = {k: v for k, v in base_checks.items() if k != "docs_and_claims"}
@@ -146,12 +180,15 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
         self.assertTrue(fenced.startswith('<untrusted-content source="issue#1">'))
         self.assertEqual(parse_issue_target("owner/repo#42"), ("owner/repo", 42))
 
-        # Default command keeps publish/git-write blocks but leaves anti-cheat off until opted in
+        # Default command keeps publish/git-write blocks but leaves anti-cheat and Playwright MCP off until opted in
         cmd = build_command(load_config(), agent="factory-coder", workdir=FACTORY_ROOT)
         for must in ("shell(git push)", "shell(gh)"):
             self.assertIn(must, cmd)
-        for opt_in in ("shell(git fetch)", "shell(curl)", "url(https://github.com)", "--disable-builtin-mcps", "web_fetch"):
+        for opt_in in ("shell(git fetch)", "shell(curl)", "url(https://github.com)", "--disable-builtin-mcps", "web_fetch", "--additional-mcp-config"):
             self.assertNotIn(opt_in, cmd)
+        cmd_pw = build_command(load_config(overrides={"copilot": {"playwright": True}}), agent="factory-reviewer", workdir=FACTORY_ROOT)
+        self.assertIn("--additional-mcp-config", cmd_pw)
+        self.assertIn("playwright", json.loads(cmd_pw[cmd_pw.index("--additional-mcp-config") + 1])["mcpServers"])
         ac_cmd = build_command(load_config(overrides={"copilot": {"anti_cheat": True}}), agent="factory-coder", workdir=FACTORY_ROOT)
         for opt_in in ("shell(git fetch)", "shell(curl)", "url(https://github.com)", "--disable-builtin-mcps", "web_fetch"):
             self.assertIn(opt_in, ac_cmd)
@@ -165,7 +202,7 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
         self.assertEqual(len(hits), 2)
 
         # Render templates strictly (no unrendered $placeholders)
-        rendered = render(TEMPLATES_DIR / "review.md", goal="G", design="D", plan="P",
+        rendered = render(TEMPLATES_DIR / "review.md", goal="G", design="D", plan="P", review_context="RC",
                           evidence="E", changed_files="F", diff_stat="DS", diff="DF", skills="SK", lessons="L")
         self.assertIn("stress_and_shared_paths", rendered)
         self.assertIn("docs_and_claims", rendered)
@@ -249,6 +286,41 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             outcome, _ = run_guardrails(["commands"], vctx)
             self.assertEqual(outcome, "ok")
             self.assertEqual((repo / ".factory/scratch/full_count.txt").read_text(encoding="utf-8"), "3")
+
+    def test_goal_check_fails_when_tests_silently_skip(self) -> None:
+        from factory.guardrails import _goal_skip_reason
+        self.assertIsNotNone(_goal_skip_reason("--- SKIP: TestLoopback (0.00s)\nPASS"))
+        self.assertIsNotNone(_goal_skip_reason("=== 2 skipped in 0.02s ==="))
+        self.assertIsNotNone(_goal_skip_reason("testing: warning: no tests to run\nPASS"))
+        self.assertIsNone(_goal_skip_reason("test result: ok. 2 passed; 0 failed\ntest result: ok. 0 passed; 0 failed"))
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git = _init_repo(repo)
+            cfg = load_config()
+            (repo / ".factory").mkdir()
+            (repo / "skip_go.py").write_text("print('--- SKIP: TestLoopback (0.00s)\\nPASS')\n", encoding="utf-8")
+            vctx = GuardrailContext(repo, git, git.head(), cfg, "verify", step="validate")
+            (repo / ".factory/plan.json").write_text(json.dumps({
+                "freeze_paths": [".factory/plan.json"],
+                "checks": [{"id": "goal-go", "cmd": f'"{sys.executable}" skip_go.py', "goal": True, "expect_baseline": "fail"}],
+            }), encoding="utf-8")
+            outcome, res = run_guardrails(["commands"], vctx)
+            self.assertEqual((outcome, "silently skipped" in res[0].details["feedback_extra"]), ("fail", True))
+            (repo / ".factory/plan.json").write_text(json.dumps({
+                "freeze_paths": [".factory/plan.json"],
+                "checks": [{"id": "goal-allow", "cmd": f'"{sys.executable}" skip_go.py', "goal": True, "allow_skip": True, "expect_baseline": "fail"}],
+            }), encoding="utf-8")
+            self.assertEqual(run_guardrails(["commands"], vctx)[0], "ok")
+            # Review-loop extra_checks.json checks must also fail when they silently skip (unless allow_skip=True)
+            (repo / ".factory/extra_checks.json").write_text(json.dumps({
+                "checks": [{"id": "review-symlink", "cmd": f'"{sys.executable}" skip_go.py'}],
+            }), encoding="utf-8")
+            outcome, res = run_guardrails(["commands"], vctx)
+            self.assertEqual((outcome, "silently skipped" in res[0].details["feedback_extra"]), ("fail", True))
+            (repo / ".factory/extra_checks.json").write_text(json.dumps({
+                "checks": [{"id": "review-symlink", "cmd": f'"{sys.executable}" skip_go.py', "allow_skip": True}],
+            }), encoding="utf-8")
+            self.assertEqual(run_guardrails(["commands"], vctx)[0], "ok")
 
     def test_copilot_run_agent_streams_events_live(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1063,6 +1135,84 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             ):
                 self.assertEqual(fac._handle_pr_checks(gh_mock, pr_fail, seen_c, cfg["watch"]), "feedback")
             self.assertIn("mypy arg-type", (work / ".factory/feedback.md").read_text(encoding="utf-8"))
+
+        # 6) review_pr: allows local throwaway validation edits, restores worktree cleanly, posts inline bugs/comments (no push)
+        from factory.orchestrator import _diff_right_lines, _format_pr_review, review_pr
+        dlines = _diff_right_lines("+++ b/app.py\n@@ -1,1 +1,2 @@\n def add(a, b):\n+    return a - b\n")
+        self.assertEqual(dlines, {"app.py": {1, 2}})
+        rev_doc = {
+            "verdict": "critical", "summary": "Wrong operator.",
+            "checks": {k: "pass" for k in ("language_specifics", "coding_standards", "repo_guidelines",
+                                           "predefined_validations", "stress_and_shared_paths", "docs_and_claims")},
+            "critical": [
+                {"area": "stress_and_shared_paths", "location": "app.py:2", "detail": "Subtracts instead of adding."},
+                {"area": "docs_and_claims", "location": "README.md:99", "detail": "Out-of-diff note."},
+            ],
+            "comments": [{"location": "app.py:1", "detail": "Add type hints."}],
+            "validation": [{"cmd": "pytest", "passed": False, "note": "add(1, 2) == -1"}],
+        }
+        rbody, inline, fbody = _format_pr_review(rev_doc, diff_lines=dlines)
+        self.assertEqual([(c["path"], c["line"]) for c in inline], [("app.py", 2), ("app.py", 1)])
+        self.assertIn("see inline comment", rbody)
+        self.assertIn("Out-of-diff note.", rbody)
+        self.assertIn("FAIL: `pytest`", rbody)
+        self.assertIn("Subtracts instead of adding.", fbody)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote_bare, work, home = root / "origin.git", root / "work", root / "home"
+            work.mkdir()
+            git = _init_repo(work)
+            git._run("init", "--bare", str(remote_bare))
+            git._run("remote", "add", "origin", str(remote_bare))
+            base_branch = git.branch()
+            git._run("push", "-u", "origin", base_branch)
+            git._run("checkout", "-b", "buggy-pr")
+            orig_code = "def add(a, b):\n    return a - b\n"
+            (work / "app.py").write_text(orig_code, encoding="utf-8")
+            git.commit_all("buggy change")
+            pr_head = git.head()
+            git._run("push", "-u", "origin", "buggy-pr")
+            git._run("checkout", base_branch)
+
+            cfg = load_config(overrides={"home": str(home)})
+            pr_doc = {
+                "number": 7, "title": "Fix add", "body": "Adds two numbers", "state": "OPEN",
+                "url": "https://github.com/org/app/pull/7", "baseRefName": base_branch, "headRefName": "buggy-pr",
+                "headRepository": {"name": "app"}, "headRepositoryOwner": {"login": "bob"},
+                "commits": [{"oid": pr_head}], "statusCheckRollup": [], "comments": [], "reviews": [],
+            }
+            def _fake_reviewer(_prompt, _cfg, cwd, **_kw):
+                # Agent experiments locally (edits file + writes probe) — must be restored cleanly after review
+                (cwd / "app.py").write_text("# local toggle experiment\n", encoding="utf-8")
+                (cwd / "probe.py").write_text("assert False\n", encoding="utf-8")
+                (cwd / ".factory/review.json").write_text(json.dumps(rev_doc), encoding="utf-8")
+                return AgentResult(0, json.dumps(rev_doc), 0.1)
+
+            posted_reviews: list[dict] = []
+            with (
+                patch.object(GitHub, "pr_view", return_value=pr_doc),
+                patch.object(GitHub, "create_pr_review", side_effect=lambda r, n, **kw: posted_reviews.append({"repo": r, "num": n, **kw})),
+                patch("factory.orchestrator.run_agent", side_effect=_fake_reviewer),
+            ):
+                st = review_pr("https://github.com/org/app/pull/7", cfg, repo_dir=work)
+            self.assertEqual((st["status"], st["posted"], st["review"]["verdict"]), ("completed", True, "critical"))
+            self.assertEqual((work / "app.py").read_text(encoding="utf-8"), orig_code)
+            self.assertFalse((work / "probe.py").exists())
+            self.assertEqual(git.head(), pr_head)
+            self.assertEqual(len(posted_reviews), 1)
+            self.assertEqual(posted_reviews[0]["event"], "COMMENT")
+            self.assertEqual(len(posted_reviews[0]["comments"]), 2)
+
+            # --no-post skips GitHub posting
+            with (
+                patch.object(GitHub, "pr_view", return_value=pr_doc),
+                patch.object(GitHub, "create_pr_review") as m_post,
+                patch("factory.orchestrator.run_agent", side_effect=_fake_reviewer),
+            ):
+                st2 = review_pr("https://github.com/org/app/pull/7", cfg, repo_dir=work, no_post=True)
+            self.assertEqual((st2["status"], st2["posted"]), ("completed", False))
+            m_post.assert_not_called()
 
 
 if __name__ == "__main__":

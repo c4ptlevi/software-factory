@@ -9,6 +9,8 @@ checks both agree on every state of a grid. Stages are declared in `factory.json
 `verify` converges deterministic validation and adversarial stress-testing / multi-aspect code review:
 * `verify.fail` (validation guardrails failed) retries `code` while `iter + 1 < tries .code`.
 * `verify.critical` (review critical findings) loops back to `code` with feedback while `reviewLoops < maxReviewLoops`.
+* `verify.minor` (non-blocking review findings) loops back to `code` once (`reviewLoops = 0` when `0 < maxReviewLoops`);
+  any subsequent `verify.minor` is ignored and proceeds to `compact-pr` (`verified := true`).
 * `verify.ok` marks `verified := true` and enters `compact-pr`, a rollback-safe diff-compacting pass:
   * `compact-pr.ok` publishes the compacted verified tree.
   * `compact-pr.fail` emits `.rollback` (restoring the verified snapshot) and retries while `iter + 1 < tries .compactPr`,
@@ -26,6 +28,7 @@ inductive Stage where
 inductive Outcome where
   | ok        -- stage and its guardrails passed (or stage is disabled)
   | fail      -- stage/validation guardrails failed
+  | minor     -- verify review found non-blocking issues: one pass back to code, ignored thereafter
   | critical  -- verify review found critical issues: loop back to code with feedback
   | redesign  -- fundamental design defect: go straight back to design
   | feedback  -- watch: a reviewer asked for a change on the PR
@@ -97,6 +100,11 @@ def step (L : Limits) (s : St) (o : Outcome) : St × Effect :=
   | .acceptance, .ok => ({ s with stage := .code, iter := 0 }, .none)
   | .code, .ok => ({ s with stage := .verify }, .none)
   | .verify, .ok => ({ s with stage := .compactPr, iter := 0, verified := true }, .none)
+  | .verify, .minor =>
+      if s.reviewLoops = 0 ∧ 0 < L.maxReviewLoops then
+        ({ s with stage := .code, iter := 0, reviewLoops := s.reviewLoops + 1, verified := false }, .none)
+      else
+        ({ s with stage := .compactPr, iter := 0, verified := true }, .none)
   | .verify, .critical =>
       if s.reviewLoops < L.maxReviewLoops then
         ({ s with stage := .code, iter := 0, reviewLoops := s.reviewLoops + 1, verified := false }, .none)
@@ -183,6 +191,11 @@ theorem step_decreases (L : Limits) (s : St) (o : Outcome) (h : s.stage ≠ .don
       · simp only [afterPublish, measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; split <;> simp_all <;> omega
       · by_cases hr : rev < L.maxRounds <;>
           simp only [hr, ↓reduceIte, measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def] <;> simp_all <;> omega
+  | minor =>
+      rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
+      cases stage <;> simp at h <;> simp only [step] <;>
+        first | exact replan_decreases L _ rfl
+              | (simp only [afterPublish, measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; (repeat' split) <;> simp_all <;> omega)
   | critical =>
       rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
       cases stage <;> simp at h <;> simp only [step]
@@ -265,6 +278,19 @@ theorem verify_critical_loops_to_code (L : Limits) (s : St) (hs : s.stage = .ver
   rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
   simp_all [step]
 
+theorem verify_minor_loops_once (L : Limits) (s : St) (hs : s.stage = .verify)
+    (h0 : s.reviewLoops = 0) (hb : 0 < L.maxReviewLoops) :
+    step L s .minor = ({ s with stage := .code, iter := 0, reviewLoops := 1, verified := false }, .none) := by
+  rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
+  simp_all [step]
+
+theorem verify_minor_ignored_after_first_loop (L : Limits) (s : St) (hs : s.stage = .verify)
+    (h1 : 0 < s.reviewLoops) :
+    step L s .minor = ({ s with stage := .compactPr, iter := 0, verified := true }, .none) := by
+  rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
+  have hne : rloops ≠ 0 := Nat.ne_of_gt h1
+  simp_all [step]
+
 theorem verify_ok_enters_compact_pr (L : Limits) (s : St) (hs : s.stage = .verify) :
     step L s .ok = ({ s with stage := .compactPr, iter := 0, verified := true }, .none) := by
   rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
@@ -327,7 +353,7 @@ def Stage.name : Stage → String
   | .compactPr => "compact-pr" | .publish => "publish" | .watch => "watch" | .done => "done"
 
 def Outcome.name : Outcome → String
-  | .ok => "ok" | .fail => "fail" | .critical => "critical"
+  | .ok => "ok" | .fail => "fail" | .minor => "minor" | .critical => "critical"
   | .redesign => "redesign" | .feedback => "feedback" | .timeout => "timeout"
 
 def Effect.name : Effect → String
@@ -354,7 +380,7 @@ def grid : List String := Id.run do
           for replans in List.range 3 do
             for rev in List.range 3 do
               for verified in [false, true] do
-                for o in [Outcome.ok, .fail, .critical, .redesign, .feedback, .timeout] do
+                for o in [Outcome.ok, .fail, .minor, .critical, .redesign, .feedback, .timeout] do
                   let s : St := ⟨stage, iter, rloops, replans, rev, verified⟩
                   let (t, e) := step L s o
                   out := s!"step {td} {ta} {tc} {tm} {mrl} {mr} {mo} {s.show} {o.name} -> {t.show} {e.name}" :: out

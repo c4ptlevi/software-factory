@@ -40,7 +40,7 @@ Instructions for coding agents working on this repository (the software factory 
 - **Telemetry & resumability.** `factory/metrics.py` records runs, agent sessions, stages, skills, and MCP usage in
   SQLite (`<home>/metrics.db`, surfaced via `sf stats`). `Ctrl+C` saves state and prints the exact `sf resume <run_id>` command.
 - **Lean is an optional skill, never mandatory.** Target repo designs and acceptance plans do NOT require Lean specs or
-  Lean checks, and PR bodies never attach Lean proofs. Agents may use `.github/skills/lean-design-spec` in any phase when
+  Lean checks, and PR bodies never attach Lean proofs. Agents may use `.github/skills/lean-proving` in any phase when
   formal proofs genuinely help, and users may opt into the `lean_check` guardrail in `factory.json`.
 - **The goal is in every brief.** `$goal` is rendered into every stage brief, and `plan_valid` requires at least one
   goal check written from the task.

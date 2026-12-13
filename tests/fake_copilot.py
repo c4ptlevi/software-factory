@@ -124,19 +124,23 @@ def main() -> int:
         (cwd / "scratch_review_probe.tmp").write_text("should be discarded\n", encoding="utf-8")
         code_text = (cwd / "app.py").read_text(encoding="utf-8") if (cwd / "app.py").exists() else ""
         has_bug = "TODO_SHARED_BUG" in code_text or scenario == "always_critical"
-        verdict = "critical" if has_bug else "approve"
+        verdict = "critical" if has_bug else ("minor" if scenario == "always_minor" else "approve")
         review = {
             "verdict": verdict,
-            "summary": "Shared-path bug found; loop back to code." if has_bug else "All 6 review dimensions passed.",
+            "summary": (
+                "Shared-path bug found; loop back to code." if has_bug else
+                ("Minor polish items found." if verdict == "minor" else "All 6 review dimensions passed.")
+            ),
             "checks": {
                 "language_specifics": "pass",
-                "coding_standards": "pass",
+                "coding_standards": "minor — tighten docstring" if verdict == "minor" else "pass",
                 "repo_guidelines": "pass",
                 "predefined_validations": "pass",
                 "stress_and_shared_paths": "critical: shared bug" if has_bug else "pass",
                 "docs_and_claims": "pass",
             },
             "critical": [{"area": "stress_and_shared_paths", "location": "app.py:2", "detail": "Remove TODO_SHARED_BUG and coerce inputs"}] if has_bug else [],
+            "minor": [{"area": "coding_standards", "location": "app.py:1", "detail": "Add brief docstring"}] if verdict == "minor" else [],
             "comments": ["Looks clean."],
         }
         (fdir / "review.json").write_text(json.dumps(review, indent=2), encoding="utf-8")

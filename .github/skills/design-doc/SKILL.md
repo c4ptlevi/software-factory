@@ -1,6 +1,6 @@
 ---
 name: design-doc
-description: Write a concise, diagram-first engineering design doc at .factory/design.md (overview & root cause, decisions & choices, scope/non-goals, edge cases & risks, verification handoff map). Use when planning a change, writing or revising .factory/design.md, or re-planning after failed verification.
+description: Write or revise .factory/design.md (overview & root cause, decisions table, scope/non-goals, edge cases & risks, local verification handoff map, inline Mermaid). Use during design or replanning.
 ---
 # Engineering design doc (`.factory/design.md`)
 
@@ -26,7 +26,7 @@ Embed small inline ` ```mermaid ` diagrams (`flowchart`, `sequenceDiagram`, `sta
 
 ## Pitfalls
 
-- Do not generate extra `design.json` or formal-methods IDs (`R1`/`A1`/`D1`) unless you explicitly invoke `lean-design-spec`.
+- Do not generate extra `design.json` or formal-methods IDs (`R1`/`A1`/`D1`) unless you explicitly invoke `lean-proving`.
 - Do not hand off CI-only commands as local verification gates.
 - On replan, keep worktree edits incremental unless the approach is fundamentally wrong (`Reset-Worktree: true`).
 

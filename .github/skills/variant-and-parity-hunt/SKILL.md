@@ -1,6 +1,6 @@
 ---
 name: variant-and-parity-hunt
-description: Find missed sibling bugs, root-cause variants, blast-radius callers, asymmetric dual methods, feature-flag bypasses, and sharp-edge API/config footguns across a codebase. Use in design, acceptance, or verify.review after identifying a root cause or reviewing any diff touching shared helpers, validation, routing, auth, parsers, or state.
+description: Audit tasks or diffs touching shared helpers, validation, routing, auth, parsers, dual/counterpart methods, feature/config flags, or sibling backends for missed sibling variants, asymmetric counterparts, flag bypasses, caller blast radius, and API footguns. Use in design, code, or verify.review.
 ---
 # Variant, parity & sharp-edge hunt
 

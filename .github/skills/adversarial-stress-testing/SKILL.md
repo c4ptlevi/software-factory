@@ -1,6 +1,6 @@
 ---
 name: adversarial-stress-testing
-description: Hunt hidden runtime bugs with Source x Sink state matrices, time-delay and barrier race sweeps, mid-flight fault/abort injection, seeded swarm fuzzing with shrinking, and branch-toggle mutation probes. Use during verify.review, acceptance, or debugging whenever code touches concurrency, shutdown/lifecycles, locks/leases, timeouts, I/O, caches, fallbacks, or state transitions.
+description: Stress-test diffs or acceptance plans touching concurrency, shutdown/lifecycles, locks/leases, timeouts, I/O, caches, fallbacks, or state transitions using Source x Sink matrices, delay/barrier race sweeps, mid-flight fault injection, seeded swarm fuzzing, and branch-toggle mutation probes. Use in verify.review or acceptance.
 ---
 # Adversarial stress testing & extreme failure search
 

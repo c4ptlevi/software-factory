@@ -1,6 +1,6 @@
 ---
 name: verification-evidence-plan
-description: Design an executable acceptance & regression plan at .factory/plan.json (unit, property, differential, integration, security, and regression checks) written before implementation. Use when writing .factory/plan.json, choosing test kinds, fixing vacuous/broken baseline checks, or handling OS-specific test parity.
+description: Build executable .factory/plan.json checks (goal, regression, property, differential, integration, security) at public seams before coding—preventing vacuous baselines, mock drift, and OS-skip gaps. Use in acceptance or when fixing failing/vacuous checks.
 ---
 # Acceptance & verification plan (`.factory/plan.json`)
 
@@ -10,6 +10,8 @@ Write executable checks in `.factory/plan.json` (plus focused repo-native tests)
 
 - Derive `"goal": true` checks directly from **Original Goal** (not only the design), with `"expect_baseline": "fail"` so they prove the bug/missing behavior on the base commit.
 - Always assert the **actual positive expected value**, never only `f(a) == f(b)` (which passes vacuously if both return `None` / error / empty), and never accept "error OR success" when valid operations must succeed.
+- **Test at public seams:** observe behavior through public interfaces rather than private helpers so `compact-pr` can refactor internals cleanly without breaking frozen goal tests.
+- **Prevent mock drift:** ground every fake/mock's return values, errors, and side effects in the real dependency's code, types, or recorded output—never invent mock behavior that the real dependency cannot produce.
 - Keep design-internal or secondary hardening checks separate (without `"goal": true`) so later compaction can simplify internals cleanly.
 
 ## Plan schema (`.factory/plan.json`)

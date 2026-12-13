@@ -27,7 +27,11 @@ Respond with a JSON object:
 }
 ```
 Guidance:
-- **PR comments**: use `reply` to answer questions or `change` when code/test/doc changes are requested.
-- **Failed CI checks**: use `requeue` if the failure is stale, flaky, or a transient runner/network/infra error unrelated to our diff; use `change` if our PR caused the failure (cite exact failing check, file, line, and error in `summary`, and leave `reply` empty); use `ignore` for non-actionable external checks (e.g., missing fork secret or unrelated bot gate).
+- **PR comments** — classify each item:
+  - Question already covered (`"why…?"`, `"is X tested?"`) → `reply` citing exact `file:line` or check ID.
+  - Real gap, requested code/test/doc change, or design disagreement → `change` with a **self-contained** `summary` (the next round does not see the PR thread: list one bullet per change with `files`, expected behavior/test, and what must stay unchanged) and a short `reply` stating what will change (never claim it is already pushed).
+  - Out-of-scope feature/refactor → polite `reply` suggesting a follow-up issue.
+  - Ack (`LGTM`, thanks) or bot/self comment → `ignore` (or brief `reply` for human ack).
+- **Failed CI checks**: use `requeue` if stale, flaky, or transient runner/network/infra error unrelated to our diff; `change` if our PR caused it (cite exact failing check, file, line, and error in `summary`, leave `reply` empty); `ignore` for non-actionable external gates (e.g., missing fork secret).
 
 Do NOT run `git commit`, `git push`, or `gh`.

@@ -190,7 +190,13 @@ class Factory:
         g, r = read(gdir, int(mcfg["max_chars"]), "Global"), read(rdir, int(mcfg["max_repo_chars"]), "Repo")
         return g, r, ("\n\n".join(p for p in (g, r) if p) or "(none yet)")
 
-    def _brief_vars(self, stage: str, needed: set[str] | None = None) -> dict[str, str]:
+    def _brief_vars(
+        self,
+        stage: str,
+        needed: set[str] | None = None,
+        *,
+        stage_skills: list[str] | None = None,
+    ) -> dict[str, str]:
         fdir, base = self.repo_dir / ".factory", self.state["base_sha"]
         def _feedback() -> str:
             fb, notes = (read_text(fdir / "feedback.md", "") or "").strip(), list(self.state.get("notes") or [])[-8:]
@@ -205,8 +211,18 @@ class Factory:
             "plan": lambda: read_text(fdir / "plan.json", "(not written yet)") or "(not written yet)",
             "evidence": lambda: evidence_digest(fdir / "state/evidence.json"),
             "review": lambda: read_text(fdir / "review.json", "(not run yet)") or "(not run yet)",
+            "review_context": lambda: (
+                "- `verify.validate` **already executed every check in `.factory/plan.json`** on this exact worktree "
+                "(results are in Validation Evidence below and `.factory/logs/`). **Do NOT re-run passing `plan.json` "
+                "test/lint suites** — inspect the plan, evidence, and logs instead, and spend your execution budget on "
+                "**new** targeted adversarial probes not covered by the plan."
+            ),
             "feedback": _feedback,
-            "skills": lambda: catalog_text(seed_skills_dir(FACTORY_ROOT), self.repo_dir / ".github" / "skills"),
+            "skills": lambda: catalog_text(
+                seed_skills_dir(FACTORY_ROOT),
+                only=stage_skills,
+                always_roots=(self.repo_dir / ".github" / "skills",) if self.repo_dir != FACTORY_ROOT.resolve() else (),
+            ),
             "lessons": lambda: self._load_lessons(stage)[2],
             "changed_files": lambda: "\n".join(f"- {f}" for f in self.git.changed_files(base)) or "(none yet)",
             "diff_stat": lambda: self.git.diff_stat(base) or "(no diff)",
@@ -225,7 +241,7 @@ class Factory:
         timeout = min(float(spec.get("timeout_min", self.cfg["copilot"]["phase_timeout_min"])) * 60.0, rem)
         tpl = TEMPLATES_DIR / spec["brief"]
         needed = set(re.findall(r"\$([a-zA-Z_][a-zA-Z0-9_]*)", read_text(tpl, "") or ""))
-        bvars = {**self._brief_vars(label, needed), **(extra_vars or {})}
+        bvars = {**self._brief_vars(label, needed, stage_skills=spec.get("skills")), **(extra_vars or {})}
         prompt = render(tpl, **bvars)
         ev_path = self.run_dir / f"{label}-{len(self.state['history'])}.jsonl"
         started_at = now_iso()
@@ -246,7 +262,7 @@ class Factory:
         done: set[str] = set()
         for h in self.state["history"]:
             st, nxt = h.get("stage"), h.get("next")
-            if h.get("outcome") == "ok" and st in order:
+            if (h.get("outcome") == "ok" or (st == "verify" and nxt == "compact-pr")) and st in order:
                 done.add(st)
             if nxt in order:
                 idx = order.index(nxt)
@@ -910,6 +926,8 @@ class Factory:
                     break
                 cur_ctl = self.state["ctl"]
                 nxt, effect = control.step(lim, cur_ctl, outcome)
+                if stage == "verify" and outcome == "minor" and nxt["stage"] == "compact-pr":
+                    (self.repo_dir / ".factory/feedback.md").unlink(missing_ok=True)
                 rec = {"ts": now_iso(), "stage": stage, "outcome": outcome, "next": nxt["stage"], "effect": effect,
                        "iter": cur_ctl["iter"], "review_loops": cur_ctl.get("review_loops", 0), "replans": cur_ctl["replans"]}
                 self.state["history"].append(rec)
@@ -958,6 +976,109 @@ class Factory:
         finally:
             ui.set_log_file(None)
 
+    def review_only(self, *, gh: GitHub, pr_info: dict, prompt: str | None = None, no_post: bool = False) -> dict:
+        """Review and locally validate a PR without pushing code changes; post bugs & comments to the PR."""
+        t0, base_elapsed, log_path = time.monotonic(), float(self.state.get("elapsed_sec") or 0.0), self.run_dir / "run.log"
+        sep, dash = ui.glyph("·", "|"), ui.glyph("—", "--")
+        repo, num = self.state["repo"], int(self.state["pr"]["number"])
+        pr_url = str(self.state["pr"].get("url") or f"https://github.com/{repo}/pull/{num}")
+        ui.set_log_file(log_path)
+
+        def _fail(reason: str) -> dict:
+            self.state.update(status="failed", error=reason)
+            usage, time_s = self._finalize_usage(t0, base_elapsed, finished=True)
+            ui.banner("PR Review Failed", [("run_id", self.run_id), ("pr", pr_url), ("error", reason), ("time", time_s), ("log", str(log_path))])
+            ui.usage_summary(usage)
+            return self.state
+
+        try:
+            (self.repo_dir / ".factory").mkdir(parents=True, exist_ok=True)
+            ui.banner(f"Software Factory {dash} PR Review", [
+                ("pr", f"{repo}#{num} {dash} {self.task.title}"), ("url", pr_url), ("repo", str(self.repo_dir)),
+                ("branch", f"{self.state['branch']} (base: {self.state['base']}) {sep} timeout {ui.fmt_dur(self._remaining_sec())}"),
+                ("model", f"{self._model_tag()} {sep} mode {'local only (--no-post)' if no_post else 'review & post comments'}"),
+                ("log", str(log_path)),
+            ])
+            pending, _, failed_ci = _collect_pr_checks(pr_info)
+            ctx_parts = [
+                "- **Standalone PR review & local validation mode**: no code changes will be committed or pushed — "
+                "bugs, comments, and validation results will be posted to the PR.",
+                "- **Experiment freely locally**: run the repo's tests/linters/typecheckers, write throwaway probes, or "
+                "temporarily toggle branches to verify non-vacuity; the engine restores the worktree automatically.",
+                "- **Validate locally**: `verify.validate` did not run. Run relevant checks yourself and record them in "
+                '`"validation": [{"cmd": "...", "passed": true, "note": "..."}]` inside `.factory/review.json`.',
+                "- Ignore missing `.factory/design.md` / `.factory/plan.json` (normal for external PRs). Cite exact "
+                'repo-relative `path:line` inside the diff in `critical[].location` and `comments` (`{"location", "detail"}`) so they post inline.',
+            ]
+            if prompt and prompt.strip():
+                ctx_parts.append(f"- **Extra reviewer focus**: {prompt.strip()}")
+            if failed_ci:
+                seen_runs: set[str] = set()
+                lines = ["Failing PR CI checks:"]
+                for c in failed_ci:
+                    lines.append(f"- `{c['name']}` ({c['conclusion']})" + (f" — {c['url']}" if c.get("url") else ""))
+                    rid = c.get("run_id") or ""
+                    if rid and rid not in seen_runs:
+                        seen_runs.add(rid)
+                        if tail_log := gh.run_log_failed(repo, rid, max_chars=2000):
+                            lines.append(f"  ```text\n{tail_log}\n  ```")
+                ctx_parts.append("\n".join(lines))
+            elif pending:
+                ctx_parts.append("Note: some PR CI checks are still pending.")
+
+            step_cfg = next((s for s in self.cfg["stages"]["verify"].get("steps", []) if s.get("name") == "review"), {
+                "name": "review", "brief": "review.md", "agent": "factory-reviewer", "timeout_min": 20, "guardrails": ["review_verdict"],
+            })
+            ui.stage_header("verify.review", done=set(), meta=f"{self._model_tag(step_cfg)} {sep} {ui.fmt_dur(self._remaining_sec())} left")
+            snap = self.git.snapshot_worktree()
+            try:
+                res, timed_out = self._run_agent_spec("verify-review", step_cfg, extra_vars={"review_context": "\n".join(ctx_parts)})
+            finally:
+                self.git.restore_worktree(snap)
+            if timed_out or res is None or not res.ok:
+                return _fail("timed out" if timed_out else (f"agent exit {res.exit_code}: {res.stderr}" if res else "agent failed"))
+
+            ctx = GuardrailContext(self.repo_dir, self.git, self.state["base_sha"], self.cfg, "verify",
+                                   step="review", remaining_fn=self._remaining_sec, last_message=res.last_message)
+            outcome, results = run_guardrails(step_cfg.get("guardrails", ["review_verdict"]), ctx)
+            self._emit_stage_summary("verify.review", outcome, res.last_message, results=results)
+            if outcome == "fail":
+                return _fail("; ".join(f"{r.name}: {r.summary}" for r in results if not r.ok) or "invalid review output")
+
+            review = read_json(self.repo_dir / ".factory/review.json", {}) or {}
+            diff_lines = _diff_right_lines(self.git._run("diff", f"{self.state['base_sha']}..HEAD", check=False))
+            review_body, inline_comments, fallback_body = _format_pr_review(review, diff_lines=diff_lines)
+            write_text(self.repo_dir / ".factory/pr_review.md", fallback_body + "\n")
+            posted, post_note = False, "skipped (--no-post)"
+            if not no_post:
+                try:
+                    gh.create_pr_review(repo, num, body=review_body, commit_id=self.state["published_sha"],
+                                        comments=inline_comments or None, event="COMMENT")
+                    posted, post_note = True, (f"yes ({len(inline_comments)} inline + summary)" if inline_comments else "yes (summary review)")
+                except RuntimeError as e:
+                    log(f"PR review API failed ({e}); falling back to PR comment.", level="warning")
+                    gh.comment_pr(repo, num, fallback_body)
+                    posted, post_note = True, "yes (comment fallback)"
+
+            verdict = str(review.get("verdict") or "unknown").lower()
+            crits, comms = review.get("critical") or review.get("issues") or [], list(review.get("minor") or []) + list(review.get("comments") or [])
+            self.state.update(review=review, posted=posted, status="completed")
+            self.state["ctl"].update(stage="done", verified=(outcome == "ok"))
+            usage, time_s = self._finalize_usage(t0, base_elapsed, finished=True)
+            rows = [("run_id", self.run_id), ("pr", pr_url), ("verdict", f"{verdict.upper()} ({len(crits)} bug(s), {len(comms)} comment(s))"),
+                    ("posted", post_note), ("time", time_s), ("log", str(log_path))]
+            if uline := ui.fmt_usage_line(usage.get("total") or {}):
+                rows.append(("usage", uline))
+            ui.banner("PR Review Complete", rows)
+            ui.usage_summary(usage)
+            return self.state
+        except KeyboardInterrupt:
+            self.state["status"] = "stopped"
+            self._finalize_usage(t0, base_elapsed, finished=False)
+            return self.state
+        finally:
+            ui.set_log_file(None)
+
 
 def _alloc_run_id(cfg: dict, label: str) -> str:
     run_id = new_run_id(label)
@@ -987,9 +1108,111 @@ def resume_run(run_id: str, cfg: dict, *, no_push: bool = False, no_watch: bool 
                    no_push=no_push, no_watch=no_watch).run()
 
 
-def watch_pr(target: str, cfg: dict, *, repo_dir: Path | None = None,
-             prompt: str | None = None, no_push: bool = False, no_watch: bool = False) -> dict:
-    """Attach the factory to an existing GitHub pull request to watch or revise it."""
+_LOC_RE = re.compile(r"^\s*`?([A-Za-z0-9_./\\-]+\.[A-Za-z0-9_+-]+):(\d+)(?:-\d+)?`?\s*$")
+
+
+def _diff_right_lines(diff_text: str) -> dict[str, set[int]]:
+    """Return {path: {right-side line numbers commentable in PR diff hunks}}."""
+    out: dict[str, set[int]] = {}
+    cur, lineno = None, 0
+    for raw in (diff_text or "").splitlines():
+        if raw.startswith("+++ b/"):
+            cur = raw[6:]
+            out.setdefault(cur, set())
+        elif raw.startswith("+++ "):
+            cur = None
+        elif cur and raw.startswith("@@ "):
+            m = re.search(r"\+(\d+)", raw)
+            lineno = int(m.group(1)) if m else 0
+        elif cur and lineno > 0:
+            if raw.startswith(("+", " ")):
+                out[cur].add(lineno)
+                lineno += 1
+            elif not raw.startswith(("-", "\\")):
+                lineno = 0
+    return out
+
+
+def _parse_location(loc: str) -> tuple[str, int] | None:
+    m = _LOC_RE.match(str(loc or "").strip())
+    if not m:
+        return None
+    path = m.group(1).replace("\\", "/").lstrip("./")
+    return path, int(m.group(2))
+
+
+def _format_pr_review(review: dict, *, diff_lines: dict[str, set[int]]) -> tuple[str, list[dict], str]:
+    """Build (review_body, inline_comments, fallback_body) from `.factory/review.json`."""
+    verdict = str(review.get("verdict") or "minor").lower().strip()
+    label = {"approve": "Approve", "minor": "Minor Comments", "critical": "Bugs / Changes Needed",
+             "redesign": "Redesign Needed"}.get(verdict, verdict.title())
+    summary = str(review.get("summary") or "").strip()
+    crits = review.get("critical") or review.get("issues") or []
+    comms = list(review.get("minor") or []) + list(review.get("comments") or [])
+    vals = [v for v in (review.get("validation") or []) if isinstance(v, dict) and v.get("cmd")]
+    checks = review.get("checks") if isinstance(review.get("checks"), dict) else {}
+
+    inline: list[dict] = []
+    crit_body, crit_all, comm_body, comm_all = [], [], [], []
+
+    for item in crits:
+        if isinstance(item, dict):
+            area, loc = str(item.get("area") or "bug").strip(), str(item.get("location") or "").strip()
+            detail = str(item.get("detail") or item.get("message") or "").strip()
+            full_line = f"- **{area}**" + (f" (`{loc}`)" if loc else "") + f": {detail}"
+            crit_all.append(full_line)
+            parsed = _parse_location(loc)
+            if parsed and parsed[1] in diff_lines.get(parsed[0], set()):
+                inline.append({"path": parsed[0], "line": parsed[1], "side": "RIGHT",
+                               "body": f"**[Bug · {area}]** {detail}"})
+                crit_body.append(f"- **{area}** (`{parsed[0]}:{parsed[1]}` — see inline comment)")
+            else:
+                crit_body.append(full_line)
+        elif txt := str(item or "").strip():
+            crit_all.append(f"- {txt}")
+            crit_body.append(f"- {txt}")
+
+    for item in comms:
+        if isinstance(item, dict):
+            loc = str(item.get("location") or "").strip()
+            detail = str(item.get("detail") or item.get("message") or "").strip()
+            if not detail:
+                continue
+            full_line = (f"- `{loc}`: {detail}" if loc else f"- {detail}")
+            comm_all.append(full_line)
+            parsed = _parse_location(loc)
+            if parsed and parsed[1] in diff_lines.get(parsed[0], set()):
+                inline.append({"path": parsed[0], "line": parsed[1], "side": "RIGHT",
+                               "body": f"**[Comment]** {detail}"})
+            else:
+                comm_body.append(full_line)
+        elif txt := str(item or "").strip():
+            comm_all.append(f"- {txt}")
+            comm_body.append(f"- {txt}")
+
+    def _assemble(c_lines: list[str], m_lines: list[str]) -> str:
+        parts = [f"### PR Review: {label}"]
+        if summary:
+            parts.append(summary)
+        if vals:
+            v_lines = [f"- {'PASS' if v.get('passed') else 'FAIL'}: `{v['cmd']}`" + (f" — {v['note']}" if v.get("note") else "") for v in vals]
+            parts.append("#### Local Validation\n" + "\n".join(v_lines))
+        if c_lines:
+            parts.append("#### Bugs / Critical Issues\n" + "\n".join(c_lines))
+        if m_lines:
+            parts.append("#### Comments\n" + "\n".join(m_lines))
+        if checks:
+            chk_lines = [f"- **{k}**: {v}" for k, v in checks.items()]
+            parts.append("<details><summary>Review area breakdown</summary>\n\n" + "\n".join(chk_lines) + "\n\n</details>")
+        parts.append(FACTORY_COMMENT_MARKER)
+        return "\n\n".join(parts)
+
+    return _assemble(crit_body, comm_body), inline, _assemble(crit_all, comm_all)
+
+
+def _adopt_pr(target: str, cfg: dict, *, prefix: str, repo_dir: Path | None = None,
+              skip_closed: bool = False) -> tuple[GitHub, dict, dict, Path, Task, str, dict | None]:
+    """Fetch PR metadata, check out PR head into a worktree, and compute merge-base."""
     ref = parse_pr_target(target)
     if not ref:
         raise ValueError(f"Invalid PR target (expected PR URL or owner/repo#N): {target}")
@@ -997,15 +1220,16 @@ def watch_pr(target: str, cfg: dict, *, repo_dir: Path | None = None,
     gh = GitHub(cfg["github"]["command"], repo=repo, cwd=repo_dir)
     pr = gh.pr_view(repo, num)
     pr_url = pr.get("url") or f"https://github.com/{repo}/pull/{num}"
-    if pr.get("state") in ("MERGED", "CLOSED"):
+    if skip_closed and pr.get("state") in ("MERGED", "CLOSED"):
         log(f"PR {pr_url} is already {pr.get('state')} -- nothing to do.", level="warning")
-        return {"run_id": "", "status": "completed", "ctl": {**control.start(), "stage": "done", "verified": True},
-                "pr": {"url": pr_url, "number": num}}
+        early = {"run_id": "", "status": "completed", "ctl": {**control.start(), "stage": "done", "verified": True},
+                 "pr": {"url": pr_url, "number": num}}
+        return gh, pr, {}, Path(), Task(title="", goal="", source=""), "", early
 
     title = pr.get("title") or f"PR #{num}"
     goal = f"# {title}\n\nPull Request: {repo}#{num} ({pr_url})\n\n{fence_untrusted(pr.get('body') or '', f'github-pr:{repo}#{num}')}"
     task = Task(title=title, goal=goal, source=f"{repo}#{num}", repo=repo, issue_url=pr_url)
-    run_id = _alloc_run_id(cfg, f"watch-{num}-{title}")
+    run_id = _alloc_run_id(cfg, f"{prefix}-{num}-{title}")
     rdir = repo_dir.resolve() if repo_dir else acquire_repo(repo, cfg, run_id=run_id)
     git = Git(rdir, cfg["publish"]["exclude_from_commit"])
 
@@ -1025,18 +1249,37 @@ def watch_pr(target: str, cfg: dict, *, repo_dir: Path | None = None,
     try:
         git._run("checkout", "-B", head_ref, "FETCH_HEAD")
     except RuntimeError:
-        git._run("checkout", "-B", f"watch/{run_id}", "FETCH_HEAD")
+        git._run("checkout", "-B", f"{prefix}/{run_id}", "FETCH_HEAD")
     git._run("fetch", base_remote, base_ref, check=False)
     base_sha = git._run("merge-base", f"{base_remote}/{base_ref}", "HEAD", check=False) or git._run("merge-base", base_ref, "HEAD", check=False) or git.head()
-    if prompt:
-        write_text(rdir / ".factory/feedback.md", prompt.strip() + "\n")
-    ctl = {**control.start(), "rev": 1} if prompt else {**control.start(), "stage": "watch", "verified": True}
     state = {
         "run_id": run_id, "created_at": now_iso(), "status": "running",
         "repo_dir": str(rdir), "repo": repo, "base": base_ref, "base_sha": base_sha,
         "published_sha": git.head(), "branch": head_ref, "push_remote": push_remote,
         "task": {"title": task.title, "goal": task.goal, "source": task.source,
                  "repo": task.repo, "issue_number": task.issue_number, "issue_url": task.issue_url},
-        "ctl": ctl, "pr": {"url": pr_url, "number": num}, "seen_comments": [], "history": [],
+        "ctl": control.start(), "pr": {"url": pr_url, "number": num}, "seen_comments": [], "history": [],
     }
+    return gh, pr, state, rdir, task, run_id, None
+
+
+def watch_pr(target: str, cfg: dict, *, repo_dir: Path | None = None,
+             prompt: str | None = None, no_push: bool = False, no_watch: bool = False) -> dict:
+    """Attach the factory to an existing GitHub pull request to watch or revise it."""
+    _, _, state, rdir, task, run_id, early = _adopt_pr(target, cfg, prefix="watch", repo_dir=repo_dir, skip_closed=True)
+    if early is not None:
+        return early
+    if prompt:
+        write_text(rdir / ".factory/feedback.md", prompt.strip() + "\n")
+    state["ctl"] = {**control.start(), "rev": 1} if prompt else {**control.start(), "stage": "watch", "verified": True}
     return Factory(cfg, rdir, task, run_id=run_id, state=state, no_push=no_push, no_watch=no_watch).run()
+
+
+def review_pr(target: str, cfg: dict, *, repo_dir: Path | None = None,
+              prompt: str | None = None, no_post: bool = False) -> dict:
+    """Review and locally validate an existing GitHub PR without pushing code changes; post bugs & comments."""
+    gh, pr, state, rdir, task, run_id, _ = _adopt_pr(target, cfg, prefix="review", repo_dir=repo_dir, skip_closed=False)
+    state["ctl"] = {**control.start(), "stage": "verify"}
+    return Factory(cfg, rdir, task, run_id=run_id, state=state, no_push=True, no_watch=True).review_only(
+        gh=gh, pr_info=pr, prompt=prompt, no_post=no_post,
+    )

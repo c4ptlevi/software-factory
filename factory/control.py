@@ -4,6 +4,7 @@ Stages: design -> acceptance -> code -> verify -> compact-pr -> publish -> watch
 `verify` converges deterministic validation and adversarial stress-testing / multi-aspect code review:
 - verify.fail retries code while iter + 1 < tries.code
 - verify.critical loops back to code with feedback while review_loops < max_review_loops
+- verify.minor loops back to code once (review_loops == 0 and 0 < max_review_loops), then proceeds to compact-pr
 - verify.ok enters compact-pr (rollback-safe diff-compacting pass that never loses verified=True)
 - timeout leaves the loop immediately
 Effects: none | replan | rollback | abandon_revision | fail_run.
@@ -54,6 +55,11 @@ def step(lim: dict, s: dict, o: str) -> tuple[dict, str]:
         if o == "ok":
             return {**s, "stage": NEXT[stage], "iter": 0,
                     "verified": True if stage == "verify" else s["verified"]}, "none"
+        if stage == "verify" and o == "minor":
+            if s["review_loops"] == 0 and 0 < lim["max_review_loops"]:
+                return {**s, "stage": "code", "iter": 0,
+                        "review_loops": s["review_loops"] + 1, "verified": False}, "none"
+            return {**s, "stage": "compact-pr", "iter": 0, "verified": True}, "none"
         if stage == "verify" and o == "critical":
             if s["review_loops"] < lim["max_review_loops"]:
                 return {**s, "stage": "code", "iter": 0,

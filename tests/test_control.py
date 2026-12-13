@@ -49,6 +49,13 @@ class ControlMirrorTest(unittest.TestCase):
         s = {"stage": "verify", "iter": 0, "review_loops": 0, "replans": 0, "rev": 0, "verified": False}
         s1, e1 = control.step(lim, s, "critical")
         self.assertEqual((s1["stage"], s1["review_loops"], e1), ("code", 1, "none"))
+        # verify.minor loops once when review_loops == 0, then proceeds to compact-pr on next pass
+        m1, me1 = control.step(lim, s, "minor")
+        self.assertEqual((m1["stage"], m1["review_loops"], m1["verified"], me1), ("code", 1, False, "none"))
+        m2, me2 = control.step(lim, {**s, "review_loops": 1}, "minor")
+        self.assertEqual((m2["stage"], m2["review_loops"], m2["verified"], me2), ("compact-pr", 1, True, "none"))
+        m0, me0 = control.step({**lim, "max_review_loops": 0}, s, "minor")
+        self.assertEqual((m0["stage"], m0["verified"], me0), ("compact-pr", True, "none"))
         s_max = {**s, "review_loops": 2}
         s2, e2 = control.step(lim, s_max, "critical")
         self.assertEqual((s2["stage"], s2["replans"], e2), ("design", 1, "replan"))

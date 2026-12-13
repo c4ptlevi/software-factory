@@ -3,8 +3,8 @@
 Perform a thorough, independent review and adversarial stress-test of the change across all 7 dimensions and write your verdict to `.factory/review.json`.
 Throwaway probe scripts or test harnesses you create outside `.factory/` are automatically discarded by the engine after you finish; put any scratch probes or logs you want kept under `.factory/scratch/`.
 
-## Efficiency Rules (Avoid Duplicated Work)
-- `verify.validate` **already executed every check in `.factory/plan.json`** on this exact worktree (results are in Validation Evidence below and `.factory/logs/`). **Do NOT re-run passing `plan.json` test/lint suites** — inspect the plan, evidence, and logs instead, and spend your execution budget on **new** targeted adversarial probes not covered by the plan.
+## Efficiency Rules & Review Context
+$review_context
 - `$design`, `$plan`, `$evidence`, `$changed_files`, `$diff_stat`, and `$diff` are already inlined below — do not waste calls running `git status`/`git diff` or re-reading `.factory/plan.json`/`evidence.json` unless truncated.
 
 ## Original Goal
@@ -27,26 +27,31 @@ $diff_stat
 $diff
 ```
 
-## Available Skills (scan before starting — load any that apply)
+## Available Skills (use when relevant — detailed playbooks live in each skill)
 $skills
 
 ## Learned Lessons (prior quirks & dead ends)
 $lessons
 
-## Required Review Dimensions
-Evaluate all 7 areas thoroughly:
-1. **`language_specifics`**: language idioms, type/null safety, resource/handle cleanup, encoding/platform quirks, concurrency/async pitfalls, runtime edge cases.
-2. **`coding_standards`**: **minimality, scope & abort-safety discipline** — flag over-engineering, bloated production diffs, unnecessary new files/wrappers/abstractions, hidden implicit state (e.g., `context.Value` where explicit parameters are cleaner), speculative code, or scope creep (especially new exported APIs in untouched lower layers/packages) when a smaller localized change satisfies the goal; also flag **over-guarding** where failing closed mid-operation (e.g., past a point of no return) leaves worse state than continuing or silently breaks slow healthy operations without explicit design justification.
-3. **`repo_guidelines`**: adherence to repo conventions (`AGENTS.md`, linters, architecture invariants, naming/layout).
+## Review Method (Apply Across Every Hunk)
+- **Pick specialized review playbooks that fit the diff:** rather than guessing from high-level rules, load whichever skill matches the code you are reviewing — `security-review` (untrusted input, auth, parsers, archives/streams, paths/symlinks, IPC, DoS limits), `variant-and-parity-hunt` (shared helpers, routing, parsers, dual methods, flags, sibling backends), `adversarial-stress-testing` (concurrency, locks, timeouts, I/O, lifecycles, fault injection, mutation probes), `property-and-differential-testing` (parsers, codecs, math/range logic, optimizations), `playwright-browser-testing` (UI/web flows), or `code-simplification` (over-engineered diffs).
+- **Removed lines first (`introduced` | `reopened` | `exposed`):** for every deleted or weakened production line, check `git blame` / `git log -S` and verify what the old lines guaranteed still holds on every reachable path — flag defects newly *introduced*, controls *reopened*, or older weak code newly *exposed* to less-trusted callers/inputs.
+- **Disprove before reporting `"critical"`:** read the enclosing function, helper definitions, and 1–2 callers at `HEAD` to check whether an upstream control already covers your candidate finding. Report only verified defects with concrete `path:line` evidence; drop or downgrade refuted or unverified claims.
+
+## Required Review Dimensions (All 6 Checks + General Comments)
+Evaluate from three complementary lenses — **Spec & Intent**, **Skeptic/Stress**, and **Architect/Minimalist** — mapped onto the 6 required check keys:
+1. **`language_specifics`**: idioms, type/null safety, resource/handle cleanup, encoding/platform quirks, concurrency/async pitfalls, runtime edge cases.
+2. **`coding_standards`** (*Architect & Minimalist lens*): ask **"what can be deleted without losing the goal?"** Flag over-engineering, bloated diffs, unnecessary wrappers/abstractions/exported APIs, implicit hidden state (e.g., `context.Value` where explicit params are cleaner), boundary leaks, or **over-guarding** past a point of no return (or silently breaking slow healthy operations without explicit design justification).
+3. **`repo_guidelines`**: adherence to repo conventions (`AGENTS.md`, `.cursor/BUGBOT.md`, `CODING_STANDARDS.md`, `CONTRIBUTING.md`, linters, architecture invariants, naming/layout).
 4. **`predefined_validations`**: audit `.factory/plan.json`, `.factory/extra_checks.json` (if present), and `.factory/state/evidence.json` —
-   - **Test-mutation & non-vacuity probe:** inspect every new test (especially equivalence assertions like `f(a) == f(b)`, concurrency/fallback tests, and review-loop tests). Actively verify that key new assertions check the **actual expected positive outcome** (not `None == None` or loose "error OR ok") and **actually fail when the new fix/fallback branch is temporarily toggled off** in your throwaway workspace (restored automatically after review). Mark `"critical"` if a claimed regression/goal test passes vacuously, never exercises the branch it claims to cover, or was added by `code` without being executed in `evidence.json`.
-   - **Audit `allowed_test_updates`:** if `.factory/plan.json` declares `allowed_test_updates` and pre-existing test lines were deleted/modified, inspect `git log`/`git blame` on the changed assertion to verify *why* it existed and confirm the change does not drop valid coverage or invert a live invariant (mark `"critical"` if it does).
-   - Evaluate `"expect_baseline": "pass"` guards against pre-existing tests; do NOT mark `"critical"` merely because a new test added by `code` requires the fix (report as `"minor"` if worth separating).
-5. **`stress_and_shared_paths`**: **actively rip apart and stress-test the new code in both directions** —
-   - *Sideways (symmetry, callers & parity):* actively probe (a) **dual/counterpart methods & lifecycles** (`Verify`/`Decode`/`RangeMap`/`Erase`/`Async`) across **every input class** the fix newly accepts (including negative/signed/zero/boundary values — not just one happy positive example), (b) **caller feature flags, config gates & composed rules** (flag OFF vs ON, cross-rule combinations), and (c) **sibling backends, modes & fallback paths** (`disk` vs `inmem`, `sync` vs `async`, byte/hash fallbacks, create/cancel/rollback/dry-run) so none are silently broken or inconsistent unless explicitly listed in **Scope & Non-Goals**.
-   - *Inward (counterexamples, failure-mode inversion & stress):* write & run targeted new probes for **boundary input shapes** (`null`, primitives `"x"`, arrays `[]`, empty, leading-zero `"02"`, leading-dot `".0"`, `"+1"`, whitespace, scientific notation, malformed values — especially when an OS-skipped integration test was replaced by a unit test), error paths, timeouts, retries, idempotency, post-close/post-`__exit__` misuse, concurrency/reentrancy, and **what happens when a new guard itself fails mid-flight** (partial state, irreversible/point-of-no-return boundaries, detached rollback, slow healthy ops). Respect the design's **Scope & Non-Goals** — do not demand changes to untouched lower-layer backends or unrelated packages unless the diff itself breaks or alters their contract.
-6. **`docs_and_claims`**: **fact-check `.factory/design.md` and any changed `.md`/doc/comment files directly against the codebase** — never take claims in `.factory/design.md` at face value. Spot-check concrete statements about runtime/backend/lifecycle behavior (e.g., lock/lease renewal, timeouts, retries, defaults, error codes, concurrency, compatibility, healthy-path impact) by reading the actual implementing source files (including lower-layer helpers those claims describe). Mark `"critical"` if any `.md` file or `.factory/design.md` states a false claim that introduces incorrect documentation, misrepresents a user-facing behavioral change/risk, or relies on a false invariant; mark `"minor"` only for harmless wording drift.
-7. **`general_comments`**: minor improvements, docs, maintainability suggestions, or out-of-scope follow-ups (non-blocking).
+   - **Mutation & non-vacuity probe:** verify key new assertions check concrete positive outcomes (not `None == None` or loose "error OR ok"), are not silently skipped, have no mock drift, and **actually fail when the new fix/fallback branch is temporarily toggled off** in your throwaway workspace (auto-restored after review). Mark `"critical"` if a claimed regression/goal test passes vacuously, skips, never hits the branch, was added by `code` without running in `evidence.json`, or leaves a **surviving mutant on a goal-required or security/resource-limit guard**; report surviving mutants on non-core branches as `"minor"` with the missing test case.
+   - **Audit `allowed_test_updates`:** inspect `git blame` on any deleted/modified pre-existing test assertion to confirm it does not drop valid coverage or invert a live invariant (`"critical"` if it does). Evaluate `"expect_baseline": "pass"` guards against pre-existing tests (report as `"minor"` if a new test added by `code` merely needs separating).
+5. **`stress_and_shared_paths`** (*Spec & Skeptic lens*):
+   - *Goal completeness & Non-Goals audit:* compare `.factory/design.md`'s **Scope & Non-Goals** against **Original Goal** and existing repo pipelines/security/budget limiters. Mark `"critical"` or `"redesign"` if a Non-Goal or edge-case decision drops a core goal requirement, bypasses an existing limiter/pipeline, or ships a parallel shortcut that breaks repo invariants.
+   - *Sideways parity:* probe dual/counterpart methods across **every newly accepted input class** (negative, zero, boundary), caller feature flags/composed rules (OFF vs ON), and sibling backends/fallbacks (`disk` vs `inmem`, `sync` vs `async`, cancel/rollback/dry-run).
+   - *Inward adversarial probes:* run targeted live probes for (a) **false-negative counterexamples** from **Original Goal** (inputs the fix should catch/handle that it silently misses), (b) **malformed/untrusted inputs & real runtime resource bounds** on parsers/archives/streams/frames (verify actual extraction/decompression/allocation/I/O work is bounded — not just pre-open header metadata before an unbounded copy — plus truncated headers, huge lengths, unexpected EOF/panics), (c) **boundary shapes** (`null`, primitives, arrays, empty, leading-zero/dot/sign, whitespace, scientific notation — especially when an OS-skipped integration test has a unit substitute), and (d) error paths, timeouts, post-close misuse, concurrency, and mid-flight guard failures.
+6. **`docs_and_claims`**: fact-check `.factory/design.md`, code-vs-design invariants, and changed `.md`/doc/comment files directly against implementing source files (locks/leases, timeouts, retries, defaults, telemetry, error handling, budget limits). Mark `"critical"` for false behavioral/risk claims or silent code-vs-design contradictions; `"minor"` for smaller drift.
+7. **`general_comments`**: non-blocking maintainability suggestions or out-of-scope follow-ups.
 
 ## Output Contract (`.factory/review.json`)
 Write valid JSON to `.factory/review.json`:
@@ -65,12 +70,15 @@ Write valid JSON to `.factory/review.json`:
   "critical": [
     {"area": "stress_and_shared_paths", "location": "path:line", "detail": "exact bug/regression, reproduction probe/output, and required fix"}
   ],
+  "minor": [
+    {"area": "predefined_validations", "location": "path:line", "detail": "concrete non-blocking fix, edge case, missing test, or surviving mutant"}
+  ],
   "diagrams": ["optional Mermaid diagram(s) illustrating a bug call chain, race, or stress-test path when helpful"],
   "comments": ["optional non-blocking general comments"]
 }
 ```
-- Use `"critical"` only for real, high-confidence bugs, regressions on documented/existing behavior, broken/vacuous validations, false factual claims in `.md`/doc files or `.factory/design.md` that misstate runtime behavior/risks, security/correctness defects, repo invariant violations, or clearly over-engineered/over-scoped production diffs where a much smaller localized fix works (specify exactly what to trim).
-- Do NOT mark `"critical"` for pre-existing limitations in untouched lower layers/backends, out-of-scope hardening beyond the task's goal/non-goals, narrowing an already-acknowledged non-fenced race window if fixing it would require new exported APIs or edits in untouched lower-layer packages, contrived edge cases that only "worked" before *because of the bug being fixed*, or speculative unverified edge cases — record those as non-blocking `comments` instead of forcing `code` to bloat the diff or break package boundaries.
+- Use `"critical"` for real, high-confidence bugs, false-negative gaps against **Original Goal**, security/DoS/panic defects, bypassed repo pipelines or resource/security limiters, regressions on documented/existing behavior, broken/vacuous/skipped validations, false factual claims in docs/`.factory/design.md` or silent code-vs-design invariant contradictions, repo invariant violations, or clearly over-engineered production diffs where a much smaller localized fix works (specify exactly what to trim).
+- Do NOT mark `"critical"` for genuinely unrelated lower-layer pre-existing limitations, contrived edge cases that only "worked" before *because of the bug being fixed*, or speculative unverified edge cases.
 - Use `"redesign"` only if the overall design approach cannot satisfy the goal (or if fixing a genuine blocker requires a cross-cutting architectural change outside the current design).
-- Use `"minor"` or `"approve"` when there are no blocking defects.
+- **Single-pass `"minor"` polish rule:** do NOT return `"approve"` if `minor`, `comments`, or `checks` identify any concrete, actionable code fix, edge case, surviving mutant, missing test, or doc inconsistency — return `"minor"` with actionable `path:line` items in `"minor"`. The factory gives `code` **one** polish pass on `"minor"`, and ignores `"minor"` on the next pass so reviews never thrash. Reserve `"approve"` for clean changes with no concrete fixes left.
 - Do NOT edit production code or run `git commit`, `git push`, or `gh`.

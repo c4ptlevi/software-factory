@@ -27,7 +27,7 @@ flowchart LR
 | **watch** | `factory-responder` | Polls the PR for human review comments and failed CI checks: replies to questions, requeues stale/flaky CI runs, and triggers a revision round when reviews or real CI failures require code changes. |
 | **learn** | `factory-librarian` | Best-effort post-run hook that distills non-obvious quirks/dead ends into class-separated bounded files (`<memory.dir>/global/<class>.md` and `repos/<repo>/<class>.md` for `setup`, `domain`, `code`, `workflow`), stage-filtered and injected into future briefs as `$lessons`. |
 
-> **Lean is optional for target repos.** Target designs and acceptance plans never require Lean specs or Lean proofs, and PR bodies never attach Lean proofs. Agents can load `.github/skills/lean-design-spec` whenever formal modeling helps, and users can opt into the `lean_check` guardrail via `--enable-lean` or `factory.json`.
+> **Lean is optional for target repos.** Target designs and acceptance plans never require Lean specs or Lean proofs, and PR bodies never attach Lean proofs. Agents can load `.github/skills/lean-proving` in any phase whenever formal proving helps, and users can opt into the `lean_check` guardrail via `--enable-lean` or `factory.json`.
 
 ## Install
 
@@ -74,6 +74,9 @@ python sf.py resume <run_id>
 # Watch or revise an existing GitHub PR
 python sf.py watch https://github.com/owner/project/pull/123 [-m "Review and fix ..."] [--no-watch]
 
+# Review & locally validate an existing GitHub PR (no code changes pushed; posts bugs & comments)
+python sf.py review https://github.com/owner/project/pull/123 [-m "Focus on ..."] [--no-post]
+
 # Inspect runs, aggregate SQLite metrics, guardrails, skills, and resolved config
 python sf.py status [run_id]
 python sf.py stats [--limit 10] [--json] [--backfill]
@@ -86,9 +89,10 @@ python sf.py config [--repo D:\src\my-repo]
 
 | Command | Description |
 |---|---|
-| `run <target> [--repo DIR] [--model M] [--session-timeout MIN] [--max-review-loops N] [--skip STAGE] [--enable-lean] [--no-push] [--no-watch]` | Start a run from a GitHub issue URL/`owner/repo#N`, task file, or inline prompt. |
+| `run <target> [--repo DIR] [--model M] [--session-timeout MIN] [--max-review-loops N] [--skip STAGE] [--enable-lean] [--playwright] [--no-push] [--no-watch]` | Start a run from a GitHub issue URL/`owner/repo#N`, task file, or inline prompt (`--playwright` attaches headless Playwright MCP for agent-driven UI/browser testing). |
 | `resume <run_id> [run flags...]` | Resume a saved or interrupted (`Ctrl+C`) run from `<home>/runs/<run_id>/state.json`. |
 | `watch <pr_target> [-m PROMPT] [--repo DIR] [run flags...]` | Watch or revise an existing GitHub PR (`https://github.com/owner/repo/pull/N` or `owner/repo#N`). |
+| `review <pr_target> [-m PROMPT] [--repo DIR] [--model M] [--playwright] [--no-post] [--json]` | Review and locally validate an existing PR (posts bugs & inline comments, leaves/pushes no code changes). |
 | `status [run_id]` | List recent runs or print full JSON state for one run. |
 | `stats [--limit N] [--json] [--backfill]` | Aggregate run, session, model, stage, skill, and MCP metrics from `<home>/metrics.db`. |
 | `check [--repo DIR] [--base REF] [--stage S] [guardrails...]` | Run guardrails directly against a repo (defaults to `verify.validate` guardrails). |
@@ -96,6 +100,7 @@ python sf.py config [--repo D:\src\my-repo]
 | `doctor` | Verify `python`, `git`, `gh`, `copilot`, and optional `lean`. |
 | `config [--repo DIR]` | Print the merged configuration. |
 | `prune [--all] [--dry-run]` | Remove finished per-run git worktrees under `<home>/worktrees` and prune git worktree metadata. |
+| `eval add\|run\|analyze\|report\|diagnose\|compare\|cleanup` | Automated benchmark eval runner (`--jobs 1\|2`), safe repo cleanup (preserving build caches), deterministic limits/gap tracking, and no-scoring Factory-vs-Reference PR diff diagnosis. |
 
 ### Terminal UI & logs
 
@@ -112,6 +117,7 @@ python sf.py config [--repo D:\src\my-repo]
 | `run_ends_done`, `step_decreases`, `replan_decreases`, `onTimeout_decreases` | Every run strictly decreases a lexicographic measure and terminates at `done`. |
 | `inv_start`, `inv_step` | Attempt, review-loop, replan, and revision counters stay within configured `Limits`. |
 | `verify_critical_loops_to_code` | A critical `verify` verdict loops back to `code` while `review_loops < max_review_loops`. |
+| `verify_minor_loops_once` / `verify_minor_ignored_after_first_loop` | A non-blocking `minor` `verify` verdict loops back to `code` once (`review_loops == 0`), and any subsequent `minor` proceeds to `compact-pr` (`verified = true`). |
 | `verify_ok_enters_compact_pr` | Passing `verify` sets `verified = true` and enters `compact-pr`. |
 | `compact_pr_preserves_verified`, `compact_pr_never_loses_work` | `compact-pr` always preserves `verified = true` and rolls back to the verified snapshot on failure or timeout, publishing verified work. |
 | `publish_verified`, `unverified_publish_fails_run` | Unverified code is published only when the original round fails; revisions never overwrite a PR with unverified code. |
@@ -130,7 +136,7 @@ All guardrails are declarative and opt-in via `factory.json`:
 - **`protect_existing_tests`** — prevents deleting lines from pre-existing test files.
 - **`diff_budget`** — caps total files/lines and production files/lines.
 - **`commands`** — executes tiered checks (`fast` → `full` fail-fast) in parallel with git-tree result caching, per-check log files under `.factory/logs/`, and automatic retry for flaky guards.
-- **`review_verdict`** — parses `.factory/review.json`, enforces required review areas, and routes `ok`, `critical`, or `redesign`.
+- **`review_verdict`** — parses `.factory/review.json`, enforces required review areas, and routes `ok`, `minor` (single polish pass), `critical`, or `redesign`.
 - **`lean_check`** *(disabled by default)* — runs `lean` over `.factory/**/*.lean`.
 
 Security boundaries:
@@ -147,7 +153,7 @@ Precedence: `factory.json` (all defaults) ← `factory.local.json` ← `<repo>/.
 | `home`, `memory` | `home: ./home` (`FACTORY_HOME` overrides); class-wise bounded memory (`setup`, `domain`, `code`, `workflow`) in `global/<class>.md` + `repos/<repo>/<class>.md` (1500 chars/class) with per-stage `stage_classes` filtering |
 | `ui` | `heartbeat_min: 10`, `summary_max_lines: 14`, `design_summary_max_lines: 120` / `12000` chars, `review_summary_max_lines: 120` / `12000` chars |
 | `limits` | `tries`: design `3`, acceptance `3`, code `4`, compact-pr `1`; `max_review_loops: 2`, `max_replans: 2`, `max_rounds: 3`, `session_timeout_min: 90` |
-| `stages` | Per-stage `enabled`, `brief`, `agent`, `model`, `reasoning_effort`, `timeout_min`, `guardrails` (`compact-pr.min_prod_lines: 40`) |
+| `stages` | Per-stage `enabled`, `brief`, `agent`, `model`, `reasoning_effort`, `timeout_min`, `guardrails` (`compact-pr.min_prod_lines: 40`). Tip: override `stages.verify.steps[1].model` in `factory.local.json` to a different model family than `copilot.model` for cross-model review. |
 | `guardrails` | Settings for `files_exist`, `plan_valid`, `freeze`, `baseline`, `commands`, `protect_existing_tests`, `diff_budget`, `review_verdict`, `lean_check` |
 | `copilot` | `model: "gpt-6.2-sol"`, `deny_tools`, `extra_args`, `phase_timeout_min: 30`, `infra_retries: 3`, `echo: true` |
 | `publish`, `workspace`, `watch` | `branch_prefix: "factory/"`, `exclude_from_commit`, `fork_on_readonly: true`, `interval_sec: 120`, `timeout_hours: 24` |

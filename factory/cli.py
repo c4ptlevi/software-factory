@@ -7,12 +7,12 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import metrics, ui
+from . import evals, metrics, ui
 from .config import FACTORY_ROOT, factory_home, load_config, seed_skills_dir
 from .copilot import resolve_copilot
 from .design_html import render_design_html
 from .guardrails import GuardrailContext, run_guardrails
-from .orchestrator import resume_run, start_run, watch_pr
+from .orchestrator import resume_run, review_pr, start_run, watch_pr
 from .skills import discover_skills, validate_all
 from .util import read_json, read_text, run_cmd
 from .vcs import Git
@@ -33,6 +33,8 @@ def _build_overrides(args: argparse.Namespace) -> dict:
         ov.setdefault("guardrails", {}).setdefault("lean_check", {})["enabled"] = True
     if getattr(args, "anti_cheat", False):
         ov.setdefault("copilot", {})["anti_cheat"] = True
+    if getattr(args, "playwright", False):
+        ov.setdefault("copilot", {})["playwright"] = True
     return ov
 
 
@@ -70,6 +72,25 @@ def cmd_watch(args: argparse.Namespace) -> int:
                  prompt=args.prompt, no_push=args.no_push, no_watch=args.no_watch),
         as_json=args.json,
     )
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    cfg = load_config(overrides=_build_overrides(args))
+    state = review_pr(args.target, cfg, repo_dir=Path(args.repo).resolve() if args.repo else None,
+                      prompt=args.prompt, no_post=args.no_post)
+    if state.get("status") == "stopped":
+        return 130
+    if args.json:
+        rev = state.get("review") or {}
+        out = {
+            "run_id": state["run_id"], "status": state["status"],
+            "verdict": rev.get("verdict"), "posted": bool(state.get("posted")),
+            "critical_count": len(rev.get("critical") or rev.get("issues") or []),
+            "comment_count": len(list(rev.get("minor") or []) + list(rev.get("comments") or [])),
+            "pr": state.get("pr"), "review": rev,
+        }
+        print(json.dumps(out, indent=2))
+    return 0 if state.get("status") == "completed" else 1
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -248,6 +269,146 @@ def cmd_prune(args: argparse.Namespace) -> int:
     return 0
 
 
+def _filter_eval_cases(cases: list[dict], raw: str | None) -> list[dict]:
+    if not raw:
+        return cases
+    wanted = {s.strip() for s in raw.split(",") if s.strip()}
+    return [c for c in cases if c.get("slug") in wanted]
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    cfg = load_config(overrides=_build_overrides(args))
+    root = evals.eval_root(cfg, getattr(args, "dir", None))
+    suite_p = Path(args.suite).resolve() if getattr(args, "suite", None) else None
+
+    if args.eval_cmd == "add":
+        entry = evals.add_pr_case(args.pr_target, cfg, root=root, suite_path=suite_p, issue_num=args.issue, slug=args.slug)
+        print(json.dumps(entry, indent=2))
+        return 0
+
+    if args.eval_cmd == "cleanup":
+        cases = _filter_eval_cases(evals.discover_cases(root, suite_p), args.cases)
+        keep_caches = not args.all
+        for c in cases:
+            rdir = Path(c["repo_dir"])
+            info = evals.cleanup_repo(rdir, keep_build_caches=keep_caches, prune_pdb=args.prune_pdb, dry_run=args.dry_run)
+            verb = "would clean" if args.dry_run else "cleaned"
+            pdb_s = f", pdbs={info['pdb_removed']} ({info['pdb_freed_mb']}MB)" if info["pdb_removed"] else ""
+            print(f"  {verb} {c['slug']}: ok={info['ok']}, branches={info['branches_removed']}{pdb_s}")
+        if args.prune_worktrees:
+            cmd_prune(argparse.Namespace(all=args.all, dry_run=args.dry_run))
+        return 0
+
+    if args.eval_cmd == "run":
+        cases = _filter_eval_cases(evals.discover_cases(root, suite_p), args.cases)
+        if not cases:
+            print(f"No eval cases found under {root}", file=sys.stderr)
+            return 1
+        batch_id = args.batch or f"eval-{evals.now_iso()[:19].replace(':', '').replace('-', '')}"
+        anti_cheat = False if args.no_anti_cheat else None
+        outcomes = evals.run_eval_batch(
+            cfg, cases, root=root, batch_id=batch_id, concurrency=args.jobs,
+            model=args.model, anti_cheat=anti_cheat, cleanup_after=args.cleanup_after,
+        )
+        recs = [o.record for o in outcomes if o.record]
+        if getattr(args, "diagnose", False) and recs:
+            cmap = {c["slug"]: c for c in cases}
+            for r in recs:
+                c = cmap.get(r["slug"], {})
+                dp, _ = evals.diagnose_run(
+                    cfg, r, root=root,
+                    ref_json_path=Path(c["ref_json"]) if c.get("ref_json") else None,
+                    ref_diff_path=Path(c["ref_diff"]) if c.get("ref_diff") else None,
+                    repo_dir=Path(c["repo_dir"]) if c.get("repo_dir") else None,
+                    model=args.model,
+                )
+                print(f"  [eval] diagnosis -> {dp}", flush=True)
+        if args.json:
+            print(json.dumps({"batch_id": batch_id, "records": recs,
+                              "errors": [{"slug": o.slug, "error": o.error} for o in outcomes if o.error]}, indent=2))
+        elif recs:
+            ui.stage_summary(f"Eval Batch {batch_id}", evals.format_report(recs, cfg).splitlines(), max_lines=160, max_chars=20000)
+        return 0 if (recs and all(r["verified"] for r in recs) and not any(o.error for o in outcomes)) else 1
+
+    if args.eval_cmd in ("score", "analyze"):
+        batch_id = args.batch or "manual"
+        recs: list[dict] = []
+        if args.run_id:
+            ref_p = Path(args.ref).resolve() if args.ref else None
+            diff_p = ref_p.with_suffix(".diff") if (ref_p and ref_p.with_suffix(".diff").is_file()) else None
+            recs.append(evals.score_run(
+                cfg, run_id=args.run_id, slug=args.slug or "", batch_id=batch_id,
+                ref_json_path=ref_p, ref_diff_path=diff_p,
+                repo_dir=Path(args.repo).resolve() if args.repo else None,
+            ))
+        else:
+            cases = _filter_eval_cases(evals.discover_cases(root, suite_p), args.cases)
+            rmap_raw = read_json(Path(args.runs_map).resolve()) if args.runs_map else {}
+            rmap = rmap_raw.get("run_ids", rmap_raw) if isinstance(rmap_raw, dict) else {}
+            for c in cases:
+                rid = rmap.get(c["slug"]) or evals._latest_run_for_repo(cfg, Path(c["repo_dir"]), 0.0)
+                if not rid:
+                    continue
+                recs.append(evals.score_run(
+                    cfg, run_id=rid, slug=c["slug"], batch_id=batch_id,
+                    ref_json_path=Path(c["ref_json"]) if c.get("ref_json") else None,
+                    ref_diff_path=Path(c["ref_diff"]) if c.get("ref_diff") else None,
+                    repo_dir=Path(c["repo_dir"]) if c.get("repo_dir") else None,
+                    cross_test_cmd=c.get("cross_test_cmd") if args.run_cross_tests else None,
+                ))
+        if args.json:
+            print(json.dumps(recs, indent=2))
+        else:
+            txt = evals.format_report(recs, cfg, markdown=args.markdown)
+            print(txt) if args.markdown else ui.stage_summary(f"Eval Score ({batch_id})", txt.splitlines(), max_lines=120, max_chars=16000)
+        return 0 if recs else 1
+
+    if args.eval_cmd == "report":
+        recs = evals.query_evals(cfg, batch_id=args.batch, limit=args.limit)
+        if args.json:
+            print(json.dumps(recs, indent=2))
+        else:
+            txt = evals.format_report(recs, cfg, markdown=args.markdown)
+            print(txt) if args.markdown else ui.stage_summary(f"Eval Report ({args.batch or 'recent'})", txt.splitlines(), max_lines=160, max_chars=20000)
+        return 0
+
+    if args.eval_cmd == "diagnose":
+        cases = evals.discover_cases(root, suite_p)
+        cmap = {c["slug"]: c for c in cases}
+        recs = evals.query_evals(cfg, batch_id=args.batch, limit=args.limit)
+        if args.cases:
+            wanted = {s.strip() for s in args.cases.split(",") if s.strip()}
+            recs = [r for r in recs if r.get("slug") in wanted]
+        if not recs:
+            print("No matching eval runs found to diagnose.", file=sys.stderr)
+            return 1
+        for r in recs:
+            c = cmap.get(r["slug"], {})
+            dp, body = evals.diagnose_run(
+                cfg, r, root=root,
+                ref_json_path=Path(c["ref_json"]) if c.get("ref_json") else None,
+                ref_diff_path=Path(c["ref_diff"]) if c.get("ref_diff") else None,
+                repo_dir=Path(c["repo_dir"]) if c.get("repo_dir") else None,
+                model=args.model,
+            )
+            ui.stage_summary(f"Gap Diagnosis: {r['slug']} ({dp})", body.splitlines(), max_lines=120, max_chars=16000)
+        return 0
+
+    if args.eval_cmd == "compare":
+        cmp_d = evals.compare_batches(cfg, args.batch_a, args.batch_b)
+        if args.json:
+            print(json.dumps(cmp_d, indent=2))
+        else:
+            lines = [
+                f"- {r['slug']:18s} verified: {r['a_verified']} -> {r['b_verified']} | "
+                f"dRecall={r['delta_recall']} | dRatio={r['delta_ratio']} | dAIC={r['delta_aic']} | dSec={r['delta_sec']}"
+                for r in cmp_d["cases"]
+            ] or ["(no overlapping cases)"]
+            ui.stage_summary(f"Eval Compare: {args.batch_a} vs {args.batch_b}", lines, max_lines=80, max_chars=12000)
+        return 0
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="sf", description="Declarative spec-driven software factory")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -259,6 +420,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--skip", action="append", default=[], help="Disable a stage (repeatable)")
         sp.add_argument("--enable-lean", action="store_true", help="Opt into lean_check guardrail")
         sp.add_argument("--anti-cheat", action="store_true", help="Block web/PR/remote lookups (for benchmark testing)")
+        sp.add_argument("--playwright", action="store_true", help="Attach headless Playwright MCP server for agent-driven UI/browser testing")
         sp.add_argument("--no-push", action="store_true", help="Do not push or open PR")
         sp.add_argument("--no-watch", action="store_true", help="Do not watch PR for follow-up feedback")
         sp.add_argument("--json", action="store_true", help="Also print machine-readable JSON summary at the end")
@@ -280,6 +442,18 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--repo", help="Local git repository path")
     add_run_flags(w)
     w.set_defaults(func=cmd_watch)
+
+    rv = sub.add_parser("review", help="Review and locally validate an existing GitHub PR (posts findings, no code changes)")
+    rv.add_argument("target", help="GitHub PR URL or owner/repo#N")
+    rv.add_argument("-m", "--prompt", help="Optional extra review/validation focus instructions")
+    rv.add_argument("--repo", help="Local git repository path")
+    rv.add_argument("--model", help="Override Copilot model")
+    rv.add_argument("--session-timeout", type=float, help="Session wall-clock timebound (minutes)")
+    rv.add_argument("--anti-cheat", action="store_true", help="Block web/PR/remote lookups (for benchmark testing)")
+    rv.add_argument("--playwright", action="store_true", help="Attach headless Playwright MCP server for agent-driven UI/browser testing")
+    rv.add_argument("--no-post", action="store_true", help="Run review and local validation without posting to GitHub")
+    rv.add_argument("--json", action="store_true", help="Also print machine-readable JSON summary at the end")
+    rv.set_defaults(func=cmd_review)
 
     st = sub.add_parser("status", help="List runs or inspect one run")
     st.add_argument("run_id", nargs="?")
@@ -317,6 +491,77 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--all", action="store_true", help="Also remove worktrees for runs marked running")
     pr.add_argument("--dry-run", action="store_true", help="List worktrees that would be removed without deleting")
     pr.set_defaults(func=cmd_prune)
+
+    ev = sub.add_parser("eval", help="Run benchmark evals (1-2 at a time), clean repos, and track limits/metrics vs reference PRs")
+    ev_sub = ev.add_subparsers(dest="eval_cmd", required=True)
+
+    ev_add = ev_sub.add_parser("add", help="Import a GitHub PR as a reusable benchmark case (ref JSON+diff + base clone)")
+    ev_add.add_argument("pr_target", help="GitHub PR URL or owner/repo#N")
+    ev_add.add_argument("--dir", help="Eval root directory (defaults to eval.dir or <home>/evals)")
+    ev_add.add_argument("--suite", help="Suite manifest JSON path")
+    ev_add.add_argument("--issue", type=int, help="Linked GitHub issue number (auto-detected from PR body if omitted)")
+    ev_add.add_argument("--slug", help="Custom case slug")
+    ev_add.set_defaults(func=cmd_eval)
+
+    ev_run = ev_sub.add_parser("run", help="Run eval cases with bounded concurrency, cleanups, and deterministic scoring")
+    ev_run.add_argument("--dir", help="Eval root directory (supports suite.json or bench/+bench-ref/)")
+    ev_run.add_argument("--suite", help="Suite manifest JSON path")
+    ev_run.add_argument("--cases", help="Comma-separated case slugs to run")
+    ev_run.add_argument("--jobs", "-j", type=int, help="Concurrent eval runs (e.g. 1 or 2; default from factory.json)")
+    ev_run.add_argument("--model", help="Override Copilot model")
+    ev_run.add_argument("--batch", help="Batch ID for grouping runs in metrics.db")
+    ev_run.add_argument("--no-anti-cheat", action="store_true", help="Disable --anti-cheat on benchmark runs")
+    ev_run.add_argument("--cleanup-after", action="store_true", help="Remove finished run worktree after analysis")
+    ev_run.add_argument("--diagnose", action="store_true", help="Also generate no-scoring diff gap diagnosis per case")
+    ev_run.add_argument("--json", action="store_true", help="Print JSON summary")
+    ev_run.set_defaults(func=cmd_eval)
+
+    ev_score = ev_sub.add_parser("analyze", aliases=["score"], help="Deterministically compare finished run(s) against reference PRs and factory limits")
+    ev_score.add_argument("--dir", help="Eval root directory")
+    ev_score.add_argument("--suite", help="Suite manifest JSON path")
+    ev_score.add_argument("--cases", help="Comma-separated case slugs to score")
+    ev_score.add_argument("--runs-map", help="JSON mapping slug -> run_id (or {run_ids: {...}})")
+    ev_score.add_argument("--run-id", help="Score a single run ID")
+    ev_score.add_argument("--ref", help="Reference PR JSON path (with --run-id)")
+    ev_score.add_argument("--repo", help="Repository directory (with --run-id)")
+    ev_score.add_argument("--slug", help="Case slug (with --run-id)")
+    ev_score.add_argument("--batch", help="Batch ID to store under")
+    ev_score.add_argument("--run-cross-tests", action="store_true", help="Execute optional suite cross_test_cmd")
+    ev_score.add_argument("--markdown", action="store_true", help="Print Markdown table")
+    ev_score.add_argument("--json", action="store_true", help="Print JSON output")
+    ev_score.set_defaults(func=cmd_eval)
+
+    ev_rep = ev_sub.add_parser("report", help="Show stored eval gaps, missed files, and factory limits audit from metrics.db")
+    ev_rep.add_argument("--batch", help="Filter by batch ID")
+    ev_rep.add_argument("--limit", type=int, default=30, help="Max rows when --batch is omitted")
+    ev_rep.add_argument("--markdown", action="store_true", help="Print Markdown table")
+    ev_rep.add_argument("--json", action="store_true", help="Print JSON output")
+    ev_rep.set_defaults(func=cmd_eval)
+
+    ev_diag = ev_sub.add_parser("diagnose", help="Compare Factory diff vs Reference PR diff to explain misses/regressions (no scoring)")
+    ev_diag.add_argument("--dir", help="Eval root directory")
+    ev_diag.add_argument("--suite", help="Suite manifest JSON path")
+    ev_diag.add_argument("--batch", help="Filter by batch ID")
+    ev_diag.add_argument("--cases", help="Comma-separated case slugs to diagnose")
+    ev_diag.add_argument("--limit", type=int, default=5, help="Max runs when --batch is omitted")
+    ev_diag.add_argument("--model", help="Override Copilot model for diagnosis")
+    ev_diag.set_defaults(func=cmd_eval)
+
+    ev_cmp = ev_sub.add_parser("compare", help="Compare two eval batches side by side")
+    ev_cmp.add_argument("batch_a")
+    ev_cmp.add_argument("batch_b")
+    ev_cmp.add_argument("--json", action="store_true")
+    ev_cmp.set_defaults(func=cmd_eval)
+
+    ev_cln = ev_sub.add_parser("cleanup", help="Reset eval repos to base and prune stale branches/PDBs (preserves build caches)")
+    ev_cln.add_argument("--dir", help="Eval root directory")
+    ev_cln.add_argument("--suite", help="Suite manifest JSON path")
+    ev_cln.add_argument("--cases", help="Comma-separated case slugs to clean")
+    ev_cln.add_argument("--all", action="store_true", help="Also wipe ignored build caches (git clean -fdx)")
+    ev_cln.add_argument("--prune-pdb", action="store_true", help="Remove *.pdb files under target/ dirs")
+    ev_cln.add_argument("--prune-worktrees", action="store_true", help="Also prune finished factory worktrees")
+    ev_cln.add_argument("--dry-run", action="store_true", help="Preview cleanup actions without deleting")
+    ev_cln.set_defaults(func=cmd_eval)
 
     args = p.parse_args(argv)
     try:

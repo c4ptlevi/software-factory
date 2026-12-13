@@ -157,6 +157,14 @@ def check_compact_pr_plan(ctx: GuardrailContext, _arg: str = "") -> GuardrailRes
 
 
 _FAIL_RE = re.compile(r"(?i)(^--- FAIL:|^FAIL\b|\bFAILED\b|^ERROR\b|Error:|AssertionError|Traceback|panic:|Exception:|fatal error|^\s*E\s+)")
+_SKIP_RE = re.compile(r"(?m)(^--- SKIP:\s+\S+|^\s*test\s+\S+\s+\.\.\.\s+ignored\b|^(?:SKIPPED\s+\[|\S+::\S+\s+SKIPPED\b)|\.\.\.\s+skipped\s+['\"]|\bOK \(skipped=[1-9]\d*\))")
+_PASS_RE = re.compile(r"(?m)(^--- PASS:\s+\S+|\b[1-9]\d*\s+pass(?:ed|ing)\b|^Ran [1-9]\d* tests?\b|\bTests:\s+.*[1-9]\d*\s+passed\b)")
+_ZERO_SKIP_RE = re.compile(r"(?m)(testing: warning: no tests to run|\[no tests to run\]|^Ran 0 tests\b|\bno tests ran\b|\bcollected 0 items\b|\b0 passed;\s*0 failed\b|(?i:\b0 passing\b)|(?i:\b[1-9]\d*\s+skipped\b))")
+
+
+def _goal_skip_reason(text: str) -> str | None:
+    m = _SKIP_RE.search(text) or (None if _PASS_RE.search(text) else _ZERO_SKIP_RE.search(text))
+    return m.group(1).strip() if m else None
 
 
 def _worktree_fp(ctx: GuardrailContext) -> str:
@@ -165,6 +173,15 @@ def _worktree_fp(ctx: GuardrailContext) -> str:
         for r in sorted(ctx.git.changed_files(ctx.base_sha))
     ]
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def _check_sig(chk: dict) -> list:
+    return [
+        chk["cmd"], int(chk.get("expect_exit", 0)),
+        chk.get("stdout_regex") or "", chk.get("stderr_regex") or "",
+        bool(chk.get("allow_skip")),
+        bool(chk.get("goal") or chk.get("from_goal") or chk.get("kind") == "goal" or chk.get("extra")),
+    ]
 
 
 def _check_row(chk: dict, **extra) -> dict:
@@ -187,6 +204,13 @@ def _run_one(ctx: GuardrailContext, chk: dict, env: dict[str, str], g: dict) -> 
     ok = (not res.timed_out) and (res.code == int(chk.get("expect_exit", 0)))
     ok = ok and (not chk.get("stdout_regex") or bool(re.search(chk["stdout_regex"], res.out, re.M)))
     ok = ok and (not chk.get("stderr_regex") or bool(re.search(chk["stderr_regex"], res.err, re.M)))
+    skip_reason = (
+        _goal_skip_reason(res.out + "\n" + res.err)
+        if ok and ctx.stage != "acceptance" and g["fail_on_skipped_goal"] and not chk.get("allow_skip")
+        and (chk.get("goal") or chk.get("from_goal") or chk.get("kind") == "goal" or chk.get("extra"))
+        else None
+    )
+    ok = ok and not skip_reason
     dur, tier = round(res.duration, 2), str(chk.get("tier", "fast")).lower()
     extra: dict = {"passed": ok, "code": res.code, "timed_out": res.timed_out, "duration_sec": dur,
                    "stdout_tail": tail(res.out, int(g["output_tail_chars"])),
@@ -195,12 +219,13 @@ def _run_one(ctx: GuardrailContext, chk: dict, env: dict[str, str], g: dict) -> 
         ui.check_line(chk["id"], "pass", f"({ui.fmt_dur(dur)})", tier=tier)
     else:
         rel = f"{g['logs_dir'].rstrip('/')}/{re.sub(r'[^A-Za-z0-9_.-]+', '_', chk['id']).strip('_') or 'check'}.log"
-        write_text(ctx.repo_dir / rel, res.out + (f"\n--- STDERR ---\n{res.err}" if res.err else ""))
+        note = f"goal check silently skipped tests ({skip_reason})" if skip_reason else ""
+        write_text(ctx.repo_dir / rel, (f"{note}\n" if note else "") + res.out + (f"\n--- STDERR ---\n{res.err}" if res.err else ""))
         lines = [ln.rstrip() for ln in (res.out + "\n" + res.err).splitlines() if ln.strip()]
         n_ex = int(g["failure_excerpt_lines"])
-        excerpt = list(dict.fromkeys(ln for ln in lines if _FAIL_RE.search(ln)))[:n_ex] or lines[-min(n_ex, 10):]
+        excerpt = (([note] if note else []) + (list(dict.fromkeys(ln for ln in lines if _FAIL_RE.search(ln)))[:n_ex] or lines[-min(n_ex, 10):]))[:n_ex]
         extra.update(log_path=rel, failure_lines=excerpt)
-        ui.check_line(chk["id"], "fail", f"(exit {res.code}, {ui.fmt_dur(dur)}{', timeout' if res.timed_out else ''})  {rel}",
+        ui.check_line(chk["id"], "fail", f"({f'skipped: {skip_reason}' if skip_reason else f'exit {res.code}'}, {ui.fmt_dur(dur)}{', timeout' if res.timed_out else ''})  {rel}",
                       tier=tier, excerpt=excerpt)
     return _check_row(chk, **extra)
 
@@ -226,7 +251,7 @@ def _run_batch(ctx: GuardrailContext, checks: list[dict], *, tier: str = "", fp:
             try:
                 hit = cache.get(cid) if (fp and cache is not None) else None
                 row = hit.get("row") if isinstance(hit, dict) else None
-                if (isinstance(hit, dict) and hit.get("fp") == fp and hit.get("cmd") == chk["cmd"]
+                if (isinstance(hit, dict) and hit.get("fp") == fp and hit.get("sig") == _check_sig(chk)
                         and isinstance(row, dict) and (row.get("passed") or (reuse_failed and not row.get("timed_out")))):
                     ui.check_line(cid, "cached", "(unchanged)" if row.get("passed") else "(unchanged fail)", tier=ctier)
                     return {**row, "cached": True}
@@ -272,7 +297,7 @@ def check_commands(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
     seen = {c["id"] for c in checks if isinstance(c, dict) and c.get("id")}
     for c in extra_list:
         if isinstance(c, dict) and c.get("id") and c.get("cmd") and c["id"] not in seen:
-            checks.append(c); seen.add(c["id"])
+            checks.append({**c, "extra": True}); seen.add(c["id"])
     fast = [c for c in checks if str(c.get("tier", "fast")).lower() != "full"]
     full = [c for c in checks if str(c.get("tier", "fast")).lower() == "full"]
     fp = _worktree_fp(ctx) if g["cache_by_tree"] else ""
@@ -321,7 +346,7 @@ def check_commands(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
     if fp:
         for r in rows:
             if not r.get("skipped") and not r.get("cached") and not r.get("timed_out"):
-                cache[r["id"]] = {"fp": fp, "cmd": r["cmd"], "row": r}
+                cache[r["id"]] = {"fp": fp, "cmd": r["cmd"], "sig": _check_sig(by_id[r["id"]]), "row": r}
         write_json(cache_path, cache)
 
     evidence = {"passed": bool(rows) and all(r["passed"] for r in rows), "checks": rows}
@@ -368,8 +393,11 @@ def check_protect_existing_tests(ctx: GuardrailContext, _arg: str = "") -> Guard
     violations = [f"{p} (-{d} lines)" for _, d, p in ctx.git.diff_numstat(ctx.base_sha)
                   if TEST_PATH_RE.search(p) and p.replace("\\", "/") not in allowed and d > max_del]
     if violations:
-        return GuardrailResult(False, "protect_existing_tests", "fail",
-                               f"deleted existing test lines: {', '.join(violations)}")
+        return GuardrailResult(
+            False, "protect_existing_tests", "fail",
+            f"deleted existing test lines not listed in plan.json 'allowed_test_updates': {', '.join(violations)} "
+            "(restore deleted lines, or if intentional per design.md, add the file path to 'allowed_test_updates' in .factory/plan.json)",
+        )
     return GuardrailResult(True, "protect_existing_tests", "ok", "existing tests preserved")
 
 
@@ -406,15 +434,18 @@ def check_review_verdict(ctx: GuardrailContext, _arg: str = "") -> GuardrailResu
     missing = [k for k in g.get("required_checks", []) if k not in checks]
     if missing:
         return GuardrailResult(False, "review_verdict", "fail", f"review missing required area(s): {', '.join(missing)}")
-    if verdict in ("approve", "minor"):
-        return GuardrailResult(True, "review_verdict", "ok", data.get("summary") or f"review: {verdict}", data)
-    criticals = data.get("critical") or data.get("issues") or []
-    lines = [f"# Review feedback ({verdict})", "", data.get("summary", ""), ""]
-    for item in criticals:
-        lines.append(f"- {item}" if isinstance(item, str) else f"- **{item.get('area', 'issue')}** ({item.get('location', '?')}): {item.get('detail') or item.get('message', '')}")
+    if verdict == "approve":
+        return GuardrailResult(True, "review_verdict", "ok", data.get("summary") or "review: approve", data)
+    items = (
+        list(data.get("minor") or []) + list(data.get("comments") or [])
+        + [f"**{k}**: {v}" for k, v in checks.items() if isinstance(v, str) and v.strip().lower().startswith("minor")]
+    ) if verdict == "minor" else (data.get("critical") or data.get("issues") or [])
+    lines = [f"# Review feedback ({verdict})", "", data.get("summary", ""), *(
+        f"- {it}" if isinstance(it, str) else f"- **{it.get('area', 'issue')}** ({it.get('location', '?')}): {it.get('detail') or it.get('message', '')}"
+        for it in items
+    )]
     write_text(ctx.repo_dir / ".factory/feedback.md", "\n".join(lines).strip() + "\n")
-    outcome = "redesign" if verdict == "redesign" else "critical"
-    return GuardrailResult(False, "review_verdict", outcome, f"review verdict={verdict}: {len(criticals)} finding(s)", data)
+    return GuardrailResult(False, "review_verdict", verdict, f"review verdict={verdict}: {len(items)} finding(s)", data)
 
 
 def check_lean(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:

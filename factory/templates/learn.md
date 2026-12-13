@@ -49,8 +49,8 @@ $repo_lessons
 3. **One line per bullet:** `When <condition> -> <exact command or action>` (include exact flags, env vars, or error text; never write run summaries, PR/issue numbers, or generic coding advice).
 4. **`repo_add`** (loaded ONLY for this repo, stored in `memory/repos/<repo>/<class>.md`): repo-specific `setup`, `domain`, `code`, or `workflow` bullets. **Never** restate what this task changed or fixed.
 5. **`global_add`** (loaded on EVERY repo, stored in `memory/global/<class>.md` — keep near-empty): ONLY cross-repo host/OS (`setup`) or general tooling (`workflow`) quirks that apply to every repo. **Never** repo-specific facts or `domain`.
-6. **`global_remove` / `repo_remove`**: per-class dict of short substrings of existing bullets that are stale, wrong, generic, misclassified, or obvious from code.
-7. **`harness_idea`** (optional one-line string or `null`; NOT injected into prompts): a concrete factory wrapper, guardrail, or skill fix if this run hit avoidable workflow friction.
+6. **`global_remove` / `repo_remove` (active pruning bar):** a lean memory outperforms a bloated one. Remove any existing bullet that is stale, contradicted by this run, obvious from code, misclassified, or redundant (merge overlapping bullets into one sharper `When <condition> -> <action>` rule).
+7. **`harness_idea`** (optional one-line string or `null`; NOT injected into prompts): a concrete factory wrapper, guardrail, or skill fix — especially when a lesson has recurred across runs and should be encoded structurally instead of repeated in memory.
 8. Do NOT edit repository files or run `git` / `gh`.
 
 ## Output Contract
