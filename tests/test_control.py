@@ -70,6 +70,11 @@ class ControlMirrorTest(unittest.TestCase):
         self.assertEqual((sm2["stage"], sm2["verified"], em2), ("publish", True, "rollback"))
         smt, emt = control.step(lim, sm, "timeout")
         self.assertEqual((smt["stage"], smt["verified"], emt), ("publish", True, "rollback"))
+        # verify.plan_defect routes straight to acceptance (not design) and exhausts replans cleanly
+        sp, ep = control.step(lim, s, "plan_defect")
+        self.assertEqual((sp["stage"], sp["replans"], sp["verified"], ep), ("acceptance", 1, False, "replan"))
+        sp2, ep2 = control.step(lim, {**s, "replans": 1}, "plan_defect")
+        self.assertEqual((sp2["stage"], sp2["verified"], ep2), ("publish", False, "fail_run"))
 
 
 if __name__ == "__main__":

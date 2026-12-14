@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -201,11 +202,13 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
         _parse_event(json.dumps({"type": "tool.execution_start", "data": {"toolName": "powershell", "arguments": {"command": "python -c 'https://github.com/o/r/pull/99'"}}}), [], False, hits)
         self.assertEqual(len(hits), 2)
 
-        # Render templates strictly (no unrendered $placeholders)
-        rendered = render(TEMPLATES_DIR / "review.md", goal="G", design="D", plan="P", review_context="RC",
-                          evidence="E", changed_files="F", diff_stat="DS", diff="DF", skills="SK", lessons="L")
+        # Render templates strictly (no unrendered $placeholders and no double-expansion in review.md)
+        rendered = render(TEMPLATES_DIR / "review.md", goal="G", design="UNIQUE_DESIGN_MARK", plan="P", review_context="RC",
+                          evidence="E", changed_files="F", diff_stat="DS", diff="UNIQUE_DIFF_MARK", skills="SK", lessons="L")
         self.assertIn("stress_and_shared_paths", rendered)
         self.assertIn("docs_and_claims", rendered)
+        self.assertEqual(rendered.count("UNIQUE_DESIGN_MARK"), 1)
+        self.assertEqual(rendered.count("UNIQUE_DIFF_MARK"), 1)
 
         # PR body must NEVER attach Lean proofs
         with tempfile.TemporaryDirectory() as tmp:
@@ -867,6 +870,132 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             self.assertEqual((wt2 / "app.py").read_text(encoding="utf-8"), "v = 2\n")
             self.assertEqual(g1.branch(), "factory/run-1")
             self.assertEqual(g2.branch(), "factory/run-2")
+
+    def test_baseline_rejects_infra_errors_and_checks_regex(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git = _init_repo(repo)
+            cfg = load_config()
+            (repo / ".factory").mkdir()
+            (repo / "bad_syntax.py").write_text("def broken(:\n", encoding="utf-8")
+            (repo / "real_fail.py").write_text("import app\nassert app.add(2, 3) == 5, 'ASSERT_SUM'\n", encoding="utf-8")
+            actx = GuardrailContext(repo, git, git.head(), cfg, "acceptance")
+            # SyntaxError is an infra/compile error, not a valid fail-first baseline
+            (repo / ".factory/plan.json").write_text(json.dumps({
+                "checks": [{"id": "g-syn", "cmd": f'"{sys.executable}" bad_syntax.py', "goal": True, "expect_baseline": "fail"}],
+            }), encoding="utf-8")
+            out, res = run_guardrails(["baseline"], actx)
+            self.assertEqual(out, "fail")
+            self.assertIn("infra/compile/timeout", res[0].summary)
+            # Real assertion failure passes and respects baseline_regex
+            (repo / ".factory/plan.json").write_text(json.dumps({
+                "checks": [{"id": "g-ok", "cmd": f'"{sys.executable}" real_fail.py', "goal": True, "expect_baseline": "fail", "baseline_regex": "ASSERT_SUM"}],
+            }), encoding="utf-8")
+            self.assertEqual(run_guardrails(["baseline"], actx)[0], "ok")
+            (repo / ".factory/plan.json").write_text(json.dumps({
+                "checks": [{"id": "g-miss", "cmd": f'"{sys.executable}" real_fail.py', "goal": True, "expect_baseline": "fail", "baseline_regex": "NEVER_HERE"}],
+            }), encoding="utf-8")
+            out_r, res_r = run_guardrails(["baseline"], actx)
+            self.assertEqual(out_r, "fail")
+            self.assertIn("baseline_regex", res_r[0].summary)
+
+    def test_sanitize_git_config_env_and_usage_delta_and_timeout_grace(self) -> None:
+        from factory.util import sanitize_git_config_env
+        from factory.copilot import enrich_session_usage, snapshot_session_usage
+        env = sanitize_git_config_env({
+            "GIT_CONFIG_COUNT": "3",
+            "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*",
+            "GIT_CONFIG_KEY_1": "credential.helper", "GIT_CONFIG_VALUE_1": "",
+            "GIT_CONFIG_KEY_2": "core.longpaths", "GIT_CONFIG_VALUE_2": "true",
+            "GIT_CONFIG_KEY_9": "orphan", "OTHER": "1",
+        })
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "2")
+        self.assertEqual((env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_VALUE_0"]), ("safe.directory", "*"))
+        self.assertEqual((env["GIT_CONFIG_KEY_1"], env["GIT_CONFIG_VALUE_1"]), ("core.longpaths", "true"))
+        self.assertNotIn("GIT_CONFIG_KEY_2", env)
+        self.assertNotIn("GIT_CONFIG_KEY_9", env)
+        # All-empty pairs drop GIT_CONFIG_COUNT entirely
+        empty = sanitize_git_config_env({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a", "GIT_CONFIG_VALUE_0": ""})
+        self.assertNotIn("GIT_CONFIG_COUNT", empty)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ch = Path(tmp) / "ch"
+            sf = ch / "session-state" / "s-delta" / "events.jsonl"
+            sf.parent.mkdir(parents=True)
+            sf.write_text(json.dumps({
+                "type": "session.shutdown", "timestamp": "2026-01-01T00:00:10Z",
+                "data": {"totalNanoAiu": 10_000_000_000, "totalPremiumRequests": 1.0,
+                         "modelMetrics": {"m": {"usage": {"inputTokens": 1000, "outputTokens": 200, "cacheReadTokens": 500}}}},
+            }) + "\n", encoding="utf-8")
+            base_u = snapshot_session_usage("s-delta", ch)
+            with sf.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "type": "session.shutdown", "timestamp": "2026-01-01T00:01:00Z",
+                    "data": {"totalNanoAiu": 15_000_000_000, "totalPremiumRequests": 2.5,
+                             "modelMetrics": {"m": {"usage": {"inputTokens": 1800, "outputTokens": 350, "cacheReadTokens": 900}}}},
+                }) + "\n")
+            st = {"session_id": "s-delta"}
+            enrich_session_usage(st, ch, baseline=base_u)
+            self.assertAlmostEqual(st["ai_credits"], 5.0)
+            self.assertAlmostEqual(st["premium_requests"], 1.5)
+            self.assertEqual((st["input_tokens"], st["output_tokens"], st["cache_read_tokens"]), (800, 150, 400))
+
+            # Grandchild holding stdout pipe open cannot hang run_agent past timeout + grace
+            from unittest import mock
+            from factory import copilot as cop_mod
+            repo = Path(tmp) / "r"
+            repo.mkdir()
+            fake = repo / "hang.py"
+            fake.write_text(
+                "import subprocess, sys, time\n"
+                "sys.stdin.read()\n"
+                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], stdout=sys.stdout)\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            wrap = repo / ("hang.cmd" if sys.platform == "win32" else "hang.sh")
+            if sys.platform == "win32":
+                wrap.write_text(f'@echo off\n"{sys.executable}" "{fake}" %*\n', encoding="utf-8")
+            else:
+                wrap.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake}" "$@"\n', encoding="utf-8")
+                wrap.chmod(0o755)
+            rcfg = load_config()
+            rcfg["copilot"].update(command=str(wrap), echo=False, infra_retries=0)
+            with mock.patch.object(cop_mod, "_TIMEOUT_GRACE_SEC", 0.3):
+                t0 = time.monotonic()
+                res = run_agent("hi", rcfg, repo, timeout_sec=0.4)
+                elapsed = time.monotonic() - t0
+            self.assertTrue(res.timed_out)
+            self.assertEqual(res.exit_code, 124)
+            self.assertLess(elapsed, 6.0)
+
+    def test_acceptance_summary_marks_unrun_full_tier_as_skip(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from factory.orchestrator import Factory
+        from factory.util import write_json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _init_repo(repo)
+            cfg = load_config(overrides={"home": str(root / "home")})
+            fac = Factory(cfg, repo, Task("t", "g", "inline"))
+            write_json(repo / ".factory/plan.json", {
+                "freeze_paths": [".factory/plan.json"],
+                "checks": [
+                    {"id": "fast-1", "cmd": "true", "goal": True, "tier": "fast", "expect_baseline": "fail"},
+                    {"id": "full-1", "cmd": "true", "guard": True, "tier": "full", "expect_baseline": "pass"},
+                ],
+            })
+            # baseline.json omits skipped full-tier check (real check_baseline behavior)
+            write_json(repo / ".factory/state/baseline.json", {"checks": [{"id": "fast-1", "passed": False}]})
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                fac._emit_stage_summary("acceptance", "ok")
+            out = buf.getvalue()
+            self.assertIn("fast-1 (baseline FAIL", out)
+            self.assertIn("full-1 (baseline SKIP", out)
 
     def test_allowed_test_updates_extra_checks_compact_total_and_prune(self) -> None:
         from argparse import Namespace

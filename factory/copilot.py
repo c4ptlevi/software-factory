@@ -160,21 +160,53 @@ def _apply_shutdown_usage(st: dict, data: dict) -> None:
             st.update(input_tokens=inp, output_tokens=out, cache_read_tokens=cr)
 
 
-def enrich_session_usage(st: dict, copilot_home: str | Path | None = None) -> None:
-    """Merge full token/credit breakdown from Copilot CLI's local session-state `events.jsonl` when present."""
-    if not (sid := st.get("session_id")):
-        return
+_USAGE_KEYS = ("ai_credits", "premium_requests", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")
+_TIMEOUT_GRACE_SEC = 3.0
+
+
+def _read_usage_events(sid: str, copilot_home: str | Path | None = None, *, min_ts: float | None = None) -> dict:
     sf = Path(copilot_home or os.environ.get("COPILOT_HOME") or Path.home() / ".copilot") / "session-state" / str(sid) / "events.jsonl"
     if not sf.is_file():
-        return
+        return {}
+    out: dict = {}
     with suppress(OSError, ValueError):
         for ln in reversed(sf.read_text(encoding="utf-8", errors="replace").splitlines()):
-            if '"session.shutdown"' in ln or '"session.usage_checkpoint"' in ln:
-                ev = json.loads(ln)
-                if isinstance(ev, dict) and ev.get("type") in ("session.shutdown", "session.usage_checkpoint"):
-                    _apply_shutdown_usage(st, ev.get("data") or {})
-                    if ev.get("type") == "session.shutdown":
-                        return
+            if '"session.shutdown"' not in ln and '"session.usage_checkpoint"' not in ln:
+                continue
+            ev = json.loads(ln)
+            if not isinstance(ev, dict) or ev.get("type") not in ("session.shutdown", "session.usage_checkpoint"):
+                continue
+            if min_ts is not None and (ts := ev.get("timestamp")):
+                with suppress(ValueError):
+                    from datetime import datetime
+                    if datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp() < min_ts:
+                        continue
+            _apply_shutdown_usage(out, ev.get("data") or {})
+            if ev.get("type") == "session.shutdown":
+                break
+    return out
+
+
+def snapshot_session_usage(session_id: str | None, copilot_home: str | Path | None = None) -> dict:
+    """Read cumulative session usage before a `--resume` invocation so per-invocation deltas can be computed."""
+    return _read_usage_events(session_id, copilot_home) if session_id else {}
+
+
+def enrich_session_usage(st: dict, copilot_home: str | Path | None = None, *,
+                         baseline: dict | None = None, min_ts: float | None = None) -> None:
+    """Merge token/credit breakdown from Copilot CLI's local `events.jsonl` (subtracting `baseline` for resumed turns)."""
+    if not (sid := st.get("session_id")):
+        return
+    tot = _read_usage_events(str(sid), copilot_home, min_ts=min_ts)
+    if not tot:
+        return
+    if baseline:
+        for k in _USAGE_KEYS:
+            if k in tot:
+                delta = float(tot[k]) - float(baseline.get(k) or 0)
+                st[k] = round(max(0.0, delta), 6) if isinstance(tot[k], float) else max(0, int(delta))
+    else:
+        st.update(tot)
 
 
 def _parse_event(line: str, tool_calls: list[str], echo: bool, cheat_hits: list[str] | None = None,
@@ -293,8 +325,11 @@ def run_agent(prompt: str, cfg: dict, workdir: Path, *, agent: str | None = None
         proc = subprocess.Popen(cmd, cwd=str(workdir), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", **group)
         assert proc.stdin and proc.stdout and proc.stderr
-        timed_out, err_chunks = [False], []
-        timer = threading.Timer(timeout, lambda: (timed_out.__setitem__(0, True), kill_tree(proc.pid)))
+        timed_out, timed_out_at, err_chunks = [False], [0.0], []
+        def _on_timeout() -> None:
+            timed_out[0], timed_out_at[0] = True, time.monotonic()
+            kill_tree(proc.pid)
+        timer = threading.Timer(timeout, _on_timeout)
         timer.daemon = True
         timer.start()
         def _safe(fn):
@@ -329,6 +364,8 @@ def run_agent(prompt: str, cfg: dict, workdir: Path, *, agent: str | None = None
                     try:
                         raw = lines_q.get(timeout=0.2)
                     except queue.Empty:
+                        if timed_out[0] and (time.monotonic() - timed_out_at[0]) >= _TIMEOUT_GRACE_SEC:
+                            break
                         if proc.poll() is not None and not reader.is_alive():
                             break
                         continue
@@ -353,7 +390,7 @@ def run_agent(prompt: str, cfg: dict, workdir: Path, *, agent: str | None = None
                     s.close()
 
         dur = time.time() - start
-        enrich_session_usage(ev_state, env.get("COPILOT_HOME"))
+        enrich_session_usage(ev_state, env.get("COPILOT_HOME"), min_ts=start - 1.0)
         if echo:
             ui.stage_footer(dur, len(tool_calls), ev_state.get("code_changes"),
                             model=ev_state.get("model"), effort=ev_state.get("effort"),

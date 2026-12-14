@@ -225,6 +225,24 @@ class PipelineEndToEndTest(unittest.TestCase):
             self.assertEqual(len(telemetry), 2)
             self.assertTrue(all(t["verified"] for t in telemetry))
 
+    def test_verify_stall_routes_to_acceptance_and_review_crash_retries_in_place(self) -> None:
+        # 1) Zero-diff retry with unchanged failing frozen check routes directly to acceptance (not design)
+        state, _, calls = self._run("plan_defect_stall")
+        self.assertTrue(state["ctl"]["verified"])
+        self.assertTrue(any(h["stage"] == "verify" and h["outcome"] == "plan_defect" and h["next"] == "acceptance" for h in state["history"]))
+        design_calls = [c for c in calls if c["prompt_head"].startswith("# Stage: design")]
+        acc_calls = [c for c in calls if c["prompt_head"].startswith("# Stage: acceptance")]
+        self.assertEqual(len(design_calls), 1)
+        self.assertEqual(len(acc_calls), 2)
+
+        # 2) verify.review process crash retries in-place without bouncing back to code
+        st2, _, calls2 = self._run("review_crash_once")
+        self.assertTrue(st2["ctl"]["verified"])
+        code_calls = [c for c in calls2 if c["prompt_head"].startswith("# Stage: code")]
+        rev_calls = [c for c in calls2 if c["prompt_head"].startswith("# Stage: verify (step: review")]
+        self.assertEqual(len(code_calls), 1)
+        self.assertEqual(len(rev_calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

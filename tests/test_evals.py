@@ -252,6 +252,27 @@ class EvalMetricsAndLimitsTest(unittest.TestCase):
             self.assertTrue(out_p.is_file())
             self.assertIn("What Factory Missed", body)
 
+    def test_cross_test_discovery_and_inference(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = load_config()
+            (root / "ref").mkdir()
+            repo = root / "repos" / "go-case"
+            (repo / ".git").mkdir(parents=True)
+            (repo / "go.mod").write_text("module example.com/m\n", encoding="utf-8")
+            (repo / "pkg").mkdir()
+            (repo / "pkg/foo_test.go").write_text("package pkg\n", encoding="utf-8")
+            write_json(root / "ref/go-case.json", {"slug": "go-case", "repo": "o/r", "pr": 1, "issue": 2, "cross_test_cmd": "go test ./explicit"})
+            write_text(root / "ref/go-case.diff", "diff --git a/pkg/foo_test.go b/pkg/foo_test.go\n+func TestX(t *testing.T) {}\n")
+            cases = evals.discover_cases(root)
+            self.assertEqual(cases[0]["cross_test_cmd"], "go test ./explicit")
+            self.assertEqual(evals._resolve_cross_test_cmd(cfg, cases[0], repo), "go test ./explicit")
+            self.assertEqual(evals.infer_cross_test_cmd(repo, root / "ref/go-case.diff"), "go test ./pkg")
+            self.assertEqual(evals._resolve_cross_test_cmd(cfg, {**cases[0], "cross_test_cmd": None}, repo), "go test ./pkg")
+            cfg["eval"]["run_cross_tests"] = False
+            self.assertIsNone(evals._resolve_cross_test_cmd(cfg, cases[0], repo))
+            self.assertIsNone(evals._resolve_cross_test_cmd(cfg, {**cases[0], "cross_test_cmd": None}, repo))
+
 
 if __name__ == "__main__":
     unittest.main()

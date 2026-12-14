@@ -15,7 +15,7 @@ from . import control, metrics, ui
 from .config import FACTORY_ROOT, TEMPLATES_DIR, apply_env, factory_home, seed_skills_dir
 from .copilot import AgentResult, run_agent
 from .design_html import render_design_html
-from .guardrails import GuardrailContext, GuardrailResult, evidence_digest, render_pr_body, run_guardrails
+from .guardrails import GuardrailContext, GuardrailResult, _worktree_fp, evidence_digest, render_pr_body, run_guardrails
 from .skills import catalog_text
 from .util import (
     IS_WINDOWS, append_jsonl, extract_json, log, new_run_id, now_iso, read_json, read_text,
@@ -334,10 +334,12 @@ class Factory:
             frz = f" {ui.glyph('·', '|')} frozen: {', '.join(frozen[:12])}" + (f" (+{len(frozen) - 12})" if len(frozen) > 12 else "") if frozen else ""
             lines = [f"[Acceptance Plan] {len(chks)} check(s) ({ng} goal, {len(chks) - ng} guard){frz}"]
             for c in chks:
-                row = base.get(c["id"], {})
-                bstat = "SKIP" if row.get("skipped") else ("PASS" if row.get("passed") else "FAIL")
+                tier = str(c.get("tier", "fast")).lower()
+                row = base.get(c["id"])
+                bstat = ("SKIP" if (row is None and tier == "full") or (row and row.get("skipped"))
+                         else ("PASS" if (row and row.get("passed")) else "FAIL"))
                 role = "goal" if is_goal(c) else ("guard" if (c.get("guard") or c.get("kind") == "regression") else "check")
-                lines.append(f"- [{role}/{str(c.get('tier', 'fast')).lower()}] {c['id']} (baseline {bstat}, expect {c.get('expect_baseline', 'fail')})")
+                lines.append(f"- [{role}/{tier}] {c['id']} (baseline {bstat}, expect {c.get('expect_baseline', 'fail')})")
                 if gist := " ".join(str(c.get("description") or c.get("what") or c.get("summary") or c.get("cmd") or "").split()):
                     lines.append(f"    {gist}")
         elif label in ("code", "compact-pr"):
@@ -491,14 +493,21 @@ class Factory:
             ui.stage_header(f"verify.{name}", done=self._done_stages("verify"), meta=meta)
             last_msg = ""
             if step_cfg.get("kind") == "agent":
-                snap = self.git.snapshot_worktree() if step_cfg.get("clean_worktree", False) else None
-                try:
-                    res, timed_out = self._run_agent_spec(f"verify-{name}", step_cfg, parent_spec=spec)
-                finally:
-                    if snap is not None:
-                        self.git.restore_worktree(snap)
-                if timed_out:
-                    return "timeout"
+                tries = max(1, int(step_cfg.get("tries", 1)))
+                res = None
+                for attempt in range(1, tries + 1):
+                    snap = self.git.snapshot_worktree() if step_cfg.get("clean_worktree", False) else None
+                    try:
+                        res, timed_out = self._run_agent_spec(f"verify-{name}", step_cfg, parent_spec=spec)
+                    finally:
+                        if snap is not None:
+                            self.git.restore_worktree(snap)
+                    if timed_out:
+                        return "timeout"
+                    assert res is not None
+                    if res.ok or attempt >= tries or self._remaining_sec() <= 0:
+                        break
+                    log(f"verify.{name} exited {res.exit_code}; retrying in-place ({attempt}/{tries - 1})", level="warning")
                 assert res is not None
                 last_msg = res.last_message
                 if not res.ok:
@@ -507,6 +516,10 @@ class Factory:
             ctx = GuardrailContext(self.repo_dir, self.git, self.state["base_sha"], self.cfg, "verify",
                                    step=name, remaining_fn=self._remaining_sec, last_message=last_msg)
             outcome, results = run_guardrails(step_cfg.get("guardrails", []), ctx)
+            if name == "validate" and outcome == "fail":
+                outcome = self._check_verify_stall(ctx, results, outcome)
+            elif name == "validate" and outcome == "ok":
+                (self.repo_dir / ".factory/state/verify_ledger.json").unlink(missing_ok=True)
             final = "timeout" if self._remaining_sec() <= 0 else outcome
             self._emit_stage_summary(f"verify.{name}", final, last_msg, results=results)
             if outcome != "ok":
@@ -517,6 +530,25 @@ class Factory:
         (self.repo_dir / ".factory/feedback.md").unlink(missing_ok=True)
         self._note_attempt("verify", "ok", "all verification steps passed")
         return "ok"
+
+    def _check_verify_stall(self, ctx: GuardrailContext, results: list[GuardrailResult], outcome: str) -> str:
+        """Detect zero-diff retry with identical frozen failing checks -> route straight to acceptance (`plan_defect`)."""
+        cmd_res = next((r for r in results if r.name == "commands" and not r.ok), None)
+        ledger_path = self.repo_dir / ".factory/state/verify_ledger.json"
+        if not cmd_res or not isinstance(cmd_res.details, dict):
+            return outcome
+        fp = _worktree_fp(ctx)
+        sig = sorted(
+            [r["id"], int(r.get("code") or 0), "\n".join(r.get("failure_lines", [])[:3])]
+            for r in cmd_res.details.get("checks", []) if not r.get("passed") and not r.get("skipped")
+        )
+        prev = read_json(ledger_path, {}) or {}
+        write_json(ledger_path, {"fp": fp, "sig": sig})
+        if prev.get("fp") == fp and prev.get("sig") == sig and sig:
+            log("Zero-diff retry with unchanged failing checks -- routing to acceptance (plan_defect)", level="warning")
+            ledger_path.unlink(missing_ok=True)
+            return "plan_defect"
+        return outcome
 
     def _diff_counts(self) -> tuple[int, int, int, int]:
         rows = self.git.diff_numstat(self.state["base_sha"])

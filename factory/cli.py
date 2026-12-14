@@ -507,75 +507,65 @@ def main(argv: list[str] | None = None) -> int:
     ev = sub.add_parser("eval", help="Run benchmark evals (1-2 at a time), clean repos, and track limits/metrics vs reference PRs")
     ev_sub = ev.add_subparsers(dest="eval_cmd", required=True)
 
+    def add_eval_flags(sp: argparse.ArgumentParser, *, dir_suite: bool = False, cases: bool = False,
+                       batch: bool = False, md: bool = False, as_json: bool = False, model: bool = False) -> None:
+        if dir_suite:
+            sp.add_argument("--dir", help="Eval root directory")
+            sp.add_argument("--suite", help="Suite manifest JSON path")
+        if cases:
+            sp.add_argument("--cases", help="Comma-separated case slugs")
+        if batch:
+            sp.add_argument("--batch", help="Batch ID in metrics.db")
+        if model:
+            sp.add_argument("--model", help="Override Copilot model")
+        if md:
+            sp.add_argument("--markdown", action="store_true", help="Print Markdown table")
+        if as_json:
+            sp.add_argument("--json", action="store_true", help="Print JSON output")
+        sp.set_defaults(func=cmd_eval)
+
     ev_add = ev_sub.add_parser("add", help="Import a GitHub PR as a reusable benchmark case (ref JSON+diff + base clone)")
     ev_add.add_argument("pr_target", help="GitHub PR URL or owner/repo#N")
-    ev_add.add_argument("--dir", help="Eval root directory (defaults to eval.dir or <home>/evals)")
-    ev_add.add_argument("--suite", help="Suite manifest JSON path")
     ev_add.add_argument("--issue", type=int, help="Linked GitHub issue number (auto-detected from PR body if omitted)")
     ev_add.add_argument("--slug", help="Custom case slug")
-    ev_add.set_defaults(func=cmd_eval)
+    add_eval_flags(ev_add, dir_suite=True)
 
     ev_run = ev_sub.add_parser("run", help="Run eval cases with bounded concurrency, cleanups, and deterministic scoring")
-    ev_run.add_argument("--dir", help="Eval root directory (supports suite.json or bench/+bench-ref/)")
-    ev_run.add_argument("--suite", help="Suite manifest JSON path")
-    ev_run.add_argument("--cases", help="Comma-separated case slugs to run")
-    ev_run.add_argument("--jobs", "-j", type=int, help="Concurrent eval runs (e.g. 1 or 2; default from factory.json)")
-    ev_run.add_argument("--model", help="Override global default Copilot model")
-    ev_run.add_argument("--stage-model", action="append", default=[], metavar="STAGE=MODEL",
-                        help="Override model for a stage (repeatable/comma-separated: design, acceptance, code, verify, review, compact-pr, respond, learn)")
-    ev_run.add_argument("--batch", help="Batch ID for grouping runs in metrics.db")
+    ev_run.add_argument("--jobs", "-j", type=int, help="Concurrent eval runs (default from factory.json)")
+    ev_run.add_argument("--stage-model", action="append", default=[], metavar="STAGE=MODEL", help="Override model for a stage (repeatable)")
     ev_run.add_argument("--no-anti-cheat", action="store_true", help="Disable --anti-cheat on benchmark runs")
     ev_run.add_argument("--cleanup-after", action="store_true", help="Remove finished run worktree after analysis")
     ev_run.add_argument("--diagnose", action="store_true", help="Also generate no-scoring diff gap diagnosis per case")
-    ev_run.add_argument("--json", action="store_true", help="Print JSON summary")
-    ev_run.set_defaults(func=cmd_eval)
+    add_eval_flags(ev_run, dir_suite=True, cases=True, batch=True, model=True, as_json=True)
 
     ev_score = ev_sub.add_parser("analyze", aliases=["score"], help="Deterministically compare finished run(s) against reference PRs and factory limits")
-    ev_score.add_argument("--dir", help="Eval root directory")
-    ev_score.add_argument("--suite", help="Suite manifest JSON path")
-    ev_score.add_argument("--cases", help="Comma-separated case slugs to score")
     ev_score.add_argument("--runs-map", help="JSON mapping slug -> run_id (or {run_ids: {...}})")
     ev_score.add_argument("--run-id", help="Score a single run ID")
     ev_score.add_argument("--ref", help="Reference PR JSON path (with --run-id)")
     ev_score.add_argument("--repo", help="Repository directory (with --run-id)")
     ev_score.add_argument("--slug", help="Case slug (with --run-id)")
-    ev_score.add_argument("--batch", help="Batch ID to store under")
     ev_score.add_argument("--run-cross-tests", action="store_true", help="Execute optional suite cross_test_cmd")
-    ev_score.add_argument("--markdown", action="store_true", help="Print Markdown table")
-    ev_score.add_argument("--json", action="store_true", help="Print JSON output")
-    ev_score.set_defaults(func=cmd_eval)
+    add_eval_flags(ev_score, dir_suite=True, cases=True, batch=True, md=True, as_json=True)
 
     ev_rep = ev_sub.add_parser("report", help="Show stored eval gaps, missed files, and factory limits audit from metrics.db")
-    ev_rep.add_argument("--batch", help="Filter by batch ID")
     ev_rep.add_argument("--limit", type=int, default=30, help="Max rows when --batch is omitted")
-    ev_rep.add_argument("--markdown", action="store_true", help="Print Markdown table")
-    ev_rep.add_argument("--json", action="store_true", help="Print JSON output")
-    ev_rep.set_defaults(func=cmd_eval)
+    add_eval_flags(ev_rep, batch=True, md=True, as_json=True)
 
     ev_diag = ev_sub.add_parser("diagnose", help="Compare Factory diff vs Reference PR diff to explain misses/regressions (no scoring)")
-    ev_diag.add_argument("--dir", help="Eval root directory")
-    ev_diag.add_argument("--suite", help="Suite manifest JSON path")
-    ev_diag.add_argument("--batch", help="Filter by batch ID")
-    ev_diag.add_argument("--cases", help="Comma-separated case slugs to diagnose")
     ev_diag.add_argument("--limit", type=int, default=5, help="Max runs when --batch is omitted")
-    ev_diag.add_argument("--model", help="Override Copilot model for diagnosis")
-    ev_diag.set_defaults(func=cmd_eval)
+    add_eval_flags(ev_diag, dir_suite=True, cases=True, batch=True, model=True)
 
     ev_cmp = ev_sub.add_parser("compare", help="Compare two eval batches side by side")
     ev_cmp.add_argument("batch_a")
     ev_cmp.add_argument("batch_b")
-    ev_cmp.add_argument("--json", action="store_true")
-    ev_cmp.set_defaults(func=cmd_eval)
+    add_eval_flags(ev_cmp, as_json=True)
 
     ev_cln = ev_sub.add_parser("cleanup", help="Reset eval repos to base and prune stale branches/PDBs (preserves build caches)")
-    ev_cln.add_argument("--dir", help="Eval root directory")
-    ev_cln.add_argument("--suite", help="Suite manifest JSON path")
-    ev_cln.add_argument("--cases", help="Comma-separated case slugs to clean")
     ev_cln.add_argument("--all", action="store_true", help="Also wipe ignored build caches (git clean -fdx)")
     ev_cln.add_argument("--prune-pdb", action="store_true", help="Remove *.pdb files under target/ dirs")
     ev_cln.add_argument("--prune-worktrees", action="store_true", help="Also prune finished factory worktrees")
     ev_cln.add_argument("--dry-run", action="store_true", help="Preview cleanup actions without deleting")
-    ev_cln.set_defaults(func=cmd_eval)
+    add_eval_flags(ev_cln, dir_suite=True, cases=True)
 
     args = p.parse_args(argv)
     try:

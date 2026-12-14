@@ -185,6 +185,26 @@ def run_cmd(args: list[str] | str, cwd: Path | str | None = None, env: dict[str,
                      time.time() - start, timed_out)
 
 
+def sanitize_git_config_env(env: dict[str, str]) -> dict[str, str]:
+    """Repack `GIT_CONFIG_*` pairs, dropping empty/orphaned entries that break Windows `git`."""
+    raw = env.get("GIT_CONFIG_COUNT")
+    if raw is None:
+        return env
+    try:
+        cnt = int(raw)
+    except ValueError:
+        cnt = 0
+    pairs = [(env.get(f"GIT_CONFIG_KEY_{i}", ""), env.get(f"GIT_CONFIG_VALUE_{i}", "")) for i in range(max(0, cnt))]
+    valid = [(k, v) for k, v in pairs if k and v]
+    for k in [k for k in env if k == "GIT_CONFIG_COUNT" or k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+        env.pop(k, None)
+    if valid:
+        env["GIT_CONFIG_COUNT"] = str(len(valid))
+        for i, (k, v) in enumerate(valid):
+            env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = k, v
+    return env
+
+
 def merged_env(extra: dict[str, str | None] | None = None) -> dict[str, str]:
     env = dict(os.environ)
     for key, value in (extra or {}).items():
@@ -192,7 +212,7 @@ def merged_env(extra: dict[str, str | None] | None = None) -> dict[str, str]:
             env.pop(key, None)
         else:
             env[key] = str(value)
-    return env
+    return sanitize_git_config_env(env)
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str] | None, str]:

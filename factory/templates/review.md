@@ -5,7 +5,7 @@ Throwaway probe scripts or test harnesses you create outside `.factory/` are aut
 
 ## Efficiency Rules & Review Context
 $review_context
-- `$design`, `$plan`, `$evidence`, `$changed_files`, `$diff_stat`, and `$diff` are already inlined below — do not waste calls running `git status`/`git diff` or re-reading `.factory/plan.json`/`evidence.json` unless truncated.
+- Design, Acceptance Plan, Validation Evidence, Changed Files, Diff Stat, and Diff are already inlined below — do not waste calls running `git status`/`git diff` or re-reading `.factory/plan.json`/`evidence.json` unless truncated.
 
 ## Original Goal
 $goal

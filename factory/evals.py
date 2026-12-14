@@ -16,8 +16,8 @@ import time
 from typing import Any
 
 from . import metrics, ui
-from .config import FACTORY_ROOT, factory_home
-from .util import now_iso, read_json, read_text, run_cmd, write_json, write_text
+from .config import FACTORY_ROOT, factory_env, factory_home
+from .util import merged_env, now_iso, read_json, read_text, run_cmd, write_json, write_text
 from .vcs import TEST_PATH_RE
 
 _PR_REF_RE = re.compile(r"^(?:https?://github\.com/)?([\w.-]+/[\w.-]+)(?:/pull/|#)(\d+)/?$")
@@ -25,78 +25,42 @@ _ISSUE_LINK_RE = re.compile(r"(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s+(?:([\
 _DIFF_HEADER_RE = re.compile(r"^diff --git a/(.*?) b/(.*)$")
 _MERMAID_RE = re.compile(r"```mermaid\b", re.I)
 
-_EVAL_SCHEMA = """
-CREATE TABLE IF NOT EXISTS eval_runs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    batch_id TEXT NOT NULL,
-    slug TEXT NOT NULL,
-    repo TEXT,
-    issue_num INTEGER,
-    ref_pr_num INTEGER,
-    run_id TEXT NOT NULL,
-    model TEXT,
-    status TEXT,
-    verified INTEGER,
-    duration_sec REAL,
-    ai_credits REAL,
-    input_tokens INTEGER,
-    output_tokens INTEGER,
-    cache_read_tokens INTEGER,
-    tool_calls INTEGER,
-    sessions INTEGER,
-    replans INTEGER,
-    review_loops INTEGER,
-    stage_timeouts INTEGER,
-    max_stage_pct REAL,
-    session_wall_pct REAL,
-    review_verdict TEXT,
-    review_critical INTEGER,
-    review_minor INTEGER,
-    compact_status TEXT,
-    compact_net_lines INTEGER,
-    fac_files INTEGER,
-    fac_lines INTEGER,
-    fac_prod_files INTEGER,
-    fac_prod_lines INTEGER,
-    fac_test_files INTEGER,
-    fac_test_lines INTEGER,
-    ref_files INTEGER,
-    ref_lines INTEGER,
-    ref_prod_files INTEGER,
-    ref_prod_lines INTEGER,
-    ref_test_files INTEGER,
-    ref_test_lines INTEGER,
-    prod_lines_ratio REAL,
-    file_jaccard REAL,
-    prod_file_jaccard REAL,
-    prod_file_recall REAL,
-    prod_file_precision REAL,
-    ref_budget_ok INTEGER,
-    ref_budget_violations TEXT,
-    ref_prod_lines_pct REAL,
-    fac_budget_ok INTEGER,
-    fac_budget_violations TEXT,
-    fac_prod_lines_pct REAL,
-    goal_checks INTEGER,
-    guard_checks INTEGER,
-    checks_passed INTEGER,
-    checks_failed INTEGER,
-    checks_skipped INTEGER,
-    skipped_goal_checks INTEGER,
-    allowed_test_updates INTEGER,
-    existing_test_del_lines INTEGER,
-    design_lines INTEGER,
-    mermaid_count INTEGER,
-    skills_json TEXT,
-    cross_test_exit INTEGER,
-    cross_test_summary TEXT,
-    detail_json TEXT,
-    created_at TEXT,
-    UNIQUE(batch_id, slug, run_id)
-);
-CREATE INDEX IF NOT EXISTS idx_eval_batch ON eval_runs(batch_id);
-CREATE INDEX IF NOT EXISTS idx_eval_slug ON eval_runs(slug);
-"""
+_EVAL_COL_SPECS: tuple[tuple[str, str], ...] = (
+    ("batch_id", "TEXT NOT NULL"), ("slug", "TEXT NOT NULL"), ("repo", "TEXT"),
+    ("issue_num", "INTEGER"), ("ref_pr_num", "INTEGER"), ("run_id", "TEXT NOT NULL"),
+    ("model", "TEXT"), ("status", "TEXT"), ("verified", "INTEGER"),
+    ("duration_sec", "REAL"), ("ai_credits", "REAL"),
+    ("input_tokens", "INTEGER"), ("output_tokens", "INTEGER"), ("cache_read_tokens", "INTEGER"),
+    ("tool_calls", "INTEGER"), ("sessions", "INTEGER"), ("replans", "INTEGER"),
+    ("review_loops", "INTEGER"), ("stage_timeouts", "INTEGER"),
+    ("max_stage_pct", "REAL"), ("session_wall_pct", "REAL"),
+    ("review_verdict", "TEXT"), ("review_critical", "INTEGER"), ("review_minor", "INTEGER"),
+    ("compact_status", "TEXT"), ("compact_net_lines", "INTEGER"),
+    ("fac_files", "INTEGER"), ("fac_lines", "INTEGER"),
+    ("fac_prod_files", "INTEGER"), ("fac_prod_lines", "INTEGER"),
+    ("fac_test_files", "INTEGER"), ("fac_test_lines", "INTEGER"),
+    ("ref_files", "INTEGER"), ("ref_lines", "INTEGER"),
+    ("ref_prod_files", "INTEGER"), ("ref_prod_lines", "INTEGER"),
+    ("ref_test_files", "INTEGER"), ("ref_test_lines", "INTEGER"),
+    ("prod_lines_ratio", "REAL"), ("file_jaccard", "REAL"), ("prod_file_jaccard", "REAL"),
+    ("prod_file_recall", "REAL"), ("prod_file_precision", "REAL"),
+    ("ref_budget_ok", "INTEGER"), ("ref_budget_violations", "TEXT"), ("ref_prod_lines_pct", "REAL"),
+    ("fac_budget_ok", "INTEGER"), ("fac_budget_violations", "TEXT"), ("fac_prod_lines_pct", "REAL"),
+    ("goal_checks", "INTEGER"), ("guard_checks", "INTEGER"),
+    ("checks_passed", "INTEGER"), ("checks_failed", "INTEGER"), ("checks_skipped", "INTEGER"),
+    ("skipped_goal_checks", "INTEGER"), ("allowed_test_updates", "INTEGER"),
+    ("existing_test_del_lines", "INTEGER"), ("design_lines", "INTEGER"), ("mermaid_count", "INTEGER"),
+    ("skills_json", "TEXT"), ("cross_test_exit", "INTEGER"), ("cross_test_summary", "TEXT"),
+    ("detail_json", "TEXT"), ("created_at", "TEXT"),
+)
+_EVAL_COLS = tuple(name for name, _ in _EVAL_COL_SPECS)
+_EVAL_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS eval_runs (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    + "".join(f"    {c} {t},\n" for c, t in _EVAL_COL_SPECS)
+    + "    UNIQUE(batch_id, slug, run_id)\n);\n"
+    + "CREATE INDEX IF NOT EXISTS idx_eval_batch ON eval_runs(batch_id);\n"
+    + "CREATE INDEX IF NOT EXISTS idx_eval_slug ON eval_runs(slug);\n"
+)
 
 
 def eval_root(cfg: dict, override: str | Path | None = None) -> Path:
@@ -376,7 +340,7 @@ def score_run(
 
     cross_exit, cross_summary = None, ""
     if cross_test_cmd and repo_path and repo_path.is_dir():
-        cres = run_cmd(cross_test_cmd, cwd=repo_path, timeout=600)
+        cres = run_cmd(cross_test_cmd, cwd=repo_path, timeout=600, env=merged_env(factory_env(cfg)))
         cross_exit = cres.code
         txt = (cres.out or cres.err).strip()
         cross_summary = (txt.splitlines()[-1] if txt else "")[:200]
@@ -452,24 +416,6 @@ def score_run(
     return rec
 
 
-_EVAL_COLS = (
-    "batch_id", "slug", "repo", "issue_num", "ref_pr_num", "run_id", "model",
-    "status", "verified", "duration_sec", "ai_credits", "input_tokens", "output_tokens",
-    "cache_read_tokens", "tool_calls", "sessions", "replans", "review_loops",
-    "stage_timeouts", "max_stage_pct", "session_wall_pct",
-    "review_verdict", "review_critical", "review_minor", "compact_status", "compact_net_lines",
-    "fac_files", "fac_lines", "fac_prod_files", "fac_prod_lines", "fac_test_files", "fac_test_lines",
-    "ref_files", "ref_lines", "ref_prod_files", "ref_prod_lines", "ref_test_files", "ref_test_lines",
-    "prod_lines_ratio", "file_jaccard", "prod_file_jaccard", "prod_file_recall", "prod_file_precision",
-    "ref_budget_ok", "ref_budget_violations", "ref_prod_lines_pct",
-    "fac_budget_ok", "fac_budget_violations", "fac_prod_lines_pct",
-    "goal_checks", "guard_checks", "checks_passed", "checks_failed", "checks_skipped",
-    "skipped_goal_checks", "allowed_test_updates", "existing_test_del_lines",
-    "design_lines", "mermaid_count", "skills_json", "cross_test_exit", "cross_test_summary",
-    "detail_json", "created_at",
-)
-
-
 def record_eval(cfg: dict, rec: dict[str, Any]) -> None:
     placeholders = ",".join("?" for _ in _EVAL_COLS)
     updates = ",".join(f"{c}=excluded.{c}" for c in _EVAL_COLS if c not in ("batch_id", "slug", "run_id"))
@@ -523,9 +469,36 @@ def discover_cases(root: Path, suite_path: Path | None = None) -> list[dict[str,
             "repo_dir": str(matched_repo) if matched_repo else (str(fallback_root / slug) if fallback_root else ""),
             "ref_json": str(jf),
             "ref_diff": str(jf.with_suffix(".diff")) if jf.with_suffix(".diff").is_file() else "",
-            "cross_test_cmd": None,
+            "cross_test_cmd": d.get("cross_test_cmd") or None,
         })
     return cases
+
+
+def infer_cross_test_cmd(repo_dir: Path, ref_diff_path: Path | None) -> str | None:
+    """Infer a bounded language-appropriate test command for ref-PR test files when `cross_test_cmd` isn't explicit."""
+    if not ref_diff_path or not ref_diff_path.is_file() or not repo_dir.is_dir():
+        return None
+    test_files = [p for _, _, p in parse_unified_diff(read_text(ref_diff_path, "") or "")
+                  if TEST_PATH_RE.search(p) and (repo_dir / p).is_file()]
+    if not test_files:
+        return None
+    if (repo_dir / "go.mod").is_file() and (go_pkgs := sorted({f"./{Path(p).parent.as_posix()}" if Path(p).parent.as_posix() != "." else "." for p in test_files if p.endswith(".go")})):
+        return "go test " + " ".join(go_pkgs)
+    if (py_tests := [p for p in test_files if p.endswith(".py")]):
+        runner = "pytest -q" if shutil.which("pytest") else f"{sys.executable} -m unittest"
+        return f"{runner} " + " ".join(py_tests)
+    if (repo_dir / "Cargo.toml").is_file() and any(p.endswith(".rs") for p in test_files):
+        return "cargo test --lib"
+    return None
+
+
+def _resolve_cross_test_cmd(cfg: dict, case: dict[str, Any], repo_dir: Path) -> str | None:
+    if not bool(cfg["eval"]["run_cross_tests"]):
+        return None
+    if explicit := case.get("cross_test_cmd"):
+        return str(explicit)
+    ref_diff = Path(case["ref_diff"]) if case.get("ref_diff") else None
+    return infer_cross_test_cmd(repo_dir, ref_diff)
 
 
 def add_pr_case(
@@ -773,7 +746,7 @@ def run_eval_batch(
                     cfg, run_id=run_id, slug=slug, batch_id=batch_id,
                     ref_json_path=Path(case["ref_json"]) if case.get("ref_json") else None,
                     ref_diff_path=Path(case["ref_diff"]) if case.get("ref_diff") else None,
-                    repo_dir=repo_dir, cross_test_cmd=case.get("cross_test_cmd"),
+                    repo_dir=repo_dir, cross_test_cmd=_resolve_cross_test_cmd(cfg, case, repo_dir),
                 )
             except Exception as exc:
                 err = str(exc)

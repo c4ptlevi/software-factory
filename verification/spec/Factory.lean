@@ -26,13 +26,14 @@ inductive Stage where
   deriving DecidableEq, Repr
 
 inductive Outcome where
-  | ok        -- stage and its guardrails passed (or stage is disabled)
-  | fail      -- stage/validation guardrails failed
-  | minor     -- verify review found non-blocking issues: one pass back to code, ignored thereafter
-  | critical  -- verify review found critical issues: loop back to code with feedback
-  | redesign  -- fundamental design defect: go straight back to design
-  | feedback  -- watch: a reviewer asked for a change on the PR
-  | timeout   -- hard session wall-clock timebound reached
+  | ok          -- stage and its guardrails passed (or stage is disabled)
+  | fail        -- stage/validation guardrails failed
+  | minor       -- verify review found non-blocking issues: one pass back to code, ignored thereafter
+  | critical    -- verify review found critical issues: loop back to code with feedback
+  | planDefect  -- verify detected a frozen-plan defect: route straight to acceptance
+  | redesign    -- fundamental design defect: go straight back to design
+  | feedback    -- watch: a reviewer asked for a change on the PR
+  | timeout     -- hard session wall-clock timebound reached
   deriving DecidableEq, Repr
 
 inductive Effect where
@@ -73,9 +74,9 @@ def Stage.coded : Stage → Bool
 def afterPublish (L : Limits) (s : St) : Stage :=
   if s.rev < L.maxRounds then .watch else .done
 
-def replan (L : Limits) (s : St) : St × Effect :=
+def replan (L : Limits) (s : St) (target : Stage := .design) : St × Effect :=
   if s.replans < L.maxReplans then
-    ({ s with stage := .design, iter := 0, reviewLoops := 0, replans := s.replans + 1, verified := false }, .replan)
+    ({ s with stage := target, iter := 0, reviewLoops := 0, replans := s.replans + 1, verified := false }, .replan)
   else if 0 < s.rev then
     ({ s with stage := afterPublish L s, iter := 0, reviewLoops := 0 }, .abandonRevision)
   else
@@ -109,6 +110,7 @@ def step (L : Limits) (s : St) (o : Outcome) : St × Effect :=
       if s.reviewLoops < L.maxReviewLoops then
         ({ s with stage := .code, iter := 0, reviewLoops := s.reviewLoops + 1, verified := false }, .none)
       else replan L s
+  | .verify, .planDefect => replan L s .acceptance
   | .design, .fail | .acceptance, .fail | .code, .fail | .verify, .fail =>
       if s.iter + 1 < L.tries s.stage.budget then ({ s with stage := s.stage.budget, iter := s.iter + 1 }, .none)
       else replan L s
@@ -147,8 +149,8 @@ def measure (L : Limits) (s : St) : Nat × Nat × Nat × Nat :=
 abbrev Lt : Nat × Nat × Nat × Nat → Nat × Nat × Nat × Nat → Prop :=
   Prod.Lex (· < ·) (Prod.Lex (· < ·) (Prod.Lex (· < ·) (· < ·)))
 
-theorem replan_decreases (L : Limits) (s : St) (hl : s.stage.loop = true) :
-    Lt (measure L (replan L s).1) (measure L s) := by
+theorem replan_decreases (L : Limits) (s : St) (hl : s.stage.loop = true) (target : Stage := .design) :
+    Lt (measure L (replan L s target).1) (measure L s) := by
   rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
   cases stage <;> simp [Stage.loop] at hl <;>
     simp only [replan, afterPublish, Stage.coded, measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def] <;>
@@ -170,6 +172,16 @@ theorem step_decreases (L : Limits) (s : St) (o : Outcome) (h : s.stage ≠ .don
       cases stage <;> simp at h <;>
         simp only [step, afterPublish, measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def] <;>
         (repeat' split) <;> simp_all <;> omega
+  | planDefect =>
+      rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
+      cases stage <;> simp at h <;> simp only [step]
+      · exact replan_decreases L _ rfl
+      · exact replan_decreases L _ rfl
+      · exact replan_decreases L _ rfl
+      · exact replan_decreases L _ rfl .acceptance
+      · simp only [measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; simp_all <;> omega
+      · simp only [afterPublish, measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; split <;> simp_all <;> omega
+      · simp only [measure, replanRank, Stage.loop, pot, Lt, Prod.lex_def]; simp_all <;> omega
   | redesign =>
       rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
       cases stage <;> simp at h <;> simp only [step]
@@ -291,6 +303,13 @@ theorem verify_minor_ignored_after_first_loop (L : Limits) (s : St) (hs : s.stag
   have hne : rloops ≠ 0 := Nat.ne_of_gt h1
   simp_all [step]
 
+theorem verify_plan_defect_routes_to_acceptance (L : Limits) (s : St) (hs : s.stage = .verify)
+    (hb : s.replans < L.maxReplans) :
+    step L s .planDefect =
+      ({ s with stage := .acceptance, iter := 0, reviewLoops := 0, replans := s.replans + 1, verified := false }, .replan) := by
+  rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
+  simp_all [step, replan]
+
 theorem verify_ok_enters_compact_pr (L : Limits) (s : St) (hs : s.stage = .verify) :
     step L s .ok = ({ s with stage := .compactPr, iter := 0, verified := true }, .none) := by
   rcases s with ⟨stage, iter, rloops, replans, rev, verified⟩
@@ -354,7 +373,7 @@ def Stage.name : Stage → String
 
 def Outcome.name : Outcome → String
   | .ok => "ok" | .fail => "fail" | .minor => "minor" | .critical => "critical"
-  | .redesign => "redesign" | .feedback => "feedback" | .timeout => "timeout"
+  | .planDefect => "plan_defect" | .redesign => "redesign" | .feedback => "feedback" | .timeout => "timeout"
 
 def Effect.name : Effect → String
   | .none => "none" | .replan => "replan" | .rollback => "rollback"
@@ -380,7 +399,7 @@ def grid : List String := Id.run do
           for replans in List.range 3 do
             for rev in List.range 3 do
               for verified in [false, true] do
-                for o in [Outcome.ok, .fail, .minor, .critical, .redesign, .feedback, .timeout] do
+                for o in [Outcome.ok, .fail, .minor, .critical, .planDefect, .redesign, .feedback, .timeout] do
                   let s : St := ⟨stage, iter, rloops, replans, rev, verified⟩
                   let (t, e) := step L s o
                   out := s!"step {td} {ta} {tc} {tm} {mrl} {mr} {mo} {s.show} {o.name} -> {t.show} {e.name}" :: out

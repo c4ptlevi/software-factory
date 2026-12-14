@@ -24,9 +24,9 @@ def after_publish(lim: dict, s: dict) -> str:
     return "watch" if s["rev"] < lim["max_rounds"] else "done"
 
 
-def replan(lim: dict, s: dict) -> tuple[dict, str]:
+def replan(lim: dict, s: dict, target: str = "design") -> tuple[dict, str]:
     if s["replans"] < lim["max_replans"]:
-        return {**s, "stage": "design", "iter": 0, "review_loops": 0,
+        return {**s, "stage": target, "iter": 0, "review_loops": 0,
                 "replans": s["replans"] + 1, "verified": False}, "replan"
     if 0 < s["rev"]:
         return {**s, "stage": after_publish(lim, s), "iter": 0, "review_loops": 0}, "abandon_revision"
@@ -60,6 +60,8 @@ def step(lim: dict, s: dict, o: str) -> tuple[dict, str]:
                 return {**s, "stage": "code", "iter": 0,
                         "review_loops": s["review_loops"] + 1, "verified": False}, "none"
             return {**s, "stage": "compact-pr", "iter": 0, "verified": True}, "none"
+        if stage == "verify" and o == "plan_defect":
+            return replan(lim, s, "acceptance")
         if stage == "verify" and o == "critical":
             if s["review_loops"] < lim["max_review_loops"]:
                 return {**s, "stage": "code", "iter": 0,

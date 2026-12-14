@@ -63,9 +63,17 @@ def main() -> int:
         return _finish(2_000_000_000, 12_000, 400, 8_000)
 
     if head.startswith("# Stage: acceptance"):
-        (cwd / "test_goal.py").write_text(
-            "import app\nassert app.add(2, 3) == 5, 'add failed'\n", encoding="utf-8"
-        )
+        acc_file = fdir / "fake_acc_runs.txt"
+        an = int(acc_file.read_text(encoding="utf-8")) + 1 if acc_file.exists() else 1
+        acc_file.write_text(str(an), encoding="utf-8")
+        if scenario == "plan_defect_stall" and an == 1:
+            (cwd / "test_goal.py").write_text(
+                "import app\nassert app.add(2, 3) == 999, 'broken frozen check'\n", encoding="utf-8"
+            )
+        else:
+            (cwd / "test_goal.py").write_text(
+                "import app\nassert app.add(2, 3) == 5, 'add failed'\n", encoding="utf-8"
+            )
         checks = [
             {"id": "goal-add", "cmd": f'"{sys.executable}" test_goal.py', "goal": True, "expect_baseline": "fail"},
             {"id": "existing-guard", "cmd": f'"{sys.executable}" test_existing.py', "kind": "regression",
@@ -120,6 +128,13 @@ def main() -> int:
         return _finish(1_000_000_000, 8_000, 250, 5_000)
 
     if head.startswith("# Stage: verify (step: review"):
+        if scenario == "review_crash_once":
+            rc_file = fdir / "fake_review_runs.txt"
+            rn = int(rc_file.read_text(encoding="utf-8")) + 1 if rc_file.exists() else 1
+            rc_file.write_text(str(rn), encoding="utf-8")
+            if rn == 1:
+                print("simulated review crash", file=sys.stderr)
+                return 1
         # Create a throwaway scratch file outside .factory/ to verify engine cleans worktree!
         (cwd / "scratch_review_probe.tmp").write_text("should be discarded\n", encoding="utf-8")
         code_text = (cwd / "app.py").read_text(encoding="utf-8") if (cwd / "app.py").exists() else ""
