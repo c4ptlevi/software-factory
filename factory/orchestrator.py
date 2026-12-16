@@ -472,7 +472,9 @@ class Factory:
             return "fail"
         if snap is not None:
             cur_wt = {k: (base64.b64encode(v).decode("ascii") if v is not None else None) for k, v in self.git.snapshot_worktree().items()}
-            if cur_wt == snap["worktree"] and (read_text(self.repo_dir / snap["plan_path"], "") or "") == snap["plan_raw"]:
+            if (cur_wt == snap["worktree"]
+                    and (read_text(self.repo_dir / snap["plan_path"], "") or "") == snap["plan_raw"]
+                    and read_text(self.repo_dir / ".factory/extra_checks.json") == snap.get("extra_checks_raw")):
                 self._compact_snap_path().unlink(missing_ok=True)
                 self._set_compact("unchanged", snap, reason="already minimal")
                 self._note_attempt("compact-pr", "ok", "already compact")
