@@ -414,6 +414,18 @@ def _diagnostics(rows: Iterator[dict], *, timeline: bool = False) -> dict:
     }
 
 
+def run_models(cfg: dict, run_id: str) -> dict[str, list[str]]:
+    """Group stages by the model recorded for each invocation, including resumed runs."""
+    models: dict[str, list[str]] = {}
+    with suppress(sqlite3.Error, OSError), _connect(cfg) as con:
+        for model, stage in con.execute(
+            "SELECT model, stage FROM sessions WHERE run_id=? AND model != '' GROUP BY model, stage ORDER BY MIN(started_at)",
+            (run_id,),
+        ):
+            models.setdefault(model, []).append(stage)
+    return models
+
+
 def run_usage(cfg: dict, run_id: str, *, total_elapsed_sec: float | None = None,
               include_trace: bool = True) -> dict:
     """Aggregate total tokens, AI credits, premium requests, duration, and per-phase distribution for one run."""

@@ -1,6 +1,7 @@
 ---
 name: lean-proving
-description: Prove or refute state-machine invariants, arithmetic/bounds safety, permission tables, algebraic roundtrips, or refactor/fix equivalence in Lean 4 core (`lean <file>.lean`) with approximation ledger, non-vacuity checks, axiom audits, and differential/native replay. Optional—use in any stage when formal proof adds real rigor.
+brief: embedded
+description: Use Lean 4 to explore, refute or prove invariants of state machines, bounds, permission tables, roundtrips, fast paths and refactors. Pair executable models with native replay in any language.
 ---
 # Lean 4 proving & refutation (state machines, invariants & equivalence)
 
@@ -17,7 +18,7 @@ Tests sample executions; Lean 4 checks **every reachable state and input** — a
   - **Thread interleavings, deadlocks, wakeups, liveness/fairness, crash recovery:** use TLA+/TLC or `adversarial-stress-testing` (pair with Lean only for the pure arithmetic/algorithm inside an atomic step; never collapse read-modify-write into one atomic step unless real code is atomic).
   - **Bounded sequential Rust (`unsafe`/OOB/overflow):** prefer Kani if installed; use Lean for unbounded/cross-language proofs.
   - **Simple sequential code where executing real code suffices:** use `property-and-differential-testing`.
-  - **Performance, leaks, UI/DOM, plain I/O or config glue:** skip formal modeling.
+  - **Performance:** benchmark speed natively and model the fast path's semantic equivalence in Lean. For UI, I/O and configuration, look for a pure decision rule or transition inside the integration.
 
 ## 2. Disciplined proving workflow (Refute → Freeze → Prove → Audit → Bridge)
 
@@ -34,6 +35,8 @@ Tests sample executions; Lean 4 checks **every reachable state and input** — a
    - Run `lean .factory/scratch/<Name>.lean` — must exit `0` with **zero** `sorry`, `admit`, `native_decide`, or custom `axiom`.
    - Check `#print axioms <theorem_name>` — allow **only** standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
    - Pair with a differential test (or native counterexample test) checking the real implementation agrees with the Lean `def` over boundary + grid/seeded inputs.
+
+<!-- end-stage-brief -->
 
 ## 3. Core proof patterns (Lean 4 core)
 

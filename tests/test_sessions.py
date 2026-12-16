@@ -624,6 +624,8 @@ class SessionEngineEdgeTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertTrue(sess["log"][-1]["ok"])
         self.assertIn("Skill skip:", calls[0]["prompt"])
+        self.assertIn("Embedded lean-proving workflow", calls[0]["prompt"])
+        self.assertIn("Disciplined proving workflow", calls[0]["prompt"])
         warning = next(c.args[0] for c in log.call_args_list if "confirmed load" in c.args[0])
         self.assertIn("empirical-experimentation", warning)
         self.assertIn("security-review", warning)

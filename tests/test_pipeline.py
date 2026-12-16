@@ -72,6 +72,13 @@ class PipelineEndToEndTest(unittest.TestCase):
         self.assertIn("int(a) + int(b)", state["_app_py"])
         self.assertFalse(state["_scratch_exists"], "review scratch files must be discarded")
         self.assertNotIn("Lean", state["_pr_body"])
+        self.assertIn("Return the sum instead of a constant.", state["_pr_body"])
+        self.assertIn("Use native addition.", state["_pr_body"])
+        self.assertIn("Adding 2 and 3 returns 5 | Failed | Passed", state["_pr_body"])
+        self.assertIn("GitHub Copilot CLI", state["_pr_body"])
+        self.assertIn("implementation", state["_pr_body"])
+        self.assertNotIn("Verdict", state["_pr_body"])
+        self.assertEqual(state["published_artifacts"]["review_verdict"], "approve")
         heads = [c["prompt_head"] for c in calls]
         self.assertTrue(any("step: review" in h for h in heads))
         # End-of-run telemetry tracks cumulative time, tokens, AI credits, and phase distribution

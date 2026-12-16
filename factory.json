@@ -58,7 +58,7 @@
       "enabled": true,
       "brief": "acceptance.md",
       "agent": "factory-acceptance",
-      "skills": ["verification-evidence-plan", "property-and-differential-testing", "adversarial-stress-testing", "security-review", "playwright-browser-testing"],
+      "skills": ["verification-evidence-plan", "property-and-differential-testing", "adversarial-stress-testing", "security-review", "playwright-browser-testing", "lean-proving"],
       "model": null,
       "reasoning_effort": null,
       "timeout_min": 150,
@@ -254,6 +254,7 @@
     "allowed_associations": ["OWNER", "MEMBER", "COLLABORATOR"],
     "allow_pr_author": true,
     "respond_to_bots": false,
+    "inline_review_bot_ids": [175728472],
     "check_ci": true,
     "max_check_reruns": 2
   },

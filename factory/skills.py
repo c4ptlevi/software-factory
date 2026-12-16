@@ -10,17 +10,27 @@ from .util import parse_frontmatter, read_text
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 
-def skill_instructions(names: Collection[str]) -> str:
-    if not names:
-        return ""
-    return (
-        "**Required skill check for this stage (including retries and forks):** " + ", ".join(names) + ".\n"
+def skill_instructions(names: Collection[str], seeds: Path) -> tuple[str, list[str]]:
+    """Inline designated factory playbooks without treating them as agent tool calls."""
+    embedded = {}
+    for name in names:
+        if not NAME_RE.fullmatch(name):
+            continue
+        meta, body = parse_frontmatter(read_text(seeds / name / "SKILL.md", "") or "")
+        if meta and meta.get("brief") == "embedded":
+            embedded[name] = body.partition("<!-- end-stage-brief -->")[0].strip()
+    remaining = [name for name in names if name not in embedded]
+    instructions = (
+        "**Required skill check for this stage (including retries and forks):** " + ", ".join(remaining) + ".\n"
         "Before the relevant work, invoke each matching playbook with the `skill` tool and apply it. "
         "Descriptions are not the playbooks. Reassess when the scope changes. Do not reload an active skill.\n"
         "For each listed name not newly loaded, emit one plain progress line `Skill skip: name - specific reason` "
         "(including already active, unavailable, or why another check suffices). Keep these lines out of "
         "artifacts and the final response. Repository-specific skills are optional.\n\n"
-    )
+    ) if remaining else ""
+    for name, workflow in embedded.items():
+        instructions += f"## Embedded {name} workflow (already supplied; no skill call or skip line needed)\n{workflow}\n\n"
+    return instructions, list(embedded)
 
 
 def discover_skills(*roots: Path) -> dict[str, dict]:

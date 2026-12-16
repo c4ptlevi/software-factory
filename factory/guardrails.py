@@ -14,7 +14,7 @@ from typing import Callable
 from . import ui
 from .config import factory_env
 from .control import baseline_verdict
-from .util import extract_json, merged_env, read_json, read_text, run_cmd, tail, write_json, write_text
+from .util import extract_json, merged_env, read_json, read_text, redact, run_cmd, tail, write_json, write_text
 from .vcs import TEST_PATH_RE, Git, Task
 
 
@@ -29,6 +29,7 @@ class GuardrailContext:
     remaining_fn: Callable[[], float] | None = None
     last_message: str = ""
     replan: bool = False
+    original_goal: str = ""
 
 
 @dataclass
@@ -82,6 +83,19 @@ def check_plan_valid(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
               if not isinstance(chk, dict) or not chk.get("id") or not chk.get("cmd")]
     if g.get("require_goal_check", True) and not any(isinstance(c, dict) and _is_goal(c) for c in plan["checks"]):
         errors.append("plan needs at least one goal check (set '\"goal\": true' written from the task)")
+    if ctx.original_goal and not errors:
+        ids = [c["id"] for c in plan["checks"]]
+        if len(set(ids)) != len(ids):
+            errors.append("check IDs must be unique")
+        goal = " ".join(ctx.original_goal.split())
+        for check in filter(_is_goal, plan["checks"]):
+            source, expected = check.get("reproduction"), check.get("expected")
+            if not isinstance(source, str) or not source.strip() or " ".join(source.split()) not in goal:
+                errors.append(f"{check['id']}: reproduction must quote the original task or issue follow-up")
+            if not isinstance(expected, str) or not expected.strip():
+                errors.append(f"{check['id']}: specify the expected observable outcome")
+            if check.get("allow_skip") or _is_guard(check) or check.get("expect_baseline", "fail") != "fail":
+                errors.append(f"{check['id']}: use a non-skippable fail-first goal, not a regression guard")
     if errors:
         return GuardrailResult(False, "plan_valid", "fail", "; ".join(errors))
     return GuardrailResult(True, "plan_valid", "ok", f"{len(plan['checks'])} valid check(s)")
@@ -106,8 +120,13 @@ def check_compact_pr_plan(ctx: GuardrailContext, _arg: str = "") -> GuardrailRes
     plan_path = _gcfg(ctx, "plan_valid")["plan_path"]
     snap = read_json(ctx.repo_dir / ".factory/state/compact_pr_snap.json", {}) or {}
     before, now = snap.get("plan") or {}, _load_plan(ctx)
+    if before.get("publication") != now.get("publication"):
+        return GuardrailResult(False, "compact_pr_plan", "fail", "cannot change frozen publication rules")
     cur = {c["id"]: c for c in now.get("checks", []) if isinstance(c, dict) and "id" in c}
     prot = [c for c in before.get("checks", []) if isinstance(c, dict) and "id" in c and _is_protected(c)]
+    for check in filter(_is_goal, prot):
+        if check.get("reproduction") and cur.get(check["id"]) != check:
+            return GuardrailResult(False, "compact_pr_plan", "fail", f"cannot change reproduction: {check['id']}")
     if bad_guards := [c["id"] for c in prot if _is_guard(c) and (c["id"] not in cur or cur[c["id"]].get("cmd") != c.get("cmd") or not _is_protected(cur[c["id"]]))]:
         return GuardrailResult(False, "compact_pr_plan", "fail", f"protected guard check(s) altered or removed: {', '.join(bad_guards)}")
     if bad_goals := [c["id"] for c in prot if _is_goal(c) and (c["id"] not in cur or not _is_goal(cur[c["id"]]))]:
@@ -284,7 +303,7 @@ def check_baseline(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
     g, plan = _gcfg(ctx, "baseline"), _load_plan(ctx)
     checks = plan.get("checks", [])
     if g["skip_full_tier"]:
-        checks = [c for c in checks if str(c.get("tier", "fast")).lower() != "full"]
+        checks = [c for c in checks if str(c.get("tier", "fast")).lower() != "full" or c.get("reproduction")]
     has_wip = ctx.replan and bool(set(ctx.git.changed_files(ctx.base_sha)) - set(plan.get("freeze_paths", [])))
     by_id = {c["id"]: c for c in checks if isinstance(c, dict) and c.get("id")}
     rows = _run_batch(ctx, checks)
@@ -371,9 +390,9 @@ def check_commands(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
                 cache[r["id"]] = {"fp": fp, "cmd": r["cmd"], "sig": _check_sig(by_id[r["id"]]), "row": r}
         write_json(cache_path, cache)
 
-    evidence = {"passed": bool(rows) and all(r["passed"] for r in rows), "checks": rows}
+    evidence = {"passed": bool(rows) and all(r["passed"] for r in rows), "checks": rows,
+                "tree": fp or _worktree_fp(ctx)}
     write_json(ctx.repo_dir / g["evidence_path"], evidence)
-    evidence["tree"] = fp
     failed = [r for r in rows if not r["passed"] and not r.get("skipped")]
     if failed:
         evidence["feedback_extra"] = "\n\n".join(
@@ -439,6 +458,28 @@ def check_diff_budget(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
     return GuardrailResult(True, "diff_budget", "ok", f"diff {tf} files / {tl} lines (prod {pf} files / {pl} lines)")
 
 
+def resolution_gap(plan: dict, evidence: dict, review: dict) -> str:
+    """A passing implementation check alone cannot establish that a reported problem is fixed."""
+    resolution = review.get("resolution")
+    if not isinstance(resolution, dict):
+        return "Missing independent assessment of the original problem."
+    if resolution.get("status") != "resolved" or resolution.get("gap"):
+        return str(resolution.get("gap") or "Original problem not established as resolved.")
+    observations = resolution.get("observations")
+    goals = [c for c in plan.get("checks", []) if _is_goal(c)]
+    if not goals or not isinstance(observations, dict):
+        return "Missing reproduction checks or observed outcomes."
+    rows = {r["id"]: r for r in evidence.get("checks", [])}
+    for c in goals:
+        cid = c["id"]
+        row, observed = rows.get(cid, {}), observations.get(cid)
+        if not (c.get("reproduction") and c.get("expected") and isinstance(observed, str) and observed.strip()
+                and row.get("cmd") == c["cmd"] and row.get("passed") is True
+                and not row.get("skipped") and not row.get("timed_out")):
+            return f"{cid}: missing matching, passing reproduction evidence or independent observation."
+    return ""
+
+
 def check_review_verdict(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
     g = _gcfg(ctx, "review_verdict")
     path = ctx.repo_dir / g["path"]
@@ -453,6 +494,13 @@ def check_review_verdict(ctx: GuardrailContext, _arg: str = "") -> GuardrailResu
     missing = [k for k in g.get("required_checks", []) if k not in checks]
     if missing:
         return GuardrailResult(False, "review_verdict", "fail", f"review missing required area(s): {', '.join(missing)}")
+    resolution = data.get("resolution")
+    if ctx.original_goal and (verdict in ("approve", "minor") or
+                              (isinstance(resolution, dict) and resolution.get("status") == "plan_defect")):
+        evidence = read_json(ctx.repo_dir / _gcfg(ctx, "commands")["evidence_path"], {}) or {}
+        if gap := resolution_gap(_load_plan(ctx), evidence, data):
+            write_text(ctx.repo_dir / ".factory/feedback.md", f"# Original problem not verified\n\n{gap}\n")
+            return GuardrailResult(False, "review_verdict", "plan_defect", gap, data)
     if verdict == "approve":
         return GuardrailResult(True, "review_verdict", "ok", data.get("summary") or "review: approve", data)
     items = (
@@ -523,24 +571,170 @@ def run_guardrails(names: list[str], ctx: GuardrailContext) -> tuple[str, list[G
         ui.gate_bar(gates)
 
 
-def render_pr_body(task: Task, repo_dir: Path, *, verified: bool, changed_files: list[str]) -> str:
-    """Concise PR body: summary, validation evidence table, review summary, changed files (no Lean proof)."""
-    evidence = read_json(repo_dir / ".factory/state/evidence.json", {}) or {}
-    review = read_json(repo_dir / ".factory/review.json", {}) or {}
-    status = "Verified" if verified else "Draft (unverified)"
-    lines = [f"## Summary", "", f"{task.title}", "", f"**Status:** {status}"]
-    if task.issue_number:
-        lines.append(f"**Closes:** #{task.issue_number}")
-    checks = evidence.get("checks") or []
-    if checks:
-        lines += ["", "## Validation", "", "| Check | Result | Time |", "|---|---|---|"]
-        for c in checks:
-            lines.append(f"| `{c['id']}` | {'PASS' if c['passed'] else 'FAIL'} | {c['duration_sec']}s |")
-    if review:
-        lines += ["", "## Verification & Review", "", f"**Verdict:** `{review.get('verdict', 'n/a')}` — {review.get('summary', '')}"]
-        minor = review.get("minor") or review.get("comments") or []
-        if minor:
-            lines += ["", "Notes:"] + [f"- {m}" for m in minor[:6]]
-    if changed_files:
-        lines += ["", "## Changed Files", ""] + [f"- `{f}`" for f in changed_files[:40]]
-    return "\n".join(lines).strip() + "\n"
+def pr_guidance(repo_dir: Path) -> tuple[list[str], list[str]]:
+    """Find local GitHub PR templates and contribution guides without following external links."""
+    templates, guides = [], []
+    for folder in (repo_dir, repo_dir / ".github", repo_dir / "docs"):
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        for entry in folder.iterdir():
+            if entry.is_symlink():
+                continue
+            if entry.is_dir() and entry.name.lower() == "pull_request_template":
+                templates.extend(p.relative_to(repo_dir).as_posix() for p in entry.iterdir()
+                                 if not p.is_symlink() and p.is_file() and p.suffix.lower() in (".md", ".txt"))
+            elif entry.stem.lower() in ("pull_request_template", "contributing", "agents") and entry.is_file():
+                if entry.stem.lower() == "pull_request_template":
+                    templates.append(entry.relative_to(repo_dir).as_posix())
+                elif entry.stem.lower() == "contributing" or entry.name.lower() == "agents.md":
+                    guides.append(entry.relative_to(repo_dir).as_posix())
+    workflows = repo_dir / ".github" / "workflows"
+    if workflows.is_dir() and not workflows.is_symlink() and not workflows.parent.is_symlink():
+        for path in workflows.iterdir():
+            if path.suffix.lower() in (".yml", ".yaml") and path.is_file() and not path.is_symlink():
+                if re.search(r"pull_request(?:_target)?\b", read_text(path, "")):
+                    guides.append(path.relative_to(repo_dir).as_posix())
+    return sorted(templates), sorted(guides)
+
+
+def submission_restriction(repo_dir: Path, guides: list[str]) -> str:
+    for guide in guides:
+        policy = " ".join(read_text(repo_dir / guide, "").lower().split())
+        if re.search(r"\b(?:do not submit|do not accept|no) (?:any )?(?:ai[- ]generated (?:pull requests|prs|contributions)"
+                     r"|(?:pull requests|prs|contributions) generated by (?:ai|llms?))\b", policy):
+            return f"{guide} prohibits AI-generated submissions."
+    return ""
+
+
+def pr_publication(repo_dir: Path, *, verified: bool, draft: bool) -> tuple[str, str]:
+    """Return the reviewed title override and any reason to hold remote publication."""
+    templates, guides = pr_guidance(repo_dir)
+    if restriction := submission_restriction(repo_dir, guides):
+        return "", restriction
+    review = read_json(repo_dir / ".factory/review.json", {})
+    pr = review.get("pr") if isinstance(review, dict) else None
+    pr = pr if isinstance(pr, dict) else {}
+    if pr.get("hold"):
+        return "", redact(str(pr["hold"]))
+    if draft and pr.get("no_draft"):
+        return "", "Repository does not allow draft PRs."
+    if (templates or guides) and (not verified or pr.get("standards_checked") is not True):
+        return "", "Repository PR requirements have not been verified."
+    title = pr.get("title")
+    title = redact(" ".join(title.split())) if verified and isinstance(title, str) else ""
+    if templates:
+        selected = pr.get("template")
+        body = pr.get("body_markdown")
+        if selected not in templates or not isinstance(body, str) or not body.strip():
+            return "", "Missing reviewed PR template selection or filled body."
+        template = read_text(repo_dir / selected, "")
+        if template.strip() == body.strip():
+            return "", "PR template has not been filled in."
+        pos = 0
+        def structure(markdown: str) -> list[str]:
+            return [re.sub(r"^([-*+] )\[[xX]\]", r"\1[ ]", line.strip())
+                    for line in markdown.splitlines() if re.match(r"^(?:#{1,6}\s|[-*+] \[[ xX]\])", line.strip())]
+
+        submitted = structure(body)
+        for item in structure(template):
+            at = next((i for i in range(pos, len(submitted)) if submitted[i].startswith(item)), -1)
+            if at < 0:
+                return "", f"Missing or reordered PR template heading or checklist item: {item}"
+            pos = at + 1
+    return title, ""
+
+
+def render_pr_body(task: Task, repo_dir: Path, *, verified: bool, changed_files: list[str],
+                   models: dict[str, list[str]] | None = None, results_sha: str = "") -> str:
+    """Publish maintainer-facing text and recorded outcomes, never internal review notes or logs."""
+    root = repo_dir / ".factory"
+
+    def text(value: object) -> str:
+        return " ".join(value.split()) if isinstance(value, str) else ""
+
+    def checks(path: str) -> dict:
+        data = read_json(root / path, {})
+        rows = data.get("checks") if isinstance(data, dict) else data
+        return {c["id"]: c for c in rows if isinstance(c, dict) and c.get("id")} if isinstance(rows, list) else {}
+
+    def outcome(row: dict) -> str:
+        if row.get("skipped"):
+            return "Skipped"
+        if row.get("timed_out"):
+            return "Timed out"
+        return "Passed" if row.get("passed") else "Failed"
+
+    review = read_json(root / "review.json", {}) or {}
+    pr = review.get("pr") if isinstance(review, dict) else None
+    pr = pr if isinstance(pr, dict) and verified else {}
+    plan = {**checks("extra_checks.json"), **checks("plan.json")}
+    baseline, final = checks("state/baseline.json"), checks("state/evidence.json")
+    baseline = {cid: row for cid, row in baseline.items()
+                if cid in final and row.get("cmd") == final[cid].get("cmd")}
+    lines = ["## Summary", "", text(pr.get("summary")) or text(task.title)]
+    accepted = read_json(root / "plan.json", {}) or {}
+    resolved_issue = (verified and not resolution_gap(accepted, {"checks": list(final.values())}, review)
+                      and all(baseline.get(c["id"], {}).get("baseline_verdict") == "fails"
+                              for c in accepted.get("checks", []) if _is_goal(c)))
+    issue = f"{'Fixes' if resolved_issue else 'Refs'} #{task.issue_number}" if task.issue_number else ""
+    if issue:
+        lines += ["", issue]
+    if not verified:
+        lines += ["", "Draft: verification is incomplete."]
+
+    results = text(pr.get("results"))
+    if results:
+        lines += ["", "## Results", "", f"At `{results_sha[:12]}`: {results}" if results_sha else results]
+    elif verified:
+        resolved = [text(plan[cid].get("description")) for cid, row in final.items()
+                    if cid in plan and _is_goal(plan[cid]) and row.get("passed")
+                    and baseline.get(cid, {}).get("baseline_verdict") == "fails"]
+        if any(resolved):
+            lines += ["", "## Results", "", "Previously failing cases now pass:", "",
+                      *[f"- {description}" for description in resolved if description]]
+    decisions = pr.get("decisions")
+    if isinstance(decisions, list) and (items := [f"- {text(d)}" for d in decisions if text(d)]):
+        lines += ["", "## Design decisions", "", *items]
+    if limit := text(pr.get("limitations")):
+        lines += ["", "## Limitations", "", limit]
+
+    lines += ["", "## Verification", ""]
+    verification_start = len(lines)
+    if final:
+        lines += ["| Test coverage | Before | After |", "|---|---|---|"]
+        for cid, row in final.items():
+            description = (text(plan.get(cid, {}).get("description")) or f"`{cid}`").replace("|", r"\|")
+            before = outcome(baseline[cid]) if cid in baseline else "Not recorded"
+            lines.append(f"| {description} | {before} | {outcome(row)} |")
+    else:
+        lines.append("No local test results recorded.")
+
+    verification = "\n".join(lines[verification_start:])
+    reviewed = pr.get("body_markdown")
+    reviewed = reviewed.strip() if isinstance(reviewed, str) else ""
+    custom = reviewed or (read_text(root / "pr_body.md", "") or "").strip()
+    if custom:
+        lines = [custom]
+    elif isinstance(design := pr.get("design_markdown"), str) and design.strip():
+        appendix = ["", "<details>", "<summary>Design notes and diagrams</summary>", "",
+                    design.strip(), "", "</details>"]
+        if len("\n".join(lines + appendix)) <= 64000:
+            lines += appendix
+    attribution = ["AI-assisted development with [Software Factory]"
+                   "(https://github.com/c4ptlevi/software-factory) and GitHub Copilot CLI.", ""]
+    roles = {"design": "design", "acceptance": "test design", "code": "implementation",
+             "verify-review": "code review", "compact-pr": "refinement", "respond": "feedback"}
+    for model, stages in (models or {}).items():
+        if work := [role for stage, role in roles.items() if stage in stages]:
+            attribution.append(f"- `{text(model)}`: {', '.join(work)}")
+    if not attribution[-1]:
+        attribution.append("Model information was not recorded.")
+    if reviewed:
+        body = reviewed.replace("{{issue}}", issue).replace("{{verification}}", verification)
+        if issue and "{{issue}}" not in reviewed and f"#{task.issue_number}" not in reviewed:
+            body += "\n\n" + issue
+        if "{{ai_usage}}" in body:
+            return redact(body.replace("{{ai_usage}}", "\n".join(attribution))) + "\n"
+        lines = [body]
+    lines += ["", "## AI usage", "", *attribution]
+    return redact("\n".join(lines).strip()) + "\n"

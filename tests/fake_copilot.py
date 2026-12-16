@@ -95,7 +95,10 @@ def main() -> int:
                 "import app\nassert app.add(2, 3) == 5, 'add failed'\n", encoding="utf-8"
             )
         checks = [
-            {"id": "goal-add", "cmd": f'"{sys.executable}" test_goal.py', "goal": True, "expect_baseline": "fail"},
+            {"id": "goal-add", "cmd": f'"{sys.executable}" test_goal.py', "goal": True, "expect_baseline": "fail",
+             "reproduction": prompt.split("## Original Goal\n", 1)[1].strip().splitlines()[0],
+             "expected": "add(2, 3) returns 5",
+             "description": "Adding 2 and 3 returns 5"},
             {"id": "existing-guard", "cmd": f'"{sys.executable}" test_existing.py', "kind": "regression",
              "guard": True, "expect_baseline": "pass"},
         ]
@@ -162,6 +165,9 @@ def main() -> int:
         verdict = "critical" if has_bug else ("minor" if scenario == "always_minor" else "approve")
         review = {
             "verdict": verdict,
+            "resolution": {"status": "resolved", "observations": {"goal-add": "add(2, 3) returned 5"}},
+            "pr": {"summary": "Return the sum instead of a constant.", "decisions": ["Use native addition."],
+                   "results": "Adding 2 and 3 now returns 5."},
             "summary": (
                 "Shared-path bug found; loop back to code." if has_bug else
                 ("Minor polish items found." if verdict == "minor" else "All 6 review dimensions passed.")

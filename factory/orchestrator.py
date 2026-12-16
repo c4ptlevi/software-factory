@@ -11,11 +11,15 @@ import webbrowser
 from contextlib import suppress
 from pathlib import Path
 
-from . import control, metrics, ui
+from . import control, evals, metrics, ui
 from .config import FACTORY_ROOT, TEMPLATES_DIR, apply_env, factory_env, factory_home, seed_skills_dir
 from .copilot import AgentResult, fork_session, run_agent, session_exists, session_state_dir, valid_session_id
 from .design_html import render_design_html
-from .guardrails import GuardrailContext, GuardrailResult, _worktree_fp, evidence_digest, render_pr_body, run_guardrails
+from .guardrails import (
+    GuardrailContext, GuardrailResult, _worktree_fp, evidence_digest, pr_guidance,
+    render_pr_body, run_guardrails, submission_restriction,
+)
+from .publication import check_publication, validate_rules
 from .skills import catalog_text, skill_instructions
 from .util import (
     IS_WINDOWS, append_jsonl, extract_json, log, new_run_id, now_iso, read_json, read_text,
@@ -58,32 +62,37 @@ def _collect_pr_checks(pr: dict) -> tuple[bool, str, list[dict]]:
     return pending, head_sha, failed
 
 
-def _pr_comments(pr: dict, inline: list[dict] | None = None) -> list[dict]:
-    """Normalize PR conversation comments, review summaries, and inline diff comments."""
-    rows = [
-        (str(c.get("id") or f"{c.get('createdAt')}:{(c.get('body') or '')[:40]}"),
-         (c.get("author") or {}).get("login", ""), c.get("authorAssociation", ""), (c.get("body") or "").strip(), "")
-        for c in (pr.get("comments") or []) + (pr.get("reviews") or []) if isinstance(c, dict)
-    ] + [
-        (f"inline:{c.get('id') or c.get('created_at')}", (c.get("user") or {}).get("login", ""),
-         c.get("author_association", ""), (c.get("body") or "").strip(),
-         f"{c['path']}:{c.get('line') or c.get('original_line') or '?'}" if c.get("path") else "")
-        for c in (inline or []) if isinstance(c, dict)
-    ]
-    return [{"id": cid, "author": a, "assoc": assoc, "raw": body, "body": f"[{loc}]\n{body}" if loc else body}
-            for cid, a, assoc, body, loc in rows]
-
-
 def _collect_pr_feedback(pr: dict, inline: list[dict] | None, *, seen: set[str],
-                         allowed: set[str], allow_pr_author: bool, respond_to_bots: bool) -> list[dict]:
+                         allowed: set[str], allow_pr_author: bool, respond_to_bots: bool,
+                         inline_review_bot_ids: tuple[int, ...] = ()) -> list[dict]:
     pr_author = (pr.get("author") or {}).get("login")
-    return [
-        {"id": c["id"], "author": c["author"], "body": c["body"]}
-        for c in _pr_comments(pr, inline)
-        if c["id"] not in seen and c["raw"] and FACTORY_COMMENT_MARKER not in c["raw"]
-        and (respond_to_bots or not c["author"].endswith("[bot]"))
-        and (c["assoc"] in allowed or (allow_pr_author and c["author"] == pr_author))
-    ]
+    fresh = []
+    for kind, items in (("comment", pr.get("comments")), ("review", pr.get("reviews")), ("inline", inline)):
+        for c in items or []:
+            user = c.get("user") or c.get("author") or {}
+            author = user.get("login") or ""
+            bot = user.get("type") == "Bot" or user.get("__typename") == "Bot" or author.endswith("[bot]")
+            trusted = (c.get("author_association") or c.get("authorAssociation")) in allowed
+            finding = (kind == "inline" and c.get("path") and c.get("line") is not None
+                       and user.get("type") == "Bot" and user.get("id") in inline_review_bot_ids)
+            if not finding and ((bot and not respond_to_bots) or not (trusted or (allow_pr_author and author == pr_author))):
+                continue
+            state = c.get("state") if kind == "review" else None
+            if state in ("DISMISSED", "PENDING"):
+                continue
+            body = (c.get("body") or "").strip()
+            if FACTORY_COMMENT_MARKER in body or (not body and state != "CHANGES_REQUESTED"):
+                continue
+            key = ("inline:" if kind == "inline" else "") + str(c["id"])
+            if c.get("lastEditedAt"):
+                key += "@" + c["lastEditedAt"]
+            if state:
+                body = f"[Review: {state}]\n{body}"
+            if kind == "inline" and c.get("path"):
+                body = f"[{c['path']}:{c.get('line') or c.get('original_line') or '?'}]\n{body}"
+            if key not in seen:
+                fresh.append({"id": key, "author": author, "body": body})
+    return fresh
 
 
 def _limits(cfg: dict) -> dict:
@@ -210,6 +219,9 @@ class Factory:
         builders = {
             "stage": lambda: stage,
             "goal": lambda: self.task.goal,
+            "pr_guidance": lambda: fence_untrusted(json.dumps(dict(zip(
+                ("templates", "guides"), pr_guidance(self.repo_dir)))), "repository-pr-files"),
+            "pr_target": lambda: "update existing PR" if self.state.get("pr") else "create new PR",
             "design": lambda: read_text(fdir / "design.md", "(not written yet)") or "(not written yet)",
             "plan": lambda: read_text(fdir / "plan.json", "(not written yet)") or "(not written yet)",
             "evidence": lambda: evidence_digest(fdir / "state/evidence.json"),
@@ -247,8 +259,9 @@ class Factory:
         needed = set(re.findall(r"\$([a-zA-Z_][a-zA-Z0-9_]*)", read_text(tpl, "") or ""))
         bvars = {**self._brief_vars(label, needed - set(extra_vars or {}), stage_skills=spec.get("skills")), **(extra_vars or {})}
         stage_skills = (spec.get("skills") or []) if "skills" in needed else []
+        instructions, embedded = skill_instructions(stage_skills, seed_skills_dir(FACTORY_ROOT))
         if stage_skills:
-            bvars["skills"] = skill_instructions(stage_skills) + bvars["skills"]
+            bvars["skills"] = instructions + bvars["skills"]
         prompt = render(tpl, **bvars)
         extra_dirs = ([FACTORY_ROOT] if FACTORY_ROOT != self.repo_dir else []) + ([self.run_dir] if label == "learn" else [])
         kind = control.SESSION_STAGE.get(label, "respond")
@@ -277,6 +290,8 @@ class Factory:
                             extra_dirs=extra_dirs or None, stage_label=label,
                             heartbeat_sec=float(self.cfg["ui"]["heartbeat_min"]) * 60.0,
                             remaining_fn=self._remaining_sec, resume_session=resume)
+            if embedded:
+                res.telemetry["embedded_skills"] = embedded
             self.recorder.session(label, spec.get("agent"), res, started_at)
             if (resume and not res.ok and not res.timed_out and not res.tool_calls and not res.cheat_hits
                     and k < 2 and self._remaining_sec() > 0):
@@ -291,7 +306,7 @@ class Factory:
                 continue
             break
         if res.ok and stage_skills:
-            missing = set(stage_skills).difference(res.telemetry.get("loaded_skills", ()),
+            missing = set(stage_skills).difference(embedded, res.telemetry.get("loaded_skills", ()),
                                                    res.telemetry.get("skill_skips", ()))
             if missing:
                 log(f"{label}: skills without a confirmed load or skip reason: {', '.join(sorted(missing))}", level="warning")
@@ -502,11 +517,20 @@ class Factory:
                 return "fail"
         ctl = self.state["ctl"]
         ctx = GuardrailContext(self.repo_dir, self.git, self.state["base_sha"], self.cfg, stage,
+                               original_goal=self.task.goal,
                                step="validate" if stage == "compact-pr" else None,
                                remaining_fn=self._remaining_sec, last_message=res.last_message,
                                replan=bool(ctl.get("replans") or ctl.get("rev")
                                            or (stage == "acceptance" and any(h.get("stage") == "code" for h in self.state.get("history", [])))))
         outcome, results = run_guardrails(spec.get("guardrails", []), ctx)
+        if stage == "acceptance" and outcome == "ok" and not self.no_push and self.state.get("repo"):
+            plan = read_json(self.repo_dir / self.cfg["guardrails"]["plan_valid"]["plan_path"], {})
+            errors = validate_rules(ctx, plan)
+            if errors:
+                outcome = "fail"
+                results.append(GuardrailResult(False, "publication", "fail", "; ".join(errors)))
+            else:
+                self.state["publication_rules"] = plan["publication"]
         self.recorder.checks(results)
         final = "timeout" if self._remaining_sec() <= 0 else outcome
         if final != "ok":
@@ -576,7 +600,8 @@ class Factory:
                     write_text(self.repo_dir / ".factory/feedback.md", f"# verify.{name} failed (exit {res.exit_code})\n\n{res.stderr}\n")
                     return "fail"
             ctx = GuardrailContext(self.repo_dir, self.git, self.state["base_sha"], self.cfg, "verify",
-                                   step=name, remaining_fn=self._remaining_sec, last_message=last_msg)
+                                   step=name, remaining_fn=self._remaining_sec, last_message=last_msg,
+                                   original_goal=self.task.goal)
             outcome, results = run_guardrails(step_cfg.get("guardrails", []), ctx)
             self.recorder.checks(results)
             if name == "validate" and outcome == "fail":
@@ -752,32 +777,40 @@ class Factory:
         ctl = self.state["ctl"]
         verified = bool(ctl["verified"])
         changed = self.git.changed_files(self.state["base_sha"])
-        sha = self.git.commit_all(f"factory: {self.task.title}")
-        self.state["published_sha"] = sha or self.git.head()
-        log(f"Published commit={self.state['published_sha'][:12]}{'' if sha else ' (no new changes)'} "
-            f"verified={verified} files={len(changed)}", level="success" if verified else "warning")
-        body = (read_text(self.repo_dir / ".factory/pr_body.md", "") or "").strip() or render_pr_body(
-            self.task, self.repo_dir, verified=verified, changed_files=changed
+        body = render_pr_body(
+            self.task, self.repo_dir, verified=verified, changed_files=changed,
+            models=metrics.run_models(self.cfg, self.state["run_id"]),
+            results_sha=self.state.get("validated_sha") or "",
         )
         write_text(self.run_dir / "pr_body.md", body)
+        sha = self.git.commit_all(f"factory: {self.task.title}") or self.git.head()
+        # Retain private evaluation counts after cleanup without parsing the public PR.
+        with suppress(OSError, ValueError, TypeError, AttributeError):
+            self.state["published_artifacts"] = evals.collect_artifacts(self.repo_dir, self.run_dir)
         if not self.no_push and self.state.get("repo"):
             remote = self.state.get("push_remote") or self.cfg["publish"]["remote"]
-            self.git.push(remote, self.state["branch"], force_with_lease=bool(ctl["rev"]))
+            origin_repo = self.git.remote_repo(remote)
             gh = GitHub(self.cfg["github"]["command"], repo=self.state["repo"], cwd=self.repo_dir)
             draft = bool(self.cfg["publish"]["draft"] or not verified)
+            ctx = GuardrailContext(self.repo_dir, self.git, self.state["base_sha"], self.cfg, "publish")
+            title, workflows = check_publication(ctx, self.state, self.task, gh, origin_repo, body, draft, self.run_dir)
+            self.git.push(remote, self.state["branch"], force_with_lease=bool(ctl["rev"]))
+            if workflows and (pending := gh.pending_workflows(origin_repo, self.state["branch"], sha, workflows)):
+                raise RuntimeError(f"PR held for fork CI at {sha[:12]}: {', '.join(pending)}. Resume after success.")
             if self.state.get("pr"):
-                gh.edit_pr(self.state["repo"], self.state["pr"]["number"], body=body)
+                gh.edit_pr(self.state["repo"], self.state["pr"]["number"], title=title or None, body=body)
             else:
-                origin_repo = self.git.remote_repo(remote)
                 head_ref = (
                     f"{origin_repo.split('/')[0]}:{self.state['branch']}"
                     if origin_repo and origin_repo.lower() != self.state["repo"].lower()
                     else self.state["branch"]
                 )
                 self.state["pr"] = gh.create_pr(repo=self.state["repo"], base=self.state["base"],
-                                                head=head_ref, title=self.task.title,
+                                                head=head_ref, title=title,
                                                 body=body, draft=draft)
                 log(f"Opened PR: {self.state['pr']['url']}", level="success")
+        self.state["published_sha"] = sha
+        log(f"Publication commit={sha[:12]} verified={verified} files={len(changed)}")
         if verified and self.state["status"] != "failed":
             self.state["status"] = "published"
         return "ok"
@@ -794,38 +827,36 @@ class Factory:
             self._save()
             log(f"Requeued failed CI workflow run(s): {', '.join(run_ids)}", level="success")
             return True
-        if not self.no_push and self.git.head() != self.state["base_sha"]:
-            new_sha = self.git.bump_head()
-            remote = self.state.get("push_remote") or self.cfg["publish"]["remote"]
-            self.git.push(remote, self.state["branch"], force_with_lease=True)
-            self.state["published_sha"] = new_sha
-            reruns[rev_key] = int(reruns.get(rev_key, 0)) + 1
-            self._save()
-            log(f"Retriggered CI via force-push ({new_sha[:8]}).", level="success")
-            return True
-        log("Unable to requeue failed CI checks (rerun denied and push disabled/unavailable).", level="warning")
+        log("CI rerun unavailable; not rewriting the published commit to bypass publication checks.", level="warning")
         return False
 
     def _handle_pr_checks(self, gh: GitHub, pr: dict, seen_checks: set[str], wcfg: dict) -> str | None:
         pending, head_sha, failed = _collect_pr_checks(pr)
         pub_sha = self.state.get("published_sha") or ""
-        if pending or not failed or (pub_sha and head_sha and head_sha != pub_sha):
+        if not failed or (pub_sha and head_sha and head_sha != pub_sha):
             return None
-        sig = f"{head_sha}|" + ";".join(f"{c['name']}={c['conclusion']}@{c['completed'] or c['url']}" for c in failed)
-        if sig in seen_checks:
+        unseen = {f"{head_sha}|{c['name']}={c['conclusion']}@{c['completed']}:{c['url']}": c for c in failed}
+        failed = [c for key, c in unseen.items() if key not in seen_checks]
+        if not failed:
             return None
+
+        def handled():
+            seen_checks.update(unseen)
+            self.state["seen_checks"] = sorted(seen_checks)
+            self._save()
+
         repo = self.state["repo"]
         run_ids = list(dict.fromkeys(c["run_id"] for c in failed if c["run_id"]))
         run_info = {rid: gh.run_view(repo, rid) for rid in run_ids}
         is_stale = lambda c: c["conclusion"] == "STALE" or bool(
             c["run_id"] and head_sha and (sha := run_info.get(c["run_id"], {}).get("headSha")) and sha != head_sha
         )
-        seen_checks.add(sig)
-        self.state["seen_checks"] = sorted(seen_checks)
-        self._save()
         if all(is_stale(c) for c in failed):
+            if pending:
+                return None
             log(f"Detected {len(failed)} stale CI check(s); requeuing.", level="warning")
             self._requeue_pr_checks(gh, run_ids, wcfg)
+            handled()
             return None
         logs = {rid: gh.run_log_failed(repo, rid) for rid in run_ids}
         sections = [f"Failed PR CI checks for commit `{head_sha[:8] or '?'}`:"]
@@ -835,25 +866,37 @@ class Factory:
         for rid, txt in logs.items():
             if txt.strip():
                 sections.append(f"### Workflow run {rid} failed log\n{fence_untrusted(txt, f'ci-log-{rid}')}")
-        ci_report = "\n\n".join(sections)
+        ci_report = fence_untrusted("\n\n".join(sections), "ci-report")
         res, timed_out = self._run_agent_spec("respond", self.cfg["stages"]["respond"], {"pr_comments": ci_report})
         if timed_out:
             return "timeout"
         triage = extract_json(res.last_message if res else "") or {}
         action = str(triage.get("action") or "").lower()
+        if not res or not res.ok or action not in ("reply", "ignore", "change", "requeue"):
+            log("CI triage failed; retrying next poll.", level="warning")
+            return None
+        if action == "requeue" and pending:
+            log("Deferring CI rerun while jobs are pending.")
+            return None
         if triage.get("reply"):
             gh.comment_pr(repo, self.state["pr"]["number"], f"{str(triage['reply']).rstrip()}\n\n{FACTORY_COMMENT_MARKER}")
         if action == "change":
             write_text(self.repo_dir / ".factory/feedback.md", str(triage.get("summary") or ci_report))
+            handled()
             return "feedback"
         if action == "requeue":
             self._requeue_pr_checks(gh, run_ids, wcfg)
+        handled()
         return None
 
     def _watch(self) -> str:
         if self.no_watch or self.no_push or not self.state.get("pr") or not self.state.get("repo"):
             return "ok"
         wcfg = self.cfg["watch"]
+        _, guides = pr_guidance(self.repo_dir)
+        restriction = submission_restriction(self.repo_dir, guides)
+        if restriction:
+            log(f"Read-only watch: {restriction}", level="warning")
         gh = GitHub(self.cfg["github"]["command"], repo=self.state["repo"], cwd=self.repo_dir)
         watch_end = min(self.deadline, time.monotonic() + float(wcfg["timeout_hours"]) * 3600.0)
         seen = set(self.state.get("seen_comments", []))
@@ -862,33 +905,71 @@ class Factory:
         ui.stage_header("watch", done=self._done_stages("watch"))
         log(f"Watching {self.state['pr']['url']} (poll every {int(wcfg['interval_sec'])}s, timeout {ui.fmt_dur(max(0.0, watch_end - time.monotonic()))})")
         while time.monotonic() < watch_end:
-            pr = gh.pr_view(self.state["repo"], self.state["pr"]["number"])
+            try:
+                pr = gh.pr_view(self.state["repo"], self.state["pr"]["number"])
+            except (RuntimeError, ValueError, OSError) as exc:
+                log(f"PR poll failed; retrying next interval: {exc}", level="warning")
+                time.sleep(min(float(wcfg["interval_sec"]), max(0.0, watch_end - time.monotonic())))
+                continue
             if pr.get("state") in ("MERGED", "CLOSED"):
                 log(f"PR {self.state['pr']['url']} is {pr.get('state')} -- stopping watch.", level="success")
                 return "ok"
-            inline = gh.pr_review_comments(self.state["repo"], self.state["pr"]["number"])
+            pending, head, failed = _collect_pr_checks(pr)
+            merge = pr.get("mergeStateStatus") or "UNKNOWN"
+            conflict = pr.get("mergeable") == "CONFLICTING" or merge == "DIRTY"
+            health = {"head": head, "merge": merge, "mergeable": pr.get("mergeable"),
+                      "review": pr.get("reviewDecision") or "", "pending": pending,
+                      "failed": [c["name"] for c in failed]}
+            if health != self.state.get("watch_health"):
+                self.state["watch_health"] = health
+                self._save()
+                if conflict:
+                    log(f"Merge conflict with {pr.get('baseRefName')}; manual resolution required.", level="warning")
+            try:
+                inline = gh.pr_feedback(pr)
+            except (RuntimeError, ValueError, OSError) as exc:
+                log(f"Feedback poll failed; retaining thread state and checking CI: {exc}", level="warning")
+                inline = []
+            else:
+                active = {f"inline:{c['id']}" for c in inline}
+                inactive = {key for key in seen if key.startswith("inline:") and key.split("@")[0] not in active}
+                if inactive:
+                    seen -= inactive
+                    self.state["seen_comments"] = sorted(seen)
+                    self._save()
             fresh = _collect_pr_feedback(
                 pr, inline, seen=seen, allowed=allowed,
                 allow_pr_author=bool(wcfg["allow_pr_author"]),
                 respond_to_bots=bool(wcfg["respond_to_bots"]),
+                inline_review_bot_ids=tuple(wcfg["inline_review_bot_ids"]),
             )
-            if fresh:
-                for c in fresh:
-                    seen.add(c["id"])
-                self.state["seen_comments"] = sorted(seen)
-                self._save()
+            log(f"Watch poll: {len(pr.get('comments') or [])} comments, {len(pr.get('reviews') or [])} reviews, "
+                f"{len(inline)} active inline; {len(fresh)} new eligible; CI: {len(failed)} failed"
+                f"{', still pending' if pending else ''}; review: {health['review'] or 'none'}; "
+                f"merge: {merge} ({health['mergeable'] or 'UNKNOWN'}).")
+            if head and self.state.get("published_sha") and head != self.state["published_sha"]:
+                log("Remote PR head changed; reattach before acting on the new code.", level="warning")
+                fresh = []
+            if fresh and not restriction:
                 fb = "\n\n".join(f"From @{c['author']}:\n{fence_untrusted(c['body'], 'pr-comment')}" for c in fresh)
                 res, timed_out = self._run_agent_spec("respond", self.cfg["stages"]["respond"], {"pr_comments": fb})
                 if timed_out:
                     return "timeout"
                 triage = extract_json(res.last_message if res else "") or {}
-                if triage.get("reply"):
-                    reply = str(triage["reply"]).rstrip()
-                    gh.comment_pr(self.state["repo"], self.state["pr"]["number"], f"{reply}\n\n{FACTORY_COMMENT_MARKER}")
-                if triage.get("action") == "change":
-                    write_text(self.repo_dir / ".factory/feedback.md", str(triage.get("summary") or fb))
-                    return "feedback"
-            elif wcfg["check_ci"] and (ci_outcome := self._handle_pr_checks(gh, pr, seen_checks, wcfg)):
+                if not res or not res.ok or triage.get("action") not in ("reply", "change", "ignore"):
+                    log("Review triage failed; retaining feedback for the next poll.", level="warning")
+                else:
+                    if triage.get("reply"):
+                        reply = str(triage["reply"]).rstrip()
+                        gh.comment_pr(self.state["repo"], self.state["pr"]["number"], f"{reply}\n\n{FACTORY_COMMENT_MARKER}")
+                    if triage["action"] == "change":
+                        write_text(self.repo_dir / ".factory/feedback.md", str(triage.get("summary") or fb))
+                    seen.update(c["id"] for c in fresh)
+                    self.state["seen_comments"] = sorted(seen)
+                    self._save()
+                    if triage["action"] == "change":
+                        return "feedback"
+            if not restriction and wcfg["check_ci"] and (ci_outcome := self._handle_pr_checks(gh, pr, seen_checks, wcfg)):
                 return ci_outcome
             sleep_s = min(float(wcfg["interval_sec"]), max(0.0, watch_end - time.monotonic()))
             if sleep_s <= 0:

@@ -24,10 +24,10 @@ flowchart LR
 | **verify** | `validate` → `factory-reviewer` | Converged verification stage: **(1) `validate`** runs deterministic guardrails (`freeze`, `protect_existing_tests`, `diff_budget`, tiered `commands` with tree-hash caching, fail-fast fast→full tiers, lossless logs, and flaky-guard retry), and on pass (`commit_on_pass`) checkpoint-commits the validated changes (excluding `.factory/`) as `state.validated_sha`; **(2) `review`** runs adversarial stress-testing and multi-aspect code review of that latest commit's diff (`.factory/review.json`, optional Mermaid diagrams) and restores any throwaway probe edits back to the committed `HEAD` (`git.restore_worktree`). |
 | **compact-pr** | `factory-compactor` | Rollback-safe pass after `verify` passes (`verified = true`). Skipped when production diff is `<= min_prod_lines` (default 40) **and** total diff is `<= min_total_lines` (default 100). Shrinks bloated code and newly added tests (`freeze` is lifted here) while `compact_pr_plan` keeps goal/guard checks intact and verifies any edited goal tests still fail on unpatched base production code. Any failure or timeout rolls back to the verified snapshot and still publishes `verified = true`. |
 | **publish** | Factory engine (no agent) | Commits any remaining non-excluded changes (never `.factory/`) as `factory: <title>` on top of the `factory(validate): …` checkpoint commits (so the PR history shows those too), pushes to `factory/<run_id>`, and opens/updates the PR (draft if unverified or `publish.draft`). |
-| **watch** | `factory-responder` | Polls the PR for human review comments and failed CI checks: replies to questions, requeues stale/flaky CI runs, and triggers a revision round when reviews or real CI failures require code changes. |
+| **watch** | `factory-responder` | Checks existing, new and edited comments, submitted reviews, and unresolved current threads (including replies and reopened threads). Triages failed checks even while other jobs run. A confirmed change starts another Design round; replies and reruns stay in Watch. |
 | **learn** | `factory-librarian` | Best-effort post-run hook that distills non-obvious quirks/dead ends into class-separated bounded files (`<memory.dir>/global/<class>.md` and `repos/<repo>/<class>.md` for `setup`, `domain`, `code`, `workflow`), stage-filtered and injected into future briefs as `$lessons`. |
 
-> **Lean is optional for target repos.** Target designs and acceptance plans never require Lean specs or Lean proofs, and PR bodies never attach Lean proofs. Agents can load `.github/skills/lean-proving` in any phase whenever formal proving helps, and users can opt into the `lean_check` guardrail via `--enable-lean` or `factory.json`.
+> **Lean 4 is available without a flag.** Design, Acceptance, Code, Review and Compact PR receive the proving workflow directly. They can use scratch models for counterexamples, equivalence and native replay without requiring a completed proof or attaching it to the PR. `--enable-lean` controls a separate `lean_check` guardrail.
 
 ## Install
 
@@ -102,6 +102,16 @@ python sf.py config [--repo D:\src\my-repo]
 | `prune [--all] [--dry-run]` | Remove finished per-run git worktrees under `<home>/worktrees` and prune git worktree metadata. |
 | `eval add\|run\|analyze\|report\|diagnose\|compare\|cleanup` | Automated benchmark eval runner (`--jobs 1\|2`), safe repo cleanup (preserving build caches), deterministic limits/gap tracking, and no-scoring Factory-vs-Reference PR diff diagnosis. |
 
+### Pull request descriptions
+
+**Repository rules come first.** Design and Acceptance inspect contribution guides, templates, AGENTS.md and PR workflows. Acceptance translates the target's requirements into `publication` rules in the frozen plan, each with a file, quote, rule type and value. Review checks for omissions and supplies the title and filled Markdown. The [acceptance contract](factory/templates/acceptance.md) lists supported rules. Use `hold` for requirements needing human judgment or unsupported evidence.
+
+Before pushing, the factory verifies the plan, final tree, check results and actual PR fields against these rules. Missing or stale evidence blocks remote publication. For required pre-opening fork CI, it pushes only to the fork and checks named workflows on that exact commit. If pending, resume the run after success; no PR opens until then. Watch cannot force-push to retrigger CI. Local `--no-push` previews do not certify compliance. The following format is the fallback.
+
+Nontrivial changes include a collapsible design appendix. Review adapts `design.md` into `pr.design_markdown` with GitHub-rendered Mermaid diagrams. Publish never copies the raw working document or internal review diagrams into the PR.
+
+Publish links the issue and combines the public `pr` fields from review (summary, results, design decisions and relevant limitations) with test descriptions and recorded before/after outcomes. Measurements from review are labeled with the validated commit, since later compaction may change the patch. Internal verdicts, comments, raw logs and file inventories stay out of generated descriptions. The AI usage section names Software Factory, GitHub Copilot CLI and the models recorded by stage. A custom `.factory/pr_body.md` replaces the generated narrative but retains attribution.
+
 ### Automatic run observations
 
 Each run writes `<home>/runs/<run_id>/observations.json` even when learning is disabled. The learning step gets the pre-learning snapshot. Finalization refreshes it with session usage, including learning. No stats command is needed. For later analysis use `sf stats --json` or `sf stats --run RUN_ID --json`.
@@ -144,8 +154,8 @@ Follow `events.jsonl` by `trace.attempt_id` (one-based within a run). `retry_of`
 All guardrails are declarative and opt-in via `factory.json`:
 
 - **`files_exist:<stage>`** — requires non-empty artifacts (e.g., `.factory/design.md`).
-- **`plan_valid`** — validates `.factory/plan.json` schema and requires at least one goal check written from the task.
-- **`baseline`** — runs fast-tier checks on base (goal checks must fail, guard checks must pass).
+- **`plan_valid`** — each goal check quotes the original request or reporter/maintainer follow-up in `reproduction` and states the observable `expected` result. Review checks coverage independently. A proxy or missing observation routes back to Acceptance (`plan_defect`); a remaining product failure goes back to Code. Automatic `Fixes` linkage requires matching fail-before/pass-after evidence and a resolved review.
+- **`baseline`** — runs fast-tier checks and every original reproduction, including full-tier reproductions (goal checks must fail, guard checks must pass).
 - **`freeze`** — SHA-256 locks `.factory/plan.json` and `freeze_paths` at acceptance and verifies integrity before code is accepted.
 - **`compact_pr_plan`** — keeps goal/guard checks intact during `compact-pr`, lets dead non-goal checks and verbose new tests be tightened, and re-verifies any edited goal tests still fail against unpatched base production code (preventing vacuous tests).
 - **`protect_existing_tests`** — prevents deleting lines from pre-existing test files.
@@ -173,6 +183,8 @@ Precedence: `factory.json` (all defaults) ← `factory.local.json` ← `<repo>/.
 | `sessions` | `enabled: true`. `stages.design.session: "reuse"` resumes the design session on a replan. `stages.code.session: "fork:design"` forks the design session into a code session once per design revision and resumes that fork on feedback or retries. `--fresh-sessions` (on `run`, `resume`, `watch`, and `eval run`) disables reuse. Lineage is stored in `state.json` under `sessions`. |
 | `copilot` | `model: "claude-opus-5.5"`, `deny_tools`, `extra_args`, `phase_timeout_min: 180`, `infra_retries: 3`, `echo: true` |
 | `publish`, `workspace`, `watch` | `branch_prefix: "factory/"`, `exclude_from_commit`, `fork_on_readonly: true`, `interval_sec: 120`, `timeout_hours: 24` |
+
+Watch records the head, review decision, merge status and CI failures in `state.json` under `watch_health`. `CONFLICTING` or `DIRTY` requires manual conflict resolution; `BLOCKED` alone is not a conflict. If someone pushes a different head, reattach with `sf.py watch <pr_target>` before acting on it. Author filters still apply; set `watch.inline_review_bot_ids` to `[]` to disable the exception for inline Copilot findings.
 
 ## Repository layout
 

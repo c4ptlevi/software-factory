@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import factory_home
-from .util import first_line, log, merged_env, read_text, run_cmd
+from .util import first_line, log, read_text, run_cmd
 
 ISSUE_URL_RE = re.compile(r"^https?://github\.com/([^/]+)/([^/]+)/issues/(\d+)(?:[#?].*)?$")
 PR_URL_RE = re.compile(r"^https?://github\.com/([^/]+)/([^/]+)/pull/(\d+)(?:[/#?].*)?$")
@@ -206,15 +205,6 @@ class Git:
             args.insert(1, "--force-with-lease")
         self._run(*args)
 
-    def bump_head(self) -> str:
-        """Amend HEAD with a bumped committer timestamp to retrigger CI without adding a commit."""
-        prev = int(self._run("log", "-1", "--format=%ct", check=False) or "0")
-        res = run_cmd(["git", "commit", "--amend", "--no-edit"], cwd=self.root,
-                      env=merged_env({"GIT_COMMITTER_DATE": f"{max(int(time.time()), prev + 1)} +0000"}))
-        if not res.ok:
-            raise RuntimeError(f"git commit --amend failed ({res.code}): {(res.err or res.out).strip()}")
-        return self.head()
-
 
 class GitHub:
     def __init__(self, cmd: str = "gh", repo: str | None = None, cwd: Path | None = None):
@@ -231,7 +221,7 @@ class GitHub:
 
     def issue_view(self, repo: str, number: int) -> dict:
         out = self._run("issue", "view", str(number), "-R", repo,
-                        "--json", "number,title,body,labels,url,author")
+                        "--json", "number,title,body,labels,url,author,comments")
         return json.loads(out)
 
     def create_pr(self, *, repo: str, base: str, head: str, title: str, body: str, draft: bool = False) -> dict:
@@ -265,17 +255,56 @@ class GitHub:
     def pr_view(self, repo: str, number: int) -> dict:
         out = self._run(
             "pr", "view", str(number), "-R", repo, "--json",
-            "number,title,body,state,author,comments,reviews,commits,statusCheckRollup,url,baseRefName,headRefName,headRepository,headRepositoryOwner,isCrossRepository",
+            "id,number,title,body,state,isDraft,author,commits,statusCheckRollup,url,baseRefName,headRefName,headRepository,headRepositoryOwner,isCrossRepository,mergeable,mergeStateStatus,reviewDecision",
         )
         return json.loads(out)
 
-    def pr_review_comments(self, repo: str, number: int) -> list[dict]:
-        out = self._run("api", f"repos/{repo}/pulls/{number}/comments", "--paginate", check=False)
-        try:
-            data = json.loads(re.sub(r"\]\s*\[", ",", out)) if out else []
-            return [c for c in data if isinstance(c, dict)] if isinstance(data, list) else []
-        except ValueError:
-            return []
+    def pr_feedback(self, pr: dict) -> list[dict]:
+        """Populate discussion and reviews; return comments on active threads, including replies."""
+        fields = "id body lastEditedAt authorAssociation author { login __typename ... on Bot { databaseId } }"
+        inline_fields = ("id:fullDatabaseId body lastEditedAt path line original_line:originalLine "
+                         "author_association:authorAssociation user:author { login type:__typename ... on Bot { id:databaseId } }")
+
+        def pages(node_id, kind, connection, selection):
+            query = ("query($id:ID!,$after:String) { node(id:$id) { ... on %s { "
+                     "%s(first:100,after:$after) { nodes { %s } pageInfo { hasNextPage endCursor } } } } }"
+                     % (kind, connection, selection))
+            cursor = []
+            while True:
+                data = json.loads(self._run("api", "graphql", "-f", f"query={query}", "-f", f"id={node_id}", *cursor))
+                node = data["data"]["node"]
+                if not node:
+                    raise ValueError(f"{kind} unavailable during pagination")
+                page = node[connection]
+                yield from page["nodes"]
+                if not page["pageInfo"]["hasNextPage"]:
+                    break
+                cursor = ["-f", "after=" + page["pageInfo"]["endCursor"]]
+
+        pr["comments"] = list(pages(pr["id"], "PullRequest", "comments", fields))
+        pr["reviews"] = list(pages(pr["id"], "PullRequest", "reviews", fields + " state"))
+        inline = []
+        threads = pages(pr["id"], "PullRequest", "reviewThreads",
+                        "id isResolved isOutdated comments(first:10){pageInfo{hasNextPage} nodes{" + inline_fields + "}}")
+        for thread in threads:
+            if thread["isResolved"] or thread["isOutdated"]:
+                continue
+            comments = thread["comments"]
+            nodes = (pages(thread["id"], "PullRequestReviewThread", "comments", inline_fields)
+                     if comments["pageInfo"]["hasNextPage"] else comments["nodes"])
+            inline.extend(nodes)
+        return inline
+
+    def pending_workflows(self, repo: str, branch: str, sha: str, required: list[str]) -> list[str]:
+        """Require the latest push run of each named workflow on the exact fork revision."""
+        out = self._run("api", "--method", "GET", f"repos/{repo}/actions/runs",
+                        "-f", f"branch={branch}", "-f", f"head_sha={sha}", "-f", "event=push", "-F", "per_page=100")
+        latest = {}
+        for run in json.loads(out)["workflow_runs"]:
+            if run["head_sha"] == sha and run["head_branch"] == branch and run["event"] == "push":
+                latest.setdefault(run["name"], run)
+        return [name for name in required if latest.get(name, {}).get("conclusion") != "success"
+                or latest[name]["status"] != "completed"]
 
     def run_view(self, repo: str, run_id: str) -> dict:
         out = self._run("run", "view", str(run_id), "-R", repo, "--json", "headSha,status,conclusion,name,url", check=False)
@@ -341,6 +370,11 @@ def load_task(target: str, cfg: dict, *, cwd: Path | None = None) -> Task:
         title = data.get("title") or f"Issue #{num}"
         body = data.get("body") or ""
         goal = f"# {title}\n\nIssue: {repo}#{num}\n\n{fence_untrusted(body, f'github-issue:{repo}#{num}')}"
+        reporter = (data.get("author") or {}).get("login")
+        for comment in data.get("comments") or []:
+            login = (comment.get("author") or {}).get("login")
+            if login and (login == reporter or comment.get("authorAssociation") in ("OWNER", "MEMBER", "COLLABORATOR")):
+                goal += "\n\n" + fence_untrusted(comment.get("body") or "", f"issue-followup:{login}")
         labels = [lb.get("name", "") for lb in data.get("labels") or [] if isinstance(lb, dict)]
         return Task(title=title, goal=goal, source=f"{repo}#{num}", repo=repo,
                     issue_number=num, issue_url=data.get("url"), labels=labels)

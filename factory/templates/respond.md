@@ -31,7 +31,8 @@ Guidance:
   - Question already covered (`"why…?"`, `"is X tested?"`) → `reply` citing exact `file:line` or check ID.
   - Real gap, requested code/test/doc change, or design disagreement → `change` with a **self-contained** `summary` (the next round does not see the PR thread: list one bullet per change with `files`, expected behavior/test, and what must stay unchanged) and a short `reply` stating what will change (never claim it is already pushed).
   - Out-of-scope feature/refactor → polite `reply` suggesting a follow-up issue.
-  - Ack (`LGTM`, thanks) or bot/self comment → `ignore` (or brief `reply` for human ack).
+  - Verify inline code-review findings against the current code and tests, including findings from Copilot. Use `change` for confirmed defects; ignore stale, duplicate or unsupported findings. Do not send courtesy replies to bots.
+  - Ack (`LGTM`, thanks), bot chatter or self comment → `ignore` (or brief `reply` for human ack).
 - **Failed CI checks**: use `requeue` if stale, flaky, or transient runner/network/infra error unrelated to our diff; `change` if our PR caused it (cite exact failing check, file, line, and error in `summary`, leave `reply` empty); `ignore` for non-actionable external gates (e.g., missing fork secret).
 
 Do NOT run `git commit`, `git push`, or `gh`.

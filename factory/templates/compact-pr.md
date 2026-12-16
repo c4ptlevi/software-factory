@@ -9,6 +9,8 @@ $design
 ## Acceptance Plan
 $plan
 
+Keep every goal check's original reproduction, expected outcome, command and assertions intact. Never replace the reported workload with a proxy.
+
 ## Current Verified Diff Stat
 $diff_stat
 
@@ -32,7 +34,7 @@ $skills
 1. **Audit every changed/added file for waste (prod AND tests):** inspect every newly added or substantially modified file in `$diff_stat` before deciding what to keep:
    - **Production code:** remove dead code, single-use pass-through wrappers, duplicated branches, verbose control flow, unrelated formatting churn, or debug leftovers while preserving all cross-file fixes, fast paths, resource-limit guards, and edge-case invariants.
    - **Newly added tests:** parametrize / table-drive repetitive cases, collapse duplicated fixture builders onto minimal inline or reused repo fixtures, delete redundant or internal-detail tests that duplicate coverage or test deleted helpers, and fold small/standalone review-added test files into the main or existing test file where they belong.
-2. **Simplify & prove equivalence:** Use `code-simplification` for structural simplification & equivalence-proving (plus `lean-proving` for state-machine/table proofs or `property-and-differential-testing` for pure/parser differential oracles when helpful). Keep an edit only when it is simpler/clearer and behavior-preserving.
+2. **Simplify & prove equivalence:** Use `code-simplification` for structural simplification, the embedded Lean workflow for state-machine/table and refactor equivalence, and `property-and-differential-testing` for native replay. Keep an edit only when it is simpler/clearer and behavior-preserving. Preserve `publication` rules unchanged in the plan.
 3. **Hard boundaries (enforced by guardrails):**
    - **NEVER** delete lines from **pre-existing** repo test files (`protect_existing_tests`).
    - **NEVER** remove `"goal": true` or `"guard": true` checks from `.factory/plan.json`, **NEVER** alter `"guard": true` commands, and **NEVER** expand `allowed_test_updates`.

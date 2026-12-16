@@ -8,7 +8,7 @@ Write executable checks in `.factory/plan.json` (plus focused repo-native tests)
 
 ## Goal checks first (and never vacuous)
 
-- Derive `"goal": true` checks directly from **Original Goal** (not only the design), with `"expect_baseline": "fail"` so they prove the bug/missing behavior on the base commit.
+- Derive `"goal": true` checks directly from **Original Goal** and relevant follow-ups. Each must include `"reproduction"` (a verbatim task excerpt), `"expected"` (the observable outcome asserted by the command) and `"expect_baseline": "fail"`. Preserve the original interface and workload. Keep proxies diagnostic: a faster downstream stage does not prove an upstream regression is fixed.
 - Always assert the **actual positive expected value**, never only `f(a) == f(b)` (which passes vacuously if both return `None` / error / empty), and never accept "error OR success" when valid operations must succeed.
 - **Test at public seams:** observe behavior through public interfaces rather than private helpers so `compact-pr` can refactor internals cleanly without breaking frozen goal tests.
 - **Prevent mock drift:** ground every fake/mock's return values, errors, and side effects in the real dependency's code, types, or recorded output—never invent mock behavior that the real dependency cannot produce.

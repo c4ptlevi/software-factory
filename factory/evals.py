@@ -209,7 +209,7 @@ def _stage_timeout_sec(cfg: dict, stage: str) -> float:
     return float(cfg["copilot"]["phase_timeout_min"]) * 60.0
 
 
-def _collect_artifacts(repo_dir: Path | None, run_dir: Path) -> dict[str, Any]:
+def collect_artifacts(repo_dir: Path | None, run_dir: Path) -> dict[str, Any]:
     """Read `.factory/` artifacts from repo or latest run archive without mutating anything."""
     candidates: list[Path] = []
     if repo_dir and (repo_dir / ".factory").is_dir():
@@ -336,7 +336,7 @@ def score_run(
     replans = max(int(ctl.get("replans") or 0), sum(1 for h in hist if h.get("effect") == "replan"))
     rloops = max(int(ctl.get("review_loops") or 0), sum(1 for h in hist if h.get("stage") == "verify" and h.get("outcome") == "critical" and h.get("next") == "code"))
     cp = st.get("compact_pr") if isinstance(st.get("compact_pr"), dict) else {}
-    art = _collect_artifacts(repo_path, run_dir)
+    art = st.get("published_artifacts") or collect_artifacts(repo_path, run_dir)
 
     cross_exit, cross_summary = None, ""
     if cross_test_cmd and repo_path and repo_path.is_dir():
