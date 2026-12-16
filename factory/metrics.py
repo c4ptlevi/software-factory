@@ -167,15 +167,19 @@ def backfill(cfg: dict) -> tuple[int, int]:
                 con.execute(_STAGE_SQL, (rid, h.get("stage", ""), h.get("outcome", ""), h.get("next", ""),
                                          h.get("effect", ""), None, "", h.get("ts") or now_iso()))
             # Resumed/forked invocations were billed live as deltas; re-importing would merge in cumulative totals.
-            reused = {e.get("events_path") for e in ((st.get("sessions") or {}).get("log") or [])
-                      if isinstance(e, dict) and e.get("action") != "fresh"}
+            # A fresh session that is later resumed has newer cumulative totals in its session-state, so never enrich it.
+            reused_log = [e for e in ((st.get("sessions") or {}).get("log") or [])
+                          if isinstance(e, dict) and e.get("action") != "fresh"]
+            reused = {e.get("events_path") for e in reused_log}
+            reused_ids = {e.get("session_id") for e in reused_log if e.get("session_id")}
             for jf in sorted(sfile.parent.glob("*.jsonl")):
                 if jf.name == "events.jsonl" or jf.name in reused:
                     continue
                 tools, t = [], {}
                 for ln in jf.read_text(encoding="utf-8", errors="replace").splitlines():
                     _parse_event(ln, tools, False, state=t)
-                enrich_session_usage(t, chome)
+                if t.get("session_id") not in reused_ids:
+                    enrich_session_usage(t, chome)
                 res = AgentResult(int(t.get("exit_code") or 0), "", float(t.get("session_duration_ms") or 0) / 1000.0,
                                   events_path=jf, tool_calls=tools, skills=t.get("skills", []), mcps=t.get("mcps", []), telemetry=t)
                 con.execute(_SESS_SQL, _sess_params(rid, jf.stem.rsplit("-", 1)[0], "", res, st.get("created_at"), None))

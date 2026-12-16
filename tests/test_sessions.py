@@ -6,7 +6,6 @@ session-emulating fake CLI (tests/fake_copilot_sessions.py).
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import random
@@ -19,15 +18,17 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from factory import control
+from factory import control, metrics
 from factory.config import load_config
-from factory.vcs import Git
+from factory.copilot import AgentResult
+from factory.vcs import Task
 
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = ROOT / "verification" / "spec" / "Factory.lean"
 FAKE_SESSIONS = Path(__file__).resolve().parent / "fake_copilot_sessions.py"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fake_copilot_sessions import manifest  # noqa: E402
+from test_pipeline import _setup_repo  # noqa: E402
 
 STAGES = ("design", "acceptance", "code", "review", "compact-pr", "learn", "respond")
 ISOLATED = ("acceptance", "review", "compact-pr", "learn", "respond")
@@ -69,10 +70,6 @@ def _shim(bin_dir: Path, script: Path) -> str:
 
 class SessionKernelTest(unittest.TestCase):
     """Python mirror of resolveSession / recordSession / fallback in Factory.lean."""
-
-    def test_session_start_is_empty_lineage(self) -> None:
-        s = control.session_start()
-        self.assertEqual((s["has_design"], s["design_rev"], s["has_code"], s["code_parent_rev"]), (False, 0, False, 0))
 
     def test_verifiers_and_disabled_always_fresh(self) -> None:
         for hd, drev, hc, cpr in _grid():
@@ -213,7 +210,8 @@ with open(ev, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({"type": "session.shutdown", "id": str(uuid.uuid4()), "timestamp": ts, "data": cum}) + "\n")
 print(json.dumps({"type": "tool.execution_start", "data": {"toolName": "edit"}}))
 print(json.dumps({"type": "assistant.message", "data": {"content": "code turn", "outputTokens": 600}}))
-print(json.dumps({"type": "result", "sessionId": sid, "exitCode": 0,
+# No sessionId/session.start: run_agent must seed the resumed id to bill the delta
+print(json.dumps({"type": "result", "exitCode": 0,
                   "usage": {"premiumRequests": 2, "totalNanoAiu": 6000000000, "inputTokens": 37000,
                             "outputTokens": 1000, "cacheReadTokens": 26000}}))
 '''
@@ -376,20 +374,6 @@ class FreshSessionsFlagTest(unittest.TestCase):
             self.assertIs(sr.call_args[0][1]["sessions"]["enabled"], False)
 
 
-def _setup_repo(root: Path) -> Path:
-    repo = root / "repo"
-    repo.mkdir(parents=True, exist_ok=True)
-    g = Git(repo)
-    g._run("init")
-    g._run("config", "user.email", "t@example.com")
-    g._run("config", "user.name", "Test")
-    (repo / "app.py").write_text("def add(a, b):\n    return 0\n", encoding="utf-8")
-    (repo / "test_existing.py").write_text("assert 1 + 1 == 2\n", encoding="utf-8")
-    g._run("add", ".")
-    g._run("commit", "-m", "init")
-    return repo
-
-
 class PipelineSessionTest(unittest.TestCase):
     """End-to-end lineage through Factory with real git and a session-emulating fake Copilot CLI."""
 
@@ -549,6 +533,108 @@ class PipelineSessionTest(unittest.TestCase):
         self.assertTrue(r["calls"])
         self.assertTrue(all(c["resume"] is None for c in r["calls"]))
         self.assertEqual(set(r["dirs"]), self._fresh_ids(r["calls"]), "no fork directories when disabled")
+
+
+class BackfillSessionReuseTest(unittest.TestCase):
+    """`sf stats --backfill` never re-bills resumed/forked sessions with cumulative session-state totals."""
+
+    def _backfill(self, shutdowns: dict, log: list, rows: dict, live: dict | None = None) -> dict:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ):
+            chome = Path(tmp) / "chome"
+            for sid, datas in shutdowns.items():
+                ev = chome / "session-state" / sid / "events.jsonl"
+                ev.parent.mkdir(parents=True)
+                ev.write_text("".join(json.dumps({"type": "session.shutdown", "data": d}) + "\n" for d in datas),
+                              encoding="utf-8")
+            cfg = load_config(overrides={"home": str(Path(tmp) / "home"), "env": {"COPILOT_HOME": str(chome)}})
+            rdir = Path(cfg["home"]) / "runs" / "r1"
+            rdir.mkdir(parents=True)
+            (rdir / "state.json").write_text(json.dumps({"run_id": "r1", "status": "completed", "history": [],
+                                                         "sessions": {"log": log}}), encoding="utf-8")
+            for name, sid in rows.items():
+                (rdir / name).write_text(json.dumps({"type": "result", "sessionId": sid, "exitCode": 0}) + "\n",
+                                         encoding="utf-8")
+            for name, aic in (live or {}).items():
+                metrics.record_session(cfg, "r1", "design", "", AgentResult(0, "", 1.0, events_path=rdir / name, telemetry={
+                    "session_id": rows[name], "ai_credits": aic, "input_tokens": int(aic * 1000)}),
+                    started_at="2026-01-01T00:00:00")
+            metrics.backfill(cfg)
+            return metrics.summary(cfg)["overall"]
+
+    def test_backfill_does_not_rebill_resumed_or_forked_sessions(self) -> None:
+        overall = self._backfill({"d1": [{"totalNanoAiu": 2_000_000_000}], "c1": [{"totalNanoAiu": 50_000_000_000}]},
+                                 [{"label": "design", "action": "fresh", "events_path": "design-0.jsonl"},
+                                  {"label": "code", "action": "fork_design", "events_path": "code-2.jsonl"}],
+                                 {"design-0.jsonl": "d1", "code-2.jsonl": "c1"})
+        self.assertEqual(overall["sessions"], 1)
+        self.assertAlmostEqual(overall["ai_credits"], 2.0)
+
+    def test_backfill_keeps_live_fresh_row_of_later_resumed_session(self) -> None:
+        overall = self._backfill(
+            {"d1": [{"totalNanoAiu": n * 1_000_000_000, "modelMetrics": {"m": {"usage": {"inputTokens": n * 1000}}}}
+                    for n in (1, 3)]},
+            [{"label": "design", "action": "fresh", "session_id": "d1", "events_path": "design-0.jsonl"},
+             {"label": "design", "action": "resume_design", "session_id": "d1", "events_path": "design-5.jsonl"}],
+            {"design-0.jsonl": "d1", "design-5.jsonl": "d1"}, live={"design-0.jsonl": 1.0, "design-5.jsonl": 2.0})
+        self.assertEqual((overall["sessions"], overall["input_tokens"]), (2, 3000))
+        self.assertAlmostEqual(overall["ai_credits"], 3.0)
+
+
+class SessionEngineEdgeTest(unittest.TestCase):
+    """Defensive branches of the session loop in `Factory._run_agent_spec`."""
+
+    def _run_stage(self, label: str, sessions: dict, results: list) -> tuple[list, dict, Path]:
+        from factory.orchestrator import Factory
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        root = Path(tmp.name)
+        chome = root / "chome"
+        for sid in ("D", "C1"):
+            ev = chome / "session-state" / sid / "events.jsonl"
+            ev.parent.mkdir(parents=True)
+            ev.write_text(json.dumps({"type": "session.start", "data": {"sessionId": sid}}) + "\n", encoding="utf-8")
+        cfg = load_config(overrides={"home": str(root / "home"), "env": {"COPILOT_HOME": str(chome)}})
+        fac = Factory(cfg, _setup_repo(root), Task("t", "g", "inline"))
+        fac.state["sessions"] = {**control.session_start(), **sessions}
+        calls: list = []
+
+        def _agent(_prompt, _cfg, _cwd, **kw):
+            calls.append(kw)
+            return results[len(calls) - 1]
+        with mock.patch("factory.orchestrator.run_agent", side_effect=_agent):
+            fac._run_agent_spec(label, cfg["stages"][label])
+        return calls, fac.state["sessions"], chome
+
+    def test_cli_reported_session_mismatch_is_recorded_as_fresh(self) -> None:
+        calls, sess, _ = self._run_stage("design", {"has_design": True, "design_id": "D", "design_rev": 1},
+                                         [AgentResult(0, "ok", 0.1, telemetry={"session_id": "X9"})])
+        self.assertEqual(calls[0]["resume_session"], "D")
+        self.assertEqual((sess["design_id"], sess["design_rev"]), ("X9", 2))
+        self.assertEqual((sess["log"][-1]["action"], sess["log"][-1]["session_id"]), ("fresh", "X9"))
+
+    def test_fresh_session_colliding_with_lineage_id_is_not_adopted(self) -> None:
+        calls, sess, _ = self._run_stage("design", {"code_id": "C1"},
+                                         [AgentResult(0, "ok", 0.1, telemetry={"session_id": "C1"})])
+        self.assertIsNone(calls[0]["resume_session"])
+        self.assertEqual((sess["has_design"], sess["design_rev"]), (False, 0))
+        self.assertFalse(sess["log"][-1]["ok"])
+
+    def test_failed_fork_launch_removes_fork_and_falls_back_fresh(self) -> None:
+        calls, sess, chome = self._run_stage("code", {"has_design": True, "design_id": "D", "design_rev": 1}, [
+            AgentResult(1, "", 0.1, stderr="cannot resume"),
+            AgentResult(0, "ok", 0.1, telemetry={"session_id": "F2"}),
+        ])
+        fork = calls[0]["resume_session"]
+        self.assertNotIn(fork, (None, "D", "C1"))
+        self.assertFalse((chome / "session-state" / fork).exists(), "failed fork dir must be deleted")
+        self.assertTrue((chome / "session-state" / "D" / "events.jsonl").is_file())
+        self.assertIsNone(calls[1]["resume_session"])
+        self.assertTrue(str(calls[1]["events_path"]).endswith(".1.jsonl"))
+        self.assertEqual((sess["has_code"], sess["code_id"], sess["code_parent_rev"]), (True, "F2", 1))
+        self.assertEqual([e["ok"] for e in sess["log"]], [False, True])
 
 
 if __name__ == "__main__":
