@@ -10,6 +10,7 @@ from pathlib import Path
 
 from factory.config import FACTORY_ROOT, TEMPLATES_DIR, load_config, seed_skills_dir
 from factory.copilot import _parse_event, build_command, run_agent
+from factory.copilot import AgentResult
 from factory.guardrails import GuardrailContext, render_pr_body, run_guardrails
 from factory.skills import catalog_text, validate_all
 from factory.util import redact, render
@@ -32,6 +33,7 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
     def test_seed_skills_valid_and_lean_is_optional_skill(self) -> None:
         report = validate_all(seed_skills_dir(FACTORY_ROOT))
         self.assertIn("lean-proving", report)
+        self.assertIn("formal-verification", report)
         self.assertIn("playwright-browser-testing", report)
         for name, errs in report.items():
             self.assertEqual(errs, [], f"Skill {name} invalid: {errs}")
@@ -1043,15 +1045,26 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
             self.assertEqual(by_id, {"g1": True, "review-1": False})
 
             # 3) compact-pr triggers when total diff exceeds min_total_lines even if prod diff is small
+            # compact-pr uses factory-compactor (freeze lifted), triggers on total diff, and rolls back extra_checks.json
+            self.assertEqual(cfg["stages"]["compact-pr"]["agent"], "factory-compactor")
+            compactor_md = (FACTORY_ROOT / ".github/agents/factory-compactor.agent.md").read_text(encoding="utf-8")
+            self.assertIn("freeze", compactor_md.lower())
+            self.assertNotIn("respect frozen", compactor_md.lower())
             home = Path(tmp) / "home"
             fcfg = load_config(overrides={"home": str(home)})
             fac = Factory(fcfg, repo, Task("t", "g", "inline"))
             (repo / ".factory").mkdir(exist_ok=True)
             (repo / ".factory/plan.json").write_text(json.dumps(plan), encoding="utf-8")
+            ec_orig = json.dumps({"checks": [{"id": "review-keep", "cmd": "true"}]})
+            (repo / ".factory/extra_checks.json").write_text(ec_orig, encoding="utf-8")
             (repo / "test_big.py").write_text("assert True\n" * 170, encoding="utf-8")
             snap = fac._compact_snap(fcfg["stages"]["compact-pr"])
             self.assertIsNotNone(snap)
             self.assertGreater(snap["tl"], fcfg["stages"]["compact-pr"]["min_total_lines"])
+            (repo / ".factory/extra_checks.json").write_text("{}", encoding="utf-8")
+            fac.state["ctl"]["stage"] = "publish"
+            fac._apply_effect("rollback")
+            self.assertEqual((repo / ".factory/extra_checks.json").read_text(encoding="utf-8"), ec_orig)
 
             # 4) sf prune removes finished worktrees while keeping running ones
             wt_done = home / "worktrees" / "run-done"
@@ -1438,6 +1451,213 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
         for bad in (["design"], ["design="], ["bogus=m-1"]):
             with self.assertRaises(ValueError):
                 parse_stage_models(bad)
+
+    def test_commit_scoped_diff_helpers_show_only_latest_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git = _init_repo(repo)
+            root = git.head()
+
+            # Root commit (no parent) diffs against the empty tree instead of failing
+            self.assertEqual(git.commit_changed_files(root), ["app.py", "test_existing.py"])
+            self.assertIn("app.py", git.commit_diff_stat(root))
+            self.assertIn("+    return 0", git.commit_diff_text(root))
+            # sha == base (no checkpoint commit yet) -> empty, never the base commit's own diff
+            self.assertEqual(git.commit_changed_files(root, base=root), [])
+            self.assertEqual(git.commit_diff_stat(root, base=root), "")
+            self.assertEqual(git.commit_diff_text(root, base=root), "")
+
+            (repo / "app.py").write_text("def add(a, b):\n    return a + b  # C1_MARKER\n", encoding="utf-8")
+            (repo / "c1_only.py").write_text("C1_ONLY = 1\n", encoding="utf-8")
+            git._run("add", "-A")
+            git._run("commit", "-m", "C1")
+            c1 = git.head()
+            (repo / "app.py").write_text("def add(a, b):\n    return int(a) + int(b)  # C2_MARKER\n", encoding="utf-8")
+            (repo / "c2_new.py").write_text("C2_NEW = 2\n", encoding="utf-8")
+            (repo / ".factory").mkdir()
+            (repo / ".factory/notes.md").write_text("FACTORY_ONLY_MARKER\n", encoding="utf-8")
+            git._run("add", "-A")
+            git._run("commit", "-m", "C2")
+            c2 = git.head()
+            # Uncommitted / untracked worktree edits are not part of the commit's diff
+            (repo / "test_existing.py").write_text("assert True  # DIRTY_MARKER\n", encoding="utf-8")
+            (repo / "dirty.py").write_text("DIRTY_MARKER = 1\n", encoding="utf-8")
+
+            self.assertEqual(git.commit_changed_files(c1), ["app.py", "c1_only.py"])
+            self.assertEqual(git.commit_changed_files(c2, base=root), ["app.py", "c2_new.py"])
+            stat = git.commit_diff_stat(c2)
+            self.assertIn("app.py", stat)
+            self.assertIn("c2_new.py", stat)
+            for absent in ("c1_only", ".factory", "notes.md", "dirty.py", "test_existing"):
+                self.assertNotIn(absent, stat)
+            text = git.commit_diff_text(c2)
+            self.assertIn("-    return a + b  # C1_MARKER", text)
+            self.assertIn("+    return int(a) + int(b)  # C2_MARKER", text)
+            self.assertIn("+C2_NEW = 2", text)
+            for absent in ("C1_ONLY", "FACTORY_ONLY_MARKER", ".factory", "DIRTY_MARKER"):
+                self.assertNotIn(absent, text)
+            self.assertEqual(git.commit_diff_text(c2, limit=40), text[:40] + f"\n...(truncated {len(text) - 40} chars)")
+
+    def test_checkpoint_commit_and_review_cleanup_ignore_staged_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git = _init_repo(repo)
+            # A staged .factory/ artifact must never be swept into the engine's checkpoint commit
+            (repo / ".factory").mkdir()
+            (repo / ".factory/plan.json").write_text("{}", encoding="utf-8")
+            (repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            git._run("add", "-f", "--", ".factory/plan.json")
+            sha = git.commit_all("factory(validate): t")
+            self.assertTrue(sha)
+            self.assertEqual(git._run("show", "--name-only", "--format=", sha).split(), ["app.py"])
+            self.assertTrue((repo / ".factory/plan.json").is_file())
+            self.assertIsNone(git.commit_all("factory(validate): t"), "clean worktree must not create a commit")
+            self.assertEqual(git.head(), sha)
+
+            # Reviewer probes that were `git add`-ed are still discarded back to the committed HEAD
+            snap = git.snapshot_worktree()
+            self.assertEqual(snap, {})
+            (repo / "probe_staged.py").write_text("assert False\n", encoding="utf-8")
+            (repo / "app.py").write_text("# mutated probe\n", encoding="utf-8")
+            (repo / "probe_untracked.tmp").write_text("x\n", encoding="utf-8")
+            git._run("add", "--", "probe_staged.py", "app.py")
+            git.restore_worktree(snap)
+            self.assertFalse((repo / "probe_staged.py").exists())
+            self.assertFalse((repo / "probe_untracked.tmp").exists())
+            self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "def add(a, b):\n    return a + b\n")
+            self.assertEqual([ln for ln in git._run("status", "--porcelain", "-uall").splitlines() if ".factory/" not in ln], [])
+            self.assertTrue((repo / ".factory/plan.json").is_file())
+            self.assertEqual(git.head(), sha)
+
+
+class BackfillSessionReuseTest(unittest.TestCase):
+    def test_backfill_does_not_rebill_resumed_or_forked_sessions(self) -> None:
+        import os
+        from unittest import mock
+        from factory import metrics
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ):
+            chome = Path(tmp) / "chome"
+            for sid, nano in (("d1", 2_000_000_000), ("c1", 50_000_000_000)):
+                ev = chome / "session-state" / sid / "events.jsonl"
+                ev.parent.mkdir(parents=True)
+                ev.write_text(json.dumps({"type": "session.shutdown", "data": {"totalNanoAiu": nano}}) + "\n", encoding="utf-8")
+            cfg = load_config(overrides={"home": str(Path(tmp) / "home"), "env": {"COPILOT_HOME": str(chome)}})
+            rdir = Path(cfg["home"]) / "runs" / "r1"
+            rdir.mkdir(parents=True)
+            (rdir / "state.json").write_text(json.dumps({
+                "run_id": "r1", "status": "completed", "history": [],
+                "sessions": {"log": [{"label": "design", "action": "fresh", "events_path": "design-0.jsonl"},
+                                     {"label": "code", "action": "fork_design", "events_path": "code-2.jsonl"}]},
+            }), encoding="utf-8")
+            for name, sid in (("design-0.jsonl", "d1"), ("code-2.jsonl", "c1")):
+                (rdir / name).write_text(json.dumps({"type": "result", "sessionId": sid, "exitCode": 0}) + "\n", encoding="utf-8")
+            metrics.backfill(cfg)
+            overall = metrics.summary(cfg)["overall"]
+            self.assertEqual(overall["sessions"], 1)
+            self.assertAlmostEqual(overall["ai_credits"], 2.0)
+
+
+class SessionEngineEdgeTest(unittest.TestCase):
+    """Defensive branches of the session loop in `Factory._run_agent_spec` and `run_agent(resume_session=)`."""
+
+    def _fac(self, tmp: str, sessions: dict):
+        from factory import control
+        from factory.orchestrator import Factory
+        root = Path(tmp)
+        repo, chome = root / "repo", root / "chome"
+        repo.mkdir()
+        _init_repo(repo)
+        for sid in ("D", "C1"):
+            ev = chome / "session-state" / sid / "events.jsonl"
+            ev.parent.mkdir(parents=True)
+            ev.write_text(json.dumps({"type": "session.start", "data": {"sessionId": sid}}) + "\n", encoding="utf-8")
+        cfg = load_config(overrides={"home": str(root / "home"), "env": {"COPILOT_HOME": str(chome)}})
+        fac = Factory(cfg, repo, Task("t", "g", "inline"))
+        fac.state["sessions"] = {**control.session_start(), **sessions}
+        return fac, cfg, chome
+
+    def _run(self, fac, cfg, label: str, results: list):
+        from unittest.mock import patch
+        calls: list = []
+
+        def _agent(_prompt, _cfg, _cwd, **kw):
+            calls.append(kw)
+            return results[len(calls) - 1]
+        with patch("factory.orchestrator.run_agent", side_effect=_agent):
+            fac._run_agent_spec(label, cfg["stages"][label])
+        return calls, fac.state["sessions"]
+
+    def test_cli_reported_session_mismatch_is_recorded_as_fresh(self) -> None:
+        import os
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ):
+            fac, cfg, _ = self._fac(tmp, {"has_design": True, "design_id": "D", "design_rev": 1})
+            calls, sess = self._run(fac, cfg, "design", [AgentResult(0, "ok", 0.1, telemetry={"session_id": "X9"})])
+            self.assertEqual(calls[0]["resume_session"], "D")
+            self.assertEqual((sess["design_id"], sess["design_rev"]), ("X9", 2))
+            self.assertEqual((sess["log"][-1]["action"], sess["log"][-1]["session_id"]), ("fresh", "X9"))
+
+    def test_fresh_session_colliding_with_lineage_id_is_not_adopted(self) -> None:
+        import os
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ):
+            fac, cfg, _ = self._fac(tmp, {"code_id": "C1"})
+            calls, sess = self._run(fac, cfg, "design", [AgentResult(0, "ok", 0.1, telemetry={"session_id": "C1"})])
+            self.assertIsNone(calls[0]["resume_session"])
+            self.assertEqual((sess["has_design"], sess["design_rev"]), (False, 0))
+            self.assertFalse(sess["log"][-1]["ok"])
+
+    def test_failed_fork_launch_removes_fork_and_falls_back_fresh(self) -> None:
+        import os
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ):
+            fac, cfg, chome = self._fac(tmp, {"has_design": True, "design_id": "D", "design_rev": 1})
+            calls, sess = self._run(fac, cfg, "code", [
+                AgentResult(1, "", 0.1, stderr="cannot resume"),
+                AgentResult(0, "ok", 0.1, telemetry={"session_id": "F2"}),
+            ])
+            fork = calls[0]["resume_session"]
+            self.assertNotIn(fork, (None, "D", "C1"))
+            self.assertFalse((chome / "session-state" / fork).exists(), "failed fork dir must be deleted")
+            self.assertTrue((chome / "session-state" / "D" / "events.jsonl").is_file())
+            self.assertIsNone(calls[1]["resume_session"])
+            self.assertTrue(str(calls[1]["events_path"]).endswith(".1.jsonl"))
+            self.assertEqual((sess["has_code"], sess["code_id"], sess["code_parent_rev"]), (True, "F2", 1))
+            self.assertEqual([e["ok"] for e in sess["log"]], [False, True])
+
+    def test_resumed_run_without_session_start_bills_delta_on_seeded_id(self) -> None:
+        import os
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ):
+            root = Path(tmp)
+            chome = root / "chome"
+            ev = chome / "session-state" / "C1" / "events.jsonl"
+            ev.parent.mkdir(parents=True)
+            ev.write_text(json.dumps({"type": "session.shutdown", "timestamp": "2020-01-01T00:00:00Z",
+                                      "data": {"totalNanoAiu": 4_000_000_000}}) + "\n", encoding="utf-8")
+            fake = root / "resume_fake.py"
+            fake.write_text(
+                "import json, os, sys\n"
+                "sys.stdin.read()\n"
+                "sid = sys.argv[sys.argv.index('--resume') + 1]\n"
+                "p = os.path.join(os.environ['COPILOT_HOME'], 'session-state', sid, 'events.jsonl')\n"
+                "open(p, 'a', encoding='utf-8').write(json.dumps({'type': 'session.shutdown', "
+                "'data': {'totalNanoAiu': 6500000000}}) + '\\n')\n"
+                "print(json.dumps({'type': 'result', 'exitCode': 0}))\n",
+                encoding="utf-8",
+            )
+            wrap = root / ("resume_fake.cmd" if sys.platform == "win32" else "resume_fake.sh")
+            if sys.platform == "win32":
+                wrap.write_text(f'@echo off\n"{sys.executable}" "{fake}" %*\n', encoding="utf-8")
+            else:
+                wrap.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake}" "$@"\n', encoding="utf-8")
+                wrap.chmod(0o755)
+            rcfg = load_config(overrides={"env": {"COPILOT_HOME": str(chome)}})
+            rcfg["copilot"].update(command=str(wrap), echo=False, infra_retries=0)
+            res = run_agent("hi", rcfg, root, resume_session="C1", timeout_sec=60)
+            self.assertTrue(res.ok, res.stderr)
+            self.assertEqual(res.telemetry.get("session_id"), "C1")
+            self.assertAlmostEqual(res.telemetry.get("ai_credits", 0.0), 2.5)
 
 
 if __name__ == "__main__":

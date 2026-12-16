@@ -12,8 +12,8 @@ from contextlib import suppress
 from pathlib import Path
 
 from . import control, metrics, ui
-from .config import FACTORY_ROOT, TEMPLATES_DIR, apply_env, factory_home, seed_skills_dir
-from .copilot import AgentResult, run_agent
+from .config import FACTORY_ROOT, TEMPLATES_DIR, apply_env, factory_env, factory_home, seed_skills_dir
+from .copilot import AgentResult, fork_session, run_agent, session_exists, session_state_dir, valid_session_id
 from .design_html import render_design_html
 from .guardrails import GuardrailContext, GuardrailResult, _worktree_fp, evidence_digest, render_pr_body, run_guardrails
 from .skills import catalog_text
@@ -25,6 +25,7 @@ from .vcs import ACTIONS_RUN_RE, TEST_PATH_RE, Git, GitHub, Task, acquire_repo, 
 
 FACTORY_COMMENT_MARKER = "<!-- software-factory -->"
 RESUME_STAGES = ("design", "acceptance", "code", "verify", "compact-pr", "publish", "watch")
+_SESSION_MODES = {"design": "reuse", "code": "fork:design"}
 _FAIL_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "STALE", "CANCELLED"})
 
 
@@ -243,18 +244,62 @@ class Factory:
         timeout = min(float(spec.get("timeout_min", self.cfg["copilot"]["phase_timeout_min"])) * 60.0, rem)
         tpl = TEMPLATES_DIR / spec["brief"]
         needed = set(re.findall(r"\$([a-zA-Z_][a-zA-Z0-9_]*)", read_text(tpl, "") or ""))
-        bvars = {**self._brief_vars(label, needed, stage_skills=spec.get("skills")), **(extra_vars or {})}
+        bvars = {**self._brief_vars(label, needed - set(extra_vars or {}), stage_skills=spec.get("skills")), **(extra_vars or {})}
         prompt = render(tpl, **bvars)
-        ev_path = self.run_dir / f"{label}-{len(self.state['history'])}.jsonl"
-        started_at = now_iso()
+        n = len(self.state["history"])
         extra_dirs = ([FACTORY_ROOT] if FACTORY_ROOT != self.repo_dir else []) + ([self.run_dir] if label == "learn" else [])
-        res = run_agent(prompt, self.cfg, self.repo_dir, agent=spec.get("agent"),
-                        model=(parent_spec or {}).get("model") or spec.get("model"),
-                        reasoning_effort=spec.get("reasoning_effort"), timeout_sec=timeout, events_path=ev_path,
-                        extra_dirs=extra_dirs or None, stage_label=label,
-                        heartbeat_sec=float(self.cfg["ui"]["heartbeat_min"]) * 60.0,
-                        remaining_fn=self._remaining_sec)
-        metrics.record_session(self.cfg, self.run_id, label, spec.get("agent"), res, started_at=started_at)
+        kind = control.SESSION_STAGE.get(label, "respond")
+        mode = _SESSION_MODES.get(kind)
+        enabled = bool(mode) and bool(self.cfg["sessions"]["enabled"]) and spec.get("session") == mode
+        sess = self.state.get("sessions") or control.session_start()
+        home = factory_env(self.cfg).get("COPILOT_HOME")
+        action = control.resolve_session(enabled, kind, sess)
+        for k in range(3):
+            ev_path = self.run_dir / (f"{label}-{n}.jsonl" if k == 0 else f"{label}-{n}.{k}.jsonl")
+            resume, forked = None, None
+            if action == "fork_design":
+                resume = forked = fork_session(sess["design_id"], home)
+            elif action in ("resume_design", "resume_code"):
+                sid = sess["design_id" if action == "resume_design" else "code_id"]
+                resume = sid if session_exists(sid, home) else None
+            if action != "fresh" and resume is None:
+                log(f"{label}: cannot {action.replace('_', ' ')} (session missing or unreadable); falling back", level="warning")
+                sess = control.record_session(kind, action, False, "", sess)
+                action = control.session_fallback(sess, action)
+                continue
+            started_at = now_iso()
+            res = run_agent(prompt, self.cfg, self.repo_dir, agent=spec.get("agent"),
+                            model=(parent_spec or {}).get("model") or spec.get("model"),
+                            reasoning_effort=spec.get("reasoning_effort"), timeout_sec=timeout, events_path=ev_path,
+                            extra_dirs=extra_dirs or None, stage_label=label,
+                            heartbeat_sec=float(self.cfg["ui"]["heartbeat_min"]) * 60.0,
+                            remaining_fn=self._remaining_sec, resume_session=resume)
+            metrics.record_session(self.cfg, self.run_id, label, spec.get("agent"), res, started_at=started_at)
+            if (resume and not res.ok and not res.timed_out and not res.tool_calls and not res.cheat_hits
+                    and k < 2 and self._remaining_sec() > 0):
+                log(f"{label}: {action.replace('_', ' ')} {resume} failed (exit {res.exit_code}); falling back", level="warning")
+                if forked:
+                    shutil.rmtree(session_state_dir(forked, home), ignore_errors=True)
+                sess = control.record_session(kind, action, False, "", sess)
+                sess["log"] = [*sess.get("log", []), {"label": label, "action": action, "session_id": resume,
+                                                      "events_path": ev_path.name, "ok": False}]
+                action = control.session_fallback(sess, action)
+                timeout = min(timeout, self._remaining_sec())
+                continue
+            break
+        if kind in _SESSION_MODES:
+            tid = str(res.telemetry.get("session_id") or "")
+            new_id = resume or tid
+            if resume and tid and tid != resume:
+                log(f"{label}: CLI reported session {tid}, not resumed {resume}; recording it as fresh", level="warning")
+                action, new_id = "fresh", tid
+            ok = res.ok and valid_session_id(new_id) and (
+                action in ("resume_design", "resume_code") or new_id not in (sess["design_id"], sess["code_id"]))
+            sess = control.record_session(kind, action, ok, new_id, sess)
+            sess["log"] = [*sess.get("log", []), {"label": label, "action": action, "session_id": new_id,
+                                                  "events_path": ev_path.name, "ok": ok}]
+            self.state["sessions"] = sess
+            self._save()
         if res.cheat_hits:
             log(f"Anti-cheat violation in {label}: {'; '.join(res.cheat_hits)}", level="error")
             self.state.setdefault("cheat_violations", []).append({"stage": label, "hits": res.cheat_hits})
@@ -480,6 +525,7 @@ class Factory:
     def _run_verify(self, spec: dict) -> str:
         """Converged verify stage: deterministic validation -> adversarial stress-test & multi-aspect review."""
         sep = ui.glyph("·", "|")
+        review_vars: dict[str, str] | None = None
         for step_cfg in spec.get("steps", []):
             name = step_cfg["name"]
             if not step_cfg.get("enabled", True):
@@ -498,7 +544,8 @@ class Factory:
                 for attempt in range(1, tries + 1):
                     snap = self.git.snapshot_worktree() if step_cfg.get("clean_worktree", False) else None
                     try:
-                        res, timed_out = self._run_agent_spec(f"verify-{name}", step_cfg, parent_spec=spec)
+                        res, timed_out = self._run_agent_spec(f"verify-{name}", step_cfg, parent_spec=spec,
+                                                              extra_vars=review_vars if name == "review" else None)
                     finally:
                         if snap is not None:
                             self.git.restore_worktree(snap)
@@ -520,6 +567,8 @@ class Factory:
                 outcome = self._check_verify_stall(ctx, results, outcome)
             elif name == "validate" and outcome == "ok":
                 (self.repo_dir / ".factory/state/verify_ledger.json").unlink(missing_ok=True)
+                if step_cfg.get("commit_on_pass"):
+                    review_vars = self._commit_validated()
             final = "timeout" if self._remaining_sec() <= 0 else outcome
             self._emit_stage_summary(f"verify.{name}", final, last_msg, results=results)
             if outcome != "ok":
@@ -530,6 +579,32 @@ class Factory:
         (self.repo_dir / ".factory/feedback.md").unlink(missing_ok=True)
         self._note_attempt("verify", "ok", "all verification steps passed")
         return "ok"
+
+    def _commit_validated(self) -> dict[str, str] | None:
+        """Checkpoint-commit the validated worktree (excluding `.factory/`) and build commit-scoped review vars."""
+        base = self.state["base_sha"]
+        loop = int(self.state["ctl"].get("review_loops", 0))
+        sha = self.git.commit_all(f"factory(validate): {self.task.title} (review loop {loop})") or self.git.head()
+        self.state["validated_sha"], short = sha, sha[:12]
+        log(f"verify.validate: checkpoint commit {short}", level="success")
+        self._save()
+        if sha == base:
+            return None
+        earlier = int(self.git._run("rev-list", "--count", f"{base}..{sha}", check=False) or "0") > 1
+        ctx = self._brief_vars("verify.review", {"review_context"})["review_context"] + "\n" + "\n".join([
+            f"- `verify.validate` **committed the validated changes at commit `{short}`**. Review the diff of the "
+            "**latest commit** shown below (Changed Files, Diff Stat, and Diff are scoped to `" + short + "` only).",
+            *([f"- Earlier checkpoint commits exist in `{base[:12]}..{short}`; inspect surrounding files/history "
+               "(`git log`/`git show`) only if needed to verify invariants, but focus your review on the latest commit's diff."]
+              if earlier else []),
+            f"- Throwaway probes/mutations are auto-reverted back to the committed `HEAD` (`{short}`) after review finishes.",
+        ])
+        return {
+            "review_context": ctx,
+            "changed_files": "\n".join(f"- {f}" for f in self.git.commit_changed_files(sha, base)) or "(none)",
+            "diff_stat": self.git.commit_diff_stat(sha, base) or "(no diff)",
+            "diff": self.git.commit_diff_text(sha, base) or "(no diff)",
+        }
 
     def _check_verify_stall(self, ctx: GuardrailContext, results: list[GuardrailResult], outcome: str) -> str:
         """Detect zero-diff retry with identical frozen failing checks -> route straight to acceptance (`plan_defect`)."""
@@ -609,6 +684,7 @@ class Factory:
             "pf": pf, "pl": pl, "tf": tf, "tl": tl, "plan_path": pp,
             "plan": read_json(self.repo_dir / pp, {}) or {}, "plan_raw": read_text(self.repo_dir / pp, "") or "",
             "frozen": read_json(fdir / "state/frozen.json", {}) or {}, "evidence": read_json(fdir / "state/evidence.json"),
+            "extra_checks_raw": read_text(fdir / "extra_checks.json"),
             "worktree": {k: (base64.b64encode(v).decode("ascii") if v is not None else None) for k, v in self.git.snapshot_worktree().items()},
         }
         write_json(sp, snap)
@@ -627,6 +703,12 @@ class Factory:
                     write_json(self.repo_dir / ".factory/state/frozen.json", snap["frozen"])
                 if snap.get("evidence") is not None:
                     write_json(self.repo_dir / ".factory/state/evidence.json", snap["evidence"])
+                if "extra_checks_raw" in snap:
+                    ec = self.repo_dir / ".factory/extra_checks.json"
+                    if snap["extra_checks_raw"] is None:
+                        ec.unlink(missing_ok=True)
+                    else:
+                        write_text(ec, snap["extra_checks_raw"])
                 if (self.state.get("compact_pr") or {}).get("status") != "rolled_back":
                     self._set_compact("rolled_back", snap, reason="timeout or rollback")
             if self.state["ctl"]["stage"] != "compact-pr":
@@ -656,7 +738,8 @@ class Factory:
         changed = self.git.changed_files(self.state["base_sha"])
         sha = self.git.commit_all(f"factory: {self.task.title}")
         self.state["published_sha"] = sha or self.git.head()
-        log(f"Published commit={sha or 'none'} verified={verified} files={len(changed)}", level="success" if verified else "warning")
+        log(f"Published commit={self.state['published_sha'][:12]}{'' if sha else ' (no new changes)'} "
+            f"verified={verified} files={len(changed)}", level="success" if verified else "warning")
         body = (read_text(self.repo_dir / ".factory/pr_body.md", "") or "").strip() or render_pr_body(
             self.task, self.repo_dir, verified=verified, changed_files=changed
         )

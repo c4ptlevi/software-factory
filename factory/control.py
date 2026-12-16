@@ -1,4 +1,5 @@
-"""The factory's decisions: exact mirror of `step` and `baselineVerdict` in verification/spec/Factory.lean.
+"""The factory's decisions: exact mirror of `step`, `baselineVerdict`, and the session-lineage kernel
+(`resolveSession`, `fallback`, `recordSession`) in verification/spec/Factory.lean.
 
 Stages: design -> acceptance -> code -> verify -> compact-pr -> publish -> watch -> done.
 `verify` converges deterministic validation and adversarial stress-testing / multi-aspect code review:
@@ -93,3 +94,50 @@ def baseline_verdict(expect: str, passed: bool, is_guard: bool) -> str:
     if expect == "pass":
         return "holds" if passed else "broken"
     return "recorded"
+
+
+# Agent label -> session stage; unknown labels are isolated (always fresh).
+SESSION_STAGE = {"design": "design", "code": "code", "acceptance": "acceptance", "verify-review": "review",
+                 "compact-pr": "compact-pr", "learn": "learn", "respond": "respond"}
+
+
+def session_start() -> dict:
+    return {"has_design": False, "design_id": "", "design_rev": 0,
+            "has_code": False, "code_id": "", "code_parent_rev": 0, "log": []}
+
+
+def resolve_session(enabled: bool, stage: str, s: dict) -> str:
+    """Exact mirror of `resolveSession` in verification/spec/Factory.lean."""
+    if not enabled:
+        return "fresh"
+    if stage == "design":
+        return "resume_design" if s["has_design"] else "fresh"
+    if stage == "code":
+        if s["has_code"] and s["code_parent_rev"] == s["design_rev"]:
+            return "resume_code"
+        return "fork_design" if s["has_design"] else "fresh"
+    return "fresh"
+
+
+def session_fallback(s: dict, a: str) -> str:
+    """Exact mirror of `fallback` in verification/spec/Factory.lean."""
+    if a == "resume_code":
+        return "fork_design" if s["has_design"] else "fresh"
+    return "fresh"
+
+
+def record_session(stage: str, a: str, ok: bool, new_id: str, s: dict) -> dict:
+    """Exact mirror of `recordSession` in verification/spec/Factory.lean."""
+    if stage == "design":
+        if ok:
+            return {**s, "has_design": True, "design_id": s["design_id"] if a == "resume_design" else new_id,
+                    "design_rev": s["design_rev"] + 1}
+        return dict(s)
+    if stage == "code":
+        if ok:
+            return dict(s) if a == "resume_code" else {**s, "has_code": True, "code_id": new_id,
+                                                        "code_parent_rev": s["design_rev"]}
+        if a in ("resume_code", "fork_design"):
+            return {**s, "has_code": False}
+        return dict(s)
+    return dict(s)

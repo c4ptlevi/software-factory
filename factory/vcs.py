@@ -15,6 +15,7 @@ PR_URL_RE = re.compile(r"^https?://github\.com/([^/]+)/([^/]+)/pull/(\d+)(?:[/#?
 ISSUE_REF_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 ACTIONS_RUN_RE = re.compile(r"/actions/runs/(\d+)")
 GITHUB_REMOTE_RE = re.compile(r"(?:github\.com[:/])([^/]+/[^/.]+?)(?:\.git)?$")
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 TEST_PATH_RE = re.compile(r"(^|/)tests?/|(^|/)test_[^/]+\.|_test\.[^/]+$|\.test\.[^/]+$|\.spec\.[^/]+$", re.I)
 
 
@@ -71,6 +72,7 @@ class Git:
 
     def discard_changes(self) -> None:
         """Restore tracked files and remove untracked scratch while keeping factory-excluded paths."""
+        self._run("reset", "-q", *self._exclude_pathspec(), check=False)  # unstage `git add`-ed probes
         self._run("checkout", "--", ".", check=False)
         clean_args = ["clean", "-fd"]
         for ex in self.excludes:
@@ -157,12 +159,41 @@ class Git:
         full = "\n".join(chunks)
         return full if len(full) <= limit else full[:limit] + f"\n...(truncated {len(full) - limit} chars)"
 
+    def _commit_parent(self, sha: str, base: str | None) -> str | None:
+        """Diff origin for `sha`: its first parent, the empty tree for a root commit, or None when `sha == base`."""
+        if base and self._run("rev-parse", sha, check=False) == self._run("rev-parse", base, check=False):
+            return None
+        return self._run("rev-parse", "--verify", "--quiet", f"{sha}^", check=False) or EMPTY_TREE
+
+    def _exclude_pathspec(self) -> list[str]:
+        return ["--", ".", *[f":(exclude){e}" for e in self.excludes]]
+
+    def _commit_diff(self, sha: str, base: str | None, *args: str) -> str:
+        """Non-excluded diff of commit `sha` alone (`sha~1..sha`); empty when `sha == base`."""
+        parent = self._commit_parent(sha, base)
+        return self._run("diff", *args, parent, sha, *self._exclude_pathspec(), check=False) if parent else ""
+
+    def commit_changed_files(self, sha: str, base: str | None = None) -> list[str]:
+        out = self._commit_diff(sha, base, "--name-only")
+        return sorted(f for f in (ln.strip() for ln in out.splitlines()) if f and not self._is_excluded(f))
+
+    def commit_diff_stat(self, sha: str, base: str | None = None) -> str:
+        return self._commit_diff(sha, base, "--stat")
+
+    def commit_diff_text(self, sha: str, base: str | None = None, limit: int = 16000) -> str:
+        full = self._commit_diff(sha, base)
+        return full if len(full) <= limit else full[:limit] + f"\n...(truncated {len(full) - limit} chars)"
+
     def commit_all(self, message: str) -> str | None:
         files = self.changed_files()
         if not files:
             return None
         for f in files:
             self._run("add", "--", f, check=False)
+        # Never sweep pre-staged excluded paths (e.g. a `git add -f .factory/...`) into the commit
+        for f in self._run("diff", "--cached", "--name-only", check=False).splitlines():
+            if f.strip() and self._is_excluded(f.strip()):
+                self._run("reset", "-q", "--", f.strip(), check=False)
         if not self._run("diff", "--cached", "--name-only", check=False):
             return None
         self._run("commit", "-m", message)

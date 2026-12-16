@@ -166,8 +166,11 @@ def backfill(cfg: dict) -> tuple[int, int]:
             for h in st.get("history") or []:
                 con.execute(_STAGE_SQL, (rid, h.get("stage", ""), h.get("outcome", ""), h.get("next", ""),
                                          h.get("effect", ""), None, "", h.get("ts") or now_iso()))
+            # Resumed/forked invocations were billed live as deltas; re-importing would merge in cumulative totals.
+            reused = {e.get("events_path") for e in ((st.get("sessions") or {}).get("log") or [])
+                      if isinstance(e, dict) and e.get("action") != "fresh"}
             for jf in sorted(sfile.parent.glob("*.jsonl")):
-                if jf.name == "events.jsonl":
+                if jf.name == "events.jsonl" or jf.name in reused:
                     continue
                 tools, t = [], {}
                 for ln in jf.read_text(encoding="utf-8", errors="replace").splitlines():

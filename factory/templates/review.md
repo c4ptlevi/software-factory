@@ -1,11 +1,11 @@
 # Stage: verify (step: review — adversarial stress-testing & multi-aspect code review)
 
 Perform a thorough, independent review and adversarial stress-test of the change across all 7 dimensions and write your verdict to `.factory/review.json`.
-Throwaway probe scripts or test harnesses you create outside `.factory/` are automatically discarded by the engine after you finish; put any scratch probes or logs you want kept under `.factory/scratch/`.
+Throwaway probe scripts or test harnesses you create outside `.factory/` are automatically discarded by the engine after you finish (the worktree is reverted to its pre-review state — the validated checkpoint commit when one exists — even for `git add`-ed files); put any scratch probes or logs you want kept under `.factory/scratch/`.
 
 ## Efficiency Rules & Review Context
 $review_context
-- Design, Acceptance Plan, Validation Evidence, Changed Files, Diff Stat, and Diff are already inlined below — do not waste calls running `git status`/`git diff` or re-reading `.factory/plan.json`/`evidence.json` unless truncated.
+- Design, Acceptance Plan, Validation Evidence, Changed Files, Diff Stat, and Diff are already inlined below — do not waste calls running `git status`/`git diff` or re-reading `.factory/plan.json`/`evidence.json` unless truncated. When the context above names a validated checkpoint commit, the Changed Files & Diff section is that latest commit's diff.
 
 ## Original Goal
 $goal
@@ -34,7 +34,7 @@ $skills
 $lessons
 
 ## Review Method (Apply Across Every Hunk)
-- **Pick specialized review playbooks that fit the diff:** rather than guessing from high-level rules, load whichever skill matches the code you are reviewing — `security-review` (untrusted input, auth, parsers, archives/streams, paths/symlinks, IPC, DoS limits), `variant-and-parity-hunt` (shared helpers, routing, parsers, dual methods, flags, sibling backends), `adversarial-stress-testing` (concurrency, locks, timeouts, I/O, lifecycles, fault injection, mutation probes), `property-and-differential-testing` (parsers, codecs, math/range logic, optimizations), `playwright-browser-testing` (UI/web flows), or `code-simplification` (over-engineered diffs).
+- **Pick specialized review playbooks that fit the diff:** rather than guessing from high-level rules, load whichever skill matches the code you are reviewing — `security-review` (untrusted input, auth, parsers, archives/streams, paths/symlinks, IPC, DoS limits), `variant-and-parity-hunt` (shared helpers, routing, parsers, dual methods, flags, sibling backends), `adversarial-stress-testing` (concurrency, locks, timeouts, I/O, lifecycles, fault injection, mutation probes), `property-and-differential-testing` (parsers, codecs, math/range logic, optimizations), `formal-verification` / `lean-proving` (optional — high-risk state machines, unbounded invariants, permission tables, or bounds/arithmetic refutation with mandatory native counterexample replay), `playwright-browser-testing` (UI/web flows), or `code-simplification` (over-engineered diffs).
 - **Removed lines first (`introduced` | `reopened` | `exposed`):** for every deleted or weakened production line, check `git blame` / `git log -S` and verify what the old lines guaranteed still holds on every reachable path — flag defects newly *introduced*, controls *reopened*, or older weak code newly *exposed* to less-trusted callers/inputs.
 - **Proportionality & threat-model alignment:** calibrate review depth and threat modeling to the code's actual trust boundary (untrusted external input/network/parsers/auth/concurrency vs trusted local CLI/internal wiring), focusing findings on realistic caller inputs and failure modes.
 - **High-signal test requests:** request additional test coverage strictly for non-trivial behavioral contracts, bug regressions, or uncovered risk boundaries, folding compact cases into an existing test file.

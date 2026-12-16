@@ -27,12 +27,15 @@
   },
   "env": {},
   "path_prepend": [],
+  "sessions": {
+    "enabled": true
+  },
   "limits": {
     "tries": {
       "design": 3,
       "acceptance": 3,
       "code": 4,
-      "compact-pr": 1
+      "compact-pr": 2
     },
     "max_review_loops": 2,
     "max_replans": 2,
@@ -44,10 +47,11 @@
       "enabled": true,
       "brief": "design.md",
       "agent": "factory-architect",
-      "skills": ["design-doc", "empirical-experimentation", "variant-and-parity-hunt", "security-review", "lean-proving"],
+      "skills": ["design-doc", "empirical-experimentation", "variant-and-parity-hunt", "security-review", "formal-verification", "lean-proving"],
       "model": null,
       "reasoning_effort": null,
       "timeout_min": 20,
+      "session": "reuse",
       "guardrails": ["files_exist:design"]
     },
     "acceptance": {
@@ -64,10 +68,11 @@
       "enabled": true,
       "brief": "code.md",
       "agent": "factory-coder",
-      "skills": ["empirical-experimentation", "code-simplification", "variant-and-parity-hunt", "security-review"],
+      "skills": ["empirical-experimentation", "code-simplification", "variant-and-parity-hunt", "security-review", "lean-proving"],
       "model": null,
       "reasoning_effort": null,
       "timeout_min": 30,
+      "session": "fork:design",
       "guardrails": []
     },
     "verify": {
@@ -78,7 +83,8 @@
           "name": "validate",
           "enabled": true,
           "kind": "guardrails",
-          "guardrails": ["freeze", "protect_existing_tests", "diff_budget", "commands"]
+          "guardrails": ["freeze", "protect_existing_tests", "diff_budget", "commands"],
+          "commit_on_pass": true
         },
         {
           "name": "review",
@@ -86,7 +92,7 @@
           "kind": "agent",
           "brief": "review.md",
           "agent": "factory-reviewer",
-          "skills": ["security-review", "variant-and-parity-hunt", "adversarial-stress-testing", "property-and-differential-testing", "playwright-browser-testing", "code-simplification"],
+          "skills": ["security-review", "variant-and-parity-hunt", "adversarial-stress-testing", "property-and-differential-testing", "playwright-browser-testing", "code-simplification", "formal-verification", "lean-proving"],
           "model": null,
           "reasoning_effort": null,
           "timeout_min": 20,
@@ -99,7 +105,7 @@
     "compact-pr": {
       "enabled": true,
       "brief": "compact-pr.md",
-      "agent": "factory-coder",
+      "agent": "factory-compactor",
       "skills": ["code-simplification", "lean-proving", "property-and-differential-testing"],
       "model": null,
       "reasoning_effort": null,

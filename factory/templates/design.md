@@ -31,4 +31,4 @@ $lessons
    - Place concise inline ` ```mermaid ` diagrams (≤ 10 nodes, real symbols, 1-line italic caption) directly inside the section they clarify rather than in a separate Diagrams section.
 4. `.factory/design.md` is the sole required design artifact. On a replan, existing worktree changes and `.factory/` artifacts are preserved by default — refine incrementally unless the prior approach was fundamentally wrong, in which case include a standalone line `Reset-Worktree: true` (with rationale) so the factory resets the worktree before acceptance.
 5. Leave production code untouched in this stage; do NOT run `git commit`, `git push`, or `gh`.
-6. Use `lean-proving` only when proving a subtle state machine or invariant adds concrete value.
+6. Use `formal-verification` / `lean-proving` only when formally modeling or proving a high-risk state machine, bounds/arithmetic invariant, permission table, or codec roundtrip adds concrete value (skip for glue/IO/UI or where property/stress tests suffice).

@@ -37,6 +37,8 @@ def _build_overrides(args: argparse.Namespace) -> dict:
         ov.setdefault("copilot", {})["anti_cheat"] = True
     if getattr(args, "playwright", False):
         ov.setdefault("copilot", {})["playwright"] = True
+    if getattr(args, "fresh_sessions", False):
+        ov.setdefault("sessions", {})["enabled"] = False
     return ov
 
 
@@ -313,7 +315,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         batch_id = args.batch or f"eval-{evals.now_iso()[:19].replace(':', '').replace('-', '')}"
         anti_cheat = False if args.no_anti_cheat else None
         sm = parse_stage_models(getattr(args, "stage_model", None))
-        extra_flags = [a for k, v in sm.items() for a in ("--stage-model", f"{k}={v}")] or None
+        extra_flags = ([a for k, v in sm.items() for a in ("--stage-model", f"{k}={v}")]
+                       + (["--fresh-sessions"] if args.fresh_sessions else [])) or None
         outcomes = evals.run_eval_batch(
             cfg, cases, root=root, batch_id=batch_id, concurrency=args.jobs,
             model=args.model, anti_cheat=anti_cheat, cleanup_after=args.cleanup_after,
@@ -432,6 +435,8 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--enable-lean", action="store_true", help="Opt into lean_check guardrail")
         sp.add_argument("--anti-cheat", action="store_true", help="Block web/PR/remote lookups (for benchmark testing)")
         sp.add_argument("--playwright", action="store_true", help="Attach headless Playwright MCP server for agent-driven UI/browser testing")
+        sp.add_argument("--fresh-sessions", action="store_true",
+                        help="Disable design-session reuse and design->code session forking (every agent starts fresh)")
         sp.add_argument("--no-push", action="store_true", help="Do not push or open PR")
         sp.add_argument("--no-watch", action="store_true", help="Do not watch PR for follow-up feedback")
         sp.add_argument("--json", action="store_true", help="Also print machine-readable JSON summary at the end")
@@ -536,6 +541,7 @@ def main(argv: list[str] | None = None) -> int:
     ev_run.add_argument("--no-anti-cheat", action="store_true", help="Disable --anti-cheat on benchmark runs")
     ev_run.add_argument("--cleanup-after", action="store_true", help="Remove finished run worktree after analysis")
     ev_run.add_argument("--diagnose", action="store_true", help="Also generate no-scoring diff gap diagnosis per case")
+    ev_run.add_argument("--fresh-sessions", action="store_true", help="Run every case with session reuse/forking disabled (A/B baseline)")
     add_eval_flags(ev_run, dir_suite=True, cases=True, batch=True, model=True, as_json=True)
 
     ev_score = ev_sub.add_parser("analyze", aliases=["score"], help="Deterministically compare finished run(s) against reference PRs and factory limits")

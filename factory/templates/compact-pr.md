@@ -25,14 +25,19 @@ $lessons
 $skills
 
 ## Instructions
-**All acceptance checks and review already pass.** Review the diff strictly for genuine waste and mechanical simplification while preserving full functional scope:
-1. **Cut waste, preserve completeness:** remove dead code, redundant helpers, duplicated branches, unrelated formatting churn, or debug leftovers while preserving all cross-file fixes, fast paths, resource-limit guards, and adjacent-seam edge cases needed for invariant completeness.
-2. **Simplify & prove equivalence:** Use `code-simplification` for the structural simplification & equivalence-proving playbook (plus `lean-proving` for state-machine/table proofs or `property-and-differential-testing` for pure/parser differential oracles when helpful). Keep an edit only when it is both simpler/clearer and equivalence-verified.
-3. **Audit & compact tests too:** Review every newly added test file, fixture, and test case alongside production code:
-   - Deduplicate repetitive test cases (use table-driven / parametrized tests where idiomatic for the repo).
-   - Remove redundant, trivial, or internal-detail tests that duplicate coverage or test deleted helpers.
-   - Replace bloated fixtures or oversized test roots with minimal inline or reused repo fixtures, and fold unnecessary brand-new test files into existing test files when appropriate.
-   - NEVER delete pre-existing repo test lines (`protect_existing_tests`), NEVER remove `"goal": true` or `"guard": true` checks from `.factory/plan.json`, NEVER alter `"guard": true` commands, and NEVER weaken goal tests so they stop catching the original bug (any edited goal test is automatically re-checked against unpatched base production code and rejected if vacuous). Keep `freeze_paths`, any folded goal check `cmd`, and `.factory/extra_checks.json` (update or remove entries for folded/deleted review-added test files) in sync, and never grow the production diff.
-4. Run fast acceptance checks locally to verify behavior. If both production code and tests are already minimal, make **no edits** and reply briefly.
-5. Any weakened/vacuous goal test, altered guard check, failing check, or non-shrinking diff automatically rolls back to the verified snapshot.
-6. Do NOT run `git commit`, `git push`, or `gh`.
+**Your job is to actively shrink and simplify this verified diff (both production code and newly added tests) without losing behavior or test coverage.** Any mistake automatically rolls back to the verified snapshot — so actually audit and cut real bloat instead of rubber-stamping the diff as "already minimal".
+
+> **IMPORTANT — `freeze` is LIFTED in `compact-pr`:** Unlike the `code` stage, `compact-pr` does **not** run the `freeze` guardrail. You **ARE allowed** to edit, deduplicate, tighten, and fold newly added test files listed in `freeze_paths` (and update `.factory/plan.json` and `.factory/extra_checks.json` to match). Never skip compacting or folding a newly added test file just because it appears in `freeze_paths`.
+
+1. **Audit every changed/added file for waste (prod AND tests):** inspect every newly added or substantially modified file in `$diff_stat` before deciding what to keep:
+   - **Production code:** remove dead code, single-use pass-through wrappers, duplicated branches, verbose control flow, unrelated formatting churn, or debug leftovers while preserving all cross-file fixes, fast paths, resource-limit guards, and edge-case invariants.
+   - **Newly added tests:** parametrize / table-drive repetitive cases, collapse duplicated fixture builders onto minimal inline or reused repo fixtures, delete redundant or internal-detail tests that duplicate coverage or test deleted helpers, and fold small/standalone review-added test files into the main or existing test file where they belong.
+2. **Simplify & prove equivalence:** Use `code-simplification` for structural simplification & equivalence-proving (plus `lean-proving` for state-machine/table proofs or `property-and-differential-testing` for pure/parser differential oracles when helpful). Keep an edit only when it is simpler/clearer and behavior-preserving.
+3. **Hard boundaries (enforced by guardrails):**
+   - **NEVER** delete lines from **pre-existing** repo test files (`protect_existing_tests`).
+   - **NEVER** remove `"goal": true` or `"guard": true` checks from `.factory/plan.json`, **NEVER** alter `"guard": true` commands, and **NEVER** expand `allowed_test_updates`.
+   - **NEVER** weaken a goal test so it stops catching the original bug (`compact_pr_plan` automatically re-runs edited goal tests against unpatched base production code and rejects vacuous tests).
+   - **Keep metadata in sync:** whenever you edit, rename, fold, or delete a test file, update `freeze_paths`, any affected goal check `cmd` in `.factory/plan.json`, and `.factory/extra_checks.json` (remove or update entries for folded/deleted review-added test files).
+   - **Never grow the production diff:** compaction must shrink production lines/files or total lines/files without increasing production lines or production file count.
+4. **Verify locally before finishing:** run the fast acceptance checks (and any extra checks in `.factory/extra_checks.json`) after your edits. Only leave the diff unchanged if, after reading each major changed prod and test file, no safe reduction exists — and explain per large file why nothing could be cut.
+5. Do NOT run `git commit`, `git push`, or `gh`.

@@ -21,9 +21,9 @@ flowchart LR
 | **design** | `factory-architect` | Produces diagram-first `.factory/design.md` (Mermaid flowcharts/sequence/state diagrams, Decisions & Choices table, edge cases, verification map). Rendered visually in the terminal. |
 | **acceptance** | `factory-acceptance` | Writes `.factory/plan.json` (goal + guard checks discovered from the repo) and focused tests before code exists; runs `plan_valid`, `baseline` (goal checks must fail on base, guards must pass), and `freeze` (SHA-256 hash lock). |
 | **code** | `factory-coder` | Implements the minimal change against the goal, design, and frozen acceptance plan. Replans and review loops keep existing worktree edits so the model decides what to revise. |
-| **verify** | `validate` → `factory-reviewer` | Converged verification stage: **(1) `validate`** runs deterministic guardrails (`freeze`, `protect_existing_tests`, `diff_budget`, tiered `commands` with tree-hash caching, fail-fast fast→full tiers, lossless logs, and flaky-guard retry); **(2) `review`** runs adversarial stress-testing and multi-aspect code review (`.factory/review.json`, optional Mermaid diagrams) and restores any throwaway probe edits (`git.restore_worktree`). |
-| **compact-pr** | `factory-coder` | Rollback-safe pass after `verify` passes (`verified = true`). Skipped when production diff is `<= min_prod_lines` (default 40) **and** total diff is `<= min_total_lines` (default 100). Shrinks bloated code and newly added tests while `compact_pr_plan` keeps goal/guard checks intact and verifies any edited goal tests still fail on unpatched base production code. Any failure or timeout rolls back to the verified snapshot and still publishes `verified = true`. |
-| **publish** | Factory engine (no agent) | Commits only non-excluded changes (never `.factory/`), pushes to `factory/<run_id>`, and opens/updates the PR (draft if unverified or `publish.draft`). |
+| **verify** | `validate` → `factory-reviewer` | Converged verification stage: **(1) `validate`** runs deterministic guardrails (`freeze`, `protect_existing_tests`, `diff_budget`, tiered `commands` with tree-hash caching, fail-fast fast→full tiers, lossless logs, and flaky-guard retry), and on pass (`commit_on_pass`) checkpoint-commits the validated changes (excluding `.factory/`) as `state.validated_sha`; **(2) `review`** runs adversarial stress-testing and multi-aspect code review of that latest commit's diff (`.factory/review.json`, optional Mermaid diagrams) and restores any throwaway probe edits back to the committed `HEAD` (`git.restore_worktree`). |
+| **compact-pr** | `factory-compactor` | Rollback-safe pass after `verify` passes (`verified = true`). Skipped when production diff is `<= min_prod_lines` (default 40) **and** total diff is `<= min_total_lines` (default 100). Shrinks bloated code and newly added tests (`freeze` is lifted here) while `compact_pr_plan` keeps goal/guard checks intact and verifies any edited goal tests still fail on unpatched base production code. Any failure or timeout rolls back to the verified snapshot and still publishes `verified = true`. |
+| **publish** | Factory engine (no agent) | Commits any remaining non-excluded changes (never `.factory/`) as `factory: <title>` on top of the `factory(validate): …` checkpoint commits (so the PR history shows those too), pushes to `factory/<run_id>`, and opens/updates the PR (draft if unverified or `publish.draft`). |
 | **watch** | `factory-responder` | Polls the PR for human review comments and failed CI checks: replies to questions, requeues stale/flaky CI runs, and triggers a revision round when reviews or real CI failures require code changes. |
 | **learn** | `factory-librarian` | Best-effort post-run hook that distills non-obvious quirks/dead ends into class-separated bounded files (`<memory.dir>/global/<class>.md` and `repos/<repo>/<class>.md` for `setup`, `domain`, `code`, `workflow`), stage-filtered and injected into future briefs as `$lessons`. |
 
@@ -110,7 +110,7 @@ python sf.py config [--repo D:\src\my-repo]
 
 ## Control loop (proved in Lean 4)
 
-`verification/spec/Factory.lean` defines the pure stage controller (`step : Limits → St → Outcome → St × Effect`) and baseline check classifier (`baselineVerdict`). `factory/control.py` is its line-by-line Python mirror, differentially verified on a full state grid in `tests/test_control.py`.
+`verification/spec/Factory.lean` defines the pure stage controller (`step : Limits → St → Outcome → St × Effect`), the baseline check classifier (`baselineVerdict`), and the session-lineage kernel (`resolveSession`, `recordSession`, `fallback`). `factory/control.py` is its line-by-line Python mirror, differentially verified on a full state grid in `tests/test_control.py`.
 
 | Theorem | Guarantee |
 |---|---|
@@ -123,6 +123,9 @@ python sf.py config [--repo D:\src\my-repo]
 | `publish_verified`, `unverified_publish_fails_run` | Unverified code is published only when the original round fails; revisions never overwrite a PR with unverified code. |
 | `timeout_leaves_loop` | Wall-clock session timeout immediately exits the loop (rolling back `compact-pr`, abandoning revisions, or publishing/ending safely). |
 | `baseline_pass_on_fail_expect_is_vacuous_unless_guard`, `baseline_failed_guard_is_broken` | Baseline checks that already pass on base without being guards are flagged vacuous; failing guards are flagged broken. |
+| `isolated_stages_always_fresh`, `disabled_always_fresh` | `acceptance`, `verify.review`, `compact-pr`, `learn`, and `respond` always start a fresh Copilot session, as does every stage when `sessions.enabled` is `false`. |
+| `code_never_resumes_design`, `design_intact_outside_design`, `inv_record`, `failed_fork_preserves_design` | `code` only runs on its own fork of the design session (never on the design session itself), the code session id always differs from the design session id, and failed forks or resumes leave design lineage intact. |
+| `code_reuses_fork_within_design_rev`, `replan_reuses_original_design`, `code_reforks_after_design_replan`, `fallback_progress`, `end_to_end_trace` | Review feedback and validation retries resume the active code fork. A replan resumes the original design session, and the next `code` forks it again. Fallback to a fresh session is bounded. |
 
 ## Guardrails & security
 
@@ -155,6 +158,7 @@ Precedence: `factory.json` (all defaults) ← `factory.local.json` ← `<repo>/.
 | `limits` | `tries`: design `3`, acceptance `3`, code `4`, compact-pr `1`; `max_review_loops: 2`, `max_replans: 2`, `max_rounds: 3`, `session_timeout_min: 90` |
 | `stages` | Per-stage `enabled`, `brief`, `agent`, `model`, `reasoning_effort`, `timeout_min`, `guardrails` (`compact-pr.min_prod_lines: 40`). Set `stages.<stage>.model` (including `stages.verify.model`) in `factory.json`/`factory.local.json`, or pass `--stage-model STAGE=MODEL` per run, to override `copilot.model` for specific phases. |
 | `guardrails` | Settings for `files_exist`, `plan_valid`, `freeze`, `baseline`, `commands`, `protect_existing_tests`, `diff_budget`, `review_verdict`, `lean_check` |
+| `sessions` | `enabled: true`. `stages.design.session: "reuse"` resumes the design session on a replan. `stages.code.session: "fork:design"` forks the design session into a code session once per design revision and resumes that fork on feedback or retries. `--fresh-sessions` (on `run`, `resume`, `watch`, and `eval run`) disables reuse. Lineage is stored in `state.json` under `sessions`. |
 | `copilot` | `model: "claude-opus-5.5"`, `deny_tools`, `extra_args`, `phase_timeout_min: 30`, `infra_retries: 3`, `echo: true` |
 | `publish`, `workspace`, `watch` | `branch_prefix: "factory/"`, `exclude_from_commit`, `fork_on_readonly: true`, `interval_sec: 120`, `timeout_hours: 24` |
 
@@ -176,7 +180,7 @@ factory/
   config.py, util.py            Config layering, secret redaction, strict template rendering, subprocesses
 factory/templates/              Stage briefs (design, acceptance, code, review, compact-pr, respond, learn)
 verification/spec/Factory.lean  Proved 8-stage controller & baseline classifier
-.github/agents/                 One-line agent personas (architect, acceptance, coder, reviewer, responder, librarian)
+.github/agents/                 One-line agent personas (architect, acceptance, coder, compactor, reviewer, responder, librarian)
 .github/skills/                 Seed Agent Skills (SKILL.md)
 tests/                          Unit, end-to-end pipeline, and Lean differential controller tests
 AGENTS.md                       Instructions and invariants for agents working on this repo

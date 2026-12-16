@@ -244,5 +244,151 @@ class PipelineEndToEndTest(unittest.TestCase):
         self.assertEqual(len(rev_calls), 2)
 
 
+class ValidateCheckpointCommitTest(unittest.TestCase):
+    """verify.validate commits a checkpoint (excluding .factory/) and verify.review reviews that latest commit."""
+
+    def _run_inspect(self, scenario: str, overrides: dict | None = None,
+                     resume_from: str | None = None) -> tuple[dict, dict, list[dict]]:
+        from factory.orchestrator import resume_run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = _setup_repo(root)
+            fake = _make_fake_copilot(root)
+            log_file = root / "calls.jsonl"
+            cfg = load_config(overrides={
+                "home": str(root / "home"),
+                "copilot": {"command": fake, "echo": False},
+                "env": {"FAKE_SCENARIO": scenario, "FAKE_LOG": str(log_file), "FAKE_HOME": str(root / "home")},
+                **(overrides or {}),
+            })
+            state = start_run("Fix add(a, b) to return sum", cfg, repo_dir=repo, no_push=True, no_watch=True)
+            g = Git(repo)
+            first = {"state": state, "head": g.head(), "n_calls": 0}
+            if resume_from:
+                # Simulate an older state.json that predates the optional `validated_sha` key
+                sfile = Path(cfg["home"]) / "runs" / state["run_id"] / "state.json"
+                old = json.loads(sfile.read_text(encoding="utf-8"))
+                old.pop("validated_sha", None)
+                sfile.write_text(json.dumps(old), encoding="utf-8")
+                first["n_calls"] = len(log_file.read_text(encoding="utf-8").splitlines())
+                state = resume_run(state["run_id"], cfg, from_stage=resume_from, no_push=True, no_watch=True)
+            calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()][first["n_calls"]:]
+            base = state["base_sha"]
+            commits = g._run("rev-list", "--reverse", f"{base}..HEAD").split()
+            vsha = state.get("validated_sha")
+            info = {
+                "first_head": first["head"],
+                "head": g.head(),
+                "commits": commits,
+                "parents": {c: g._run("rev-parse", f"{c}^") for c in commits},
+                "branch_files": sorted(set(g._run("log", "--name-only", "--format=", f"{base}..HEAD").split())),
+                "dirty": Git(repo, cfg["publish"]["exclude_from_commit"]).changed_files(),
+                "validated_files": g._run("show", "--name-only", "--format=", vsha).split() if vsha else [],
+                "helper_exists": (repo / "helper.py").exists(),
+                "scratch_exists": (repo / "scratch_review_probe.tmp").exists(),
+            }
+            ex = Git(repo, cfg["publish"]["exclude_from_commit"])
+            reviews = [c for c in calls if c["prompt_head"].startswith("# Stage: verify (step: review")]
+            for rv in reviews:
+                rv["review_dirty"] = [ln for ln in rv.get("review_status", [])
+                                      if not ex._is_excluded(ln[3:].split(" -> ")[-1].strip().strip('"'))]
+            return state, info, reviews
+
+    def _assert_published_clean(self, state: dict, info: dict) -> None:
+        self.assertTrue(state["ctl"]["verified"])
+        self.assertEqual(state["status"], "published")
+        self.assertEqual(state["published_sha"], info["head"])
+        self.assertEqual(info["dirty"], [], "nothing outside .factory/ may be left uncommitted")
+        self.assertFalse(info["scratch_exists"], "review probes must be discarded")
+        self.assertFalse([p for p in info["branch_files"] if p.startswith(".factory/")], ".factory/ must never be committed")
+
+    def test_validate_pass_commits_checkpoint_before_review_and_review_sees_latest_commit(self) -> None:
+        state, info, reviews = self._run_inspect("happy")
+        self._assert_published_clean(state, info)
+        self.assertEqual(len(reviews), 1)
+        rv = reviews[0]
+        sha = rv["review_head"]
+        self.assertNotEqual(sha, state["base_sha"], "verify.validate must commit before verify.review starts")
+        self.assertIn(sha, info["commits"])
+        self.assertEqual(state.get("validated_sha"), sha)
+        self.assertEqual(rv.get("review_saved_validated_sha"), [sha],
+                         "validated_sha must be persisted to state.json before verify.review starts")
+        self.assertEqual(rv["review_dirty"], [],
+                         "worktree must have no dirty non-.factory files when verify.review starts")
+        self.assertEqual(sorted(info["validated_files"]), ["app.py", "test_goal.py"])
+        prompt = rv["review_prompt"]
+        self.assertIn(sha[:7], prompt)
+        self.assertIn("latest commit", prompt.lower())
+        self.assertIn("diff --git a/app.py b/app.py", prompt)
+        self.assertIn("+    return int(a) + int(b)", prompt)
+        self.assertIn("- app.py", prompt.splitlines())
+
+    def test_review_loop_commits_incremental_fix_and_reviews_only_latest_commit(self) -> None:
+        state, info, reviews = self._run_inspect("review_loop")
+        self._assert_published_clean(state, info)
+        self.assertEqual(state["ctl"]["review_loops"], 1)
+        self.assertEqual(len(reviews), 2)
+        c1, c2 = reviews[0]["review_head"], reviews[1]["review_head"]
+        self.assertNotEqual(c1, state["base_sha"])
+        self.assertNotEqual(c2, c1, "loop 2 verify.validate must create a new commit")
+        self.assertEqual(info["parents"][c2], c1, "non-resetting loop: fix is committed on top of C1")
+        self.assertEqual(state.get("validated_sha"), c2)
+        p1, p2 = reviews[0]["review_prompt"], reviews[1]["review_prompt"]
+        self.assertIn(c1[:7], p1)
+        self.assertIn("diff --git a/test_goal.py", p1)
+        self.assertIn("+    return a + b  # TODO_SHARED_BUG", p1)
+        self.assertIn(c2[:7], p2)
+        self.assertIn("latest commit", p2.lower())
+        self.assertIn("diff --git a/app.py b/app.py", p2)
+        self.assertIn("-    return a + b  # TODO_SHARED_BUG", p2)
+        self.assertIn("+    return int(a) + int(b)", p2)
+        self.assertNotIn("diff --git a/test_goal.py", p2, "files only touched in C1 must not be re-shown")
+        self.assertIn("- app.py", p2.splitlines())
+        self.assertNotIn("- test_goal.py", p2.splitlines())
+        self.assertNotIn("Earlier checkpoint commits", p1)
+        self.assertIn("Earlier checkpoint commits", p2)
+        self.assertIn(f"{state['base_sha'][:12]}..{c2[:12]}", p2)
+
+    def test_compact_pr_shrink_and_rollback_publish_on_top_of_validated_checkpoint(self) -> None:
+        ov = {"stages": {"compact-pr": {"min_prod_lines": 5}}}
+        s_ok, i_ok, _ = self._run_inspect("compact_pr_shrink", ov)
+        self._assert_published_clean(s_ok, i_ok)
+        self.assertEqual((s_ok.get("compact_pr") or {}).get("status"), "compacted")
+        v_ok = s_ok.get("validated_sha")
+        self.assertIn(v_ok, i_ok["commits"])
+        self.assertIn("helper.py", i_ok["validated_files"])
+        self.assertNotEqual(i_ok["head"], v_ok, "compaction is published as a commit on top of the checkpoint")
+        self.assertFalse(i_ok["helper_exists"])
+
+        s_rb, i_rb, _ = self._run_inspect("compact_pr_break", ov)
+        self._assert_published_clean(s_rb, i_rb)
+        self.assertEqual((s_rb.get("compact_pr") or {}).get("status"), "rolled_back")
+        self.assertTrue(i_rb["helper_exists"], "rollback restores the verified state at validated_sha")
+        self.assertIn("helper.py", i_rb["validated_files"])
+        self.assertEqual(s_rb.get("validated_sha"), i_rb["head"], "rolled-back run publishes the validated commit itself")
+
+    def test_resume_from_verify_on_clean_committed_branch_keeps_head_as_validated_sha(self) -> None:
+        state, info, reviews = self._run_inspect("happy", resume_from="verify")
+        self._assert_published_clean(state, info)
+        self.assertEqual(info["head"], info["first_head"], "clean worktree must not create an empty commit")
+        self.assertEqual(state.get("validated_sha"), info["head"])
+        self.assertEqual(len(reviews), 1)
+        self.assertIn(info["head"][:7], reviews[0]["review_prompt"])
+        self.assertIn("diff --git a/app.py b/app.py", reviews[0]["review_prompt"])
+
+    def test_validate_without_commit_on_pass_keeps_reviewing_uncommitted_branch_diff(self) -> None:
+        steps = json.loads(json.dumps(load_config()["stages"]["verify"]["steps"]))
+        for st in steps:
+            st.pop("commit_on_pass", None)
+        state, info, reviews = self._run_inspect("happy", {"stages": {"verify": {"steps": steps}}})
+        self._assert_published_clean(state, info)
+        self.assertEqual(len(reviews), 1)
+        self.assertEqual(reviews[0]["review_head"], state["base_sha"], "no checkpoint commit when the flag is off")
+        self.assertIn("diff --git a/app.py b/app.py", reviews[0]["review_prompt"])
+        self.assertIn("+    return int(a) + int(b)", reviews[0]["review_prompt"])
+        self.assertEqual(len(info["commits"]), 1, "only the publish commit exists")
+
+
 if __name__ == "__main__":
     unittest.main()

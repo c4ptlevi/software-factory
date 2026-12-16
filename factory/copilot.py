@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -82,10 +83,12 @@ def resolve_copilot(cmd: str) -> str | None:
 
 def build_command(cfg: dict, *, agent: str | None = None, model: str | None = None,
                   reasoning_effort: str | None = None, workdir: Path | None = None,
-                  extra_dirs: list[Path] | None = None) -> list[str]:
+                  extra_dirs: list[Path] | None = None, resume_session: str | None = None) -> list[str]:
     cop = cfg["copilot"]
     exe = resolve_copilot(cop["command"]) or cop["command"]
     args = [exe, "--output-format", "json", "--silent"]
+    if resume_session:
+        args += ["--resume", resume_session]
     if agent:
         args += ["--agent", agent]
     eff_model = model or cop["model"]
@@ -164,8 +167,66 @@ _USAGE_KEYS = ("ai_credits", "premium_requests", "input_tokens", "output_tokens"
 _TIMEOUT_GRACE_SEC = 3.0
 
 
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_FORK_SKIP = shutil.ignore_patterns("inuse.*", "*.lock", ".workspace-fork.lock")
+_MC_KEYS = ("mc_task_id:", "mc_session_id:", "mc_last_event_id:")
+
+
+def valid_session_id(sid: object) -> bool:
+    """A session id safe to join under `session-state/` (no separators, dots, drive letters, or traversal)."""
+    return isinstance(sid, str) and bool(_SESSION_ID_RE.fullmatch(sid))
+
+
+def session_state_dir(sid: str, copilot_home: str | Path | None = None) -> Path:
+    return Path(copilot_home or os.environ.get("COPILOT_HOME") or Path.home() / ".copilot") / "session-state" / str(sid)
+
+
+def session_exists(sid: str | None, copilot_home: str | Path | None = None) -> bool:
+    return valid_session_id(sid) and (session_state_dir(str(sid), copilot_home) / "events.jsonl").is_file()
+
+
+def _rewrite_events_start(text: str, new_id: str) -> str:
+    out = []
+    for ln in text.splitlines(keepends=True):
+        if '"session.start"' in ln:
+            ev = json.loads(ln)
+            if isinstance(ev, dict) and ev.get("type") == "session.start" and isinstance(ev.get("data"), dict):
+                ev["data"]["sessionId"] = new_id
+                ln = json.dumps(ev, ensure_ascii=False) + ("\n" if ln.endswith("\n") else "")
+        out.append(ln)
+    return "".join(out)
+
+
+def fork_session(src_id: str, copilot_home: str | Path | None = None) -> str | None:
+    """Clone local session `src_id` into a new resumable uuid4 session (source is only read); None on failure.
+
+    The Copilot CLI's `/fork` is interactive-only, so the session directory is copied (minus lock files), its
+    `workspace.yaml` id rewritten (remote `mc_*` links dropped), and the `session.start` sessionId rewritten.
+    """
+    if not session_exists(src_id, copilot_home):
+        return None
+    src = session_state_dir(src_id, copilot_home)
+    new_id = str(uuid.uuid4())
+    dst, tmp = src.parent / new_id, src.parent / f".fork-{new_id}"
+    try:
+        shutil.copytree(src, tmp, symlinks=True, ignore=_FORK_SKIP)
+        ws = tmp / "workspace.yaml"
+        if ws.is_file():
+            lines = [f"id: {new_id}" if ln.startswith("id:") else ln
+                     for ln in ws.read_text(encoding="utf-8").splitlines() if not ln.startswith(_MC_KEYS)]
+            ws.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        ev = tmp / "events.jsonl"
+        ev.write_text(_rewrite_events_start(ev.read_text(encoding="utf-8"), new_id), encoding="utf-8", newline="")
+        os.replace(tmp, dst)
+    except (OSError, ValueError) as e:
+        log(f"Session fork of {src_id} failed: {e}", level="warning")
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None
+    return new_id
+
+
 def _read_usage_events(sid: str, copilot_home: str | Path | None = None, *, min_ts: float | None = None) -> dict:
-    sf = Path(copilot_home or os.environ.get("COPILOT_HOME") or Path.home() / ".copilot") / "session-state" / str(sid) / "events.jsonl"
+    sf = session_state_dir(sid, copilot_home) / "events.jsonl"
     if not sf.is_file():
         return {}
     out: dict = {}
@@ -306,10 +367,14 @@ def run_agent(prompt: str, cfg: dict, workdir: Path, *, agent: str | None = None
               model: str | None = None, reasoning_effort: str | None = None,
               timeout_sec: float | None = None, events_path: Path | None = None,
               extra_dirs: list[Path] | None = None, stage_label: str = "",
-              heartbeat_sec: float = 600.0, remaining_fn=None) -> AgentResult:
-    """Invoke Copilot CLI in `workdir` with prompt on stdin, transient infra retry, redaction, and timeout clamping."""
+              heartbeat_sec: float = 600.0, remaining_fn=None, resume_session: str | None = None) -> AgentResult:
+    """Invoke Copilot CLI in `workdir` with prompt on stdin, transient infra retry, redaction, and timeout clamping.
+
+    With `resume_session` the CLI continues that session (`--resume`) and usage is billed as the delta over the
+    session's cumulative totals before this invocation.
+    """
     cmd = build_command(cfg, agent=agent, model=model, reasoning_effort=reasoning_effort,
-                        workdir=workdir, extra_dirs=extra_dirs)
+                        workdir=workdir, extra_dirs=extra_dirs, resume_session=resume_session)
     total_timeout = timeout_sec if timeout_sec is not None else float(cfg["copilot"]["phase_timeout_min"]) * 60.0
     if total_timeout <= 0:
         return AgentResult(124, "", 0.0, timed_out=True, events_path=events_path, stderr="session timebound reached")
@@ -321,6 +386,7 @@ def run_agent(prompt: str, cfg: dict, workdir: Path, *, agent: str | None = None
     deadline = time.monotonic() + total_timeout
 
     def _once(timeout: float) -> AgentResult:
+        baseline = snapshot_session_usage(resume_session, env.get("COPILOT_HOME"))
         start = time.time()
         proc = subprocess.Popen(cmd, cwd=str(workdir), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", **group)
@@ -353,6 +419,8 @@ def run_agent(prompt: str, cfg: dict, workdir: Path, *, agent: str | None = None
         tool_calls, cheat_hits, last_message, raw_lines = [], [], "", []
         ev_state: dict = {"model": model or cfg["copilot"].get("model"),
                           "effort": reasoning_effort or cfg["copilot"].get("reasoning_effort")}
+        if resume_session:
+            ev_state["session_id"] = resume_session
         if events_path:
             events_path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -390,7 +458,7 @@ def run_agent(prompt: str, cfg: dict, workdir: Path, *, agent: str | None = None
                     s.close()
 
         dur = time.time() - start
-        enrich_session_usage(ev_state, env.get("COPILOT_HOME"), min_ts=start - 1.0)
+        enrich_session_usage(ev_state, env.get("COPILOT_HOME"), baseline=baseline, min_ts=start - 1.0)
         if echo:
             ui.stage_footer(dur, len(tool_calls), ev_state.get("code_changes"),
                             model=ev_state.get("model"), effort=ev_state.get("effort"),

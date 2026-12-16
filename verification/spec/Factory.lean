@@ -365,6 +365,135 @@ theorem baseline_pass_on_fail_expect_is_vacuous_unless_guard :
 theorem baseline_failed_guard_is_broken (g : Bool) :
     baselineVerdict .pass false g = .broken := rfl
 
+/-! ## Session-lineage kernel
+
+Before each agent launch the engine asks `resolveSession` whether to start `fresh`, resume the original design
+session (`resumeDesign`, only from `design` on a replan), fork the design session into a new code session
+(`forkDesign`, once per design revision), or resume the active code fork (`resumeCode`, on review feedback and
+validation retries). Independent verifier stages (`acceptance`, `verify.review`, `compact-pr`, `learn`, `respond`)
+always start `fresh`. `recordSession` updates the lineage after the launch, and `fallback` downgrades a failed
+fork/resume (bounded by `fallback_progress`).
+-/
+
+inductive SessionStage where
+  | design | acceptance | code | review | compactPr | learn | respond
+  deriving DecidableEq, Repr
+
+inductive SessionAction where
+  | fresh | resumeDesign | forkDesign | resumeCode
+  deriving DecidableEq, Repr
+
+structure SessionSt where
+  hasDesign : Bool := false
+  designId : Nat := 0
+  designRev : Nat := 0
+  hasCode : Bool := false
+  codeId : Nat := 0
+  codeParentRev : Nat := 0
+  deriving DecidableEq, Repr
+
+def resolveSession (enabled : Bool) (st : SessionStage) (s : SessionSt) : SessionAction :=
+  if !enabled then .fresh else
+  match st with
+  | .design => if s.hasDesign then .resumeDesign else .fresh
+  | .code =>
+      if s.hasCode && s.codeParentRev == s.designRev then .resumeCode
+      else if s.hasDesign then .forkDesign else .fresh
+  | _ => .fresh
+
+def fallback (s : SessionSt) : SessionAction → SessionAction
+  | .resumeCode => if s.hasDesign then .forkDesign else .fresh
+  | _ => .fresh
+
+def recordSession (st : SessionStage) (a : SessionAction) (ok : Bool) (newId : Nat) (s : SessionSt) : SessionSt :=
+  match st with
+  | .design =>
+      if ok then { s with hasDesign := true, designId := if a = .resumeDesign then s.designId else newId,
+                          designRev := s.designRev + 1 }
+      else s
+  | .code =>
+      if ok then (if a = .resumeCode then s else { s with hasCode := true, codeId := newId, codeParentRev := s.designRev })
+      else if a = .resumeCode ∨ a = .forkDesign then { s with hasCode := false }
+      else s
+  | _ => s
+
+def SessionInv (s : SessionSt) : Prop :=
+  s.hasCode = true → s.codeId ≠ s.designId ∧ s.codeParentRev ≤ s.designRev
+
+def Fresh (n : Nat) (s : SessionSt) : Prop := n ≠ s.designId ∧ n ≠ s.codeId
+
+def SessionAction.rank : SessionAction → Nat
+  | .fresh => 0 | .forkDesign => 1 | .resumeDesign => 1 | .resumeCode => 2
+
+theorem isolated_stages_always_fresh (e : Bool) (st : SessionStage) (s : SessionSt)
+    (h : st ≠ .design ∧ st ≠ .code) : resolveSession e st s = .fresh := by
+  cases e <;> cases st <;> simp_all [resolveSession]
+
+theorem disabled_always_fresh (st : SessionStage) (s : SessionSt) : resolveSession false st s = .fresh := by
+  simp [resolveSession]
+
+theorem code_never_resumes_design (e : Bool) (s : SessionSt) :
+    resolveSession e .code s ≠ .resumeDesign ∧ ∀ a, fallback s a ≠ .resumeDesign := by
+  refine ⟨?_, fun a => ?_⟩
+  · cases e <;> cases hc : s.hasCode <;> cases hd : s.hasDesign <;> simp [resolveSession, hc, hd] <;> split <;> simp
+  · cases a <;> simp [fallback] <;> (repeat' split) <;> simp
+
+theorem fallback_progress (s : SessionSt) (a : SessionAction) (h : a ≠ .fresh) :
+    (fallback s a).rank < a.rank := by
+  cases a <;> cases hd : s.hasDesign <;> simp_all [fallback, SessionAction.rank]
+
+theorem design_intact_outside_design (st : SessionStage) (a : SessionAction) (ok : Bool) (n : Nat) (s : SessionSt)
+    (h : st ≠ .design) :
+    (recordSession st a ok n s).hasDesign = s.hasDesign ∧ (recordSession st a ok n s).designId = s.designId ∧
+      (recordSession st a ok n s).designRev = s.designRev := by
+  cases st <;> simp_all [recordSession] <;> (repeat' split) <;> simp
+
+theorem inv_record (st : SessionStage) (a : SessionAction) (ok : Bool) (n : Nat) (s : SessionSt)
+    (hi : SessionInv s) (hf : Fresh n s) : SessionInv (recordSession st a ok n s) := by
+  rcases s with ⟨hd, did, drev, hc, cid, cpr⟩
+  unfold Fresh at hf
+  cases st <;> cases ok <;> cases a <;> cases hc <;> simp_all [recordSession, SessionInv] <;> omega
+
+theorem code_reuses_fork_within_design_rev (s : SessionSt) (hc : s.hasCode = true)
+    (hr : s.codeParentRev = s.designRev) : resolveSession true .code s = .resumeCode := by
+  simp [resolveSession, hc, hr]
+
+theorem replan_reuses_original_design (s : SessionSt) (hd : s.hasDesign = true) :
+    resolveSession true .design s = .resumeDesign := by
+  simp [resolveSession, hd]
+
+theorem code_reforks_after_design_replan (a : SessionAction) (n : Nat) (s : SessionSt) (hi : SessionInv s) :
+    (recordSession .design a true n s).designRev = s.designRev + 1 ∧
+      resolveSession true .code (recordSession .design a true n s) = .forkDesign := by
+  rcases s with ⟨hd, did, drev, hc, cid, cpr⟩
+  unfold SessionInv at hi
+  cases hc <;> simp_all [recordSession, resolveSession] <;> omega
+
+theorem failed_fork_preserves_design (n : Nat) (s : SessionSt) :
+    let t := recordSession .code .forkDesign false n s
+    t.hasDesign = s.hasDesign ∧ t.designId = s.designId ∧ t.designRev = s.designRev ∧ SessionInv t := by
+  simp [recordSession, SessionInv]
+
+def SessionSt.invB (s : SessionSt) : Bool := !s.hasCode || (s.codeId != s.designId && s.codeParentRev ≤ s.designRev)
+
+def trace : List (SessionStage × Nat) :=
+  [(.design, 1), (.acceptance, 2), (.code, 3), (.review, 4), (.code, 5), (.design, 6), (.acceptance, 7), (.code, 8)]
+
+def runTrace : List (SessionStage × Nat) → SessionSt → List (SessionAction × SessionSt)
+  | [], _ => []
+  | (st, n) :: rest, s =>
+      let a := resolveSession true st s
+      let t := recordSession st a true n s
+      (a, t) :: runTrace rest t
+
+theorem end_to_end_trace :
+    (runTrace trace {}).map (·.1) =
+      [.fresh, .fresh, .forkDesign, .fresh, .resumeCode, .resumeDesign, .fresh, .forkDesign] ∧
+    (runTrace trace {}).all (fun p => p.2.invB) = true ∧
+    (runTrace trace {}).getLast? = some (.forkDesign, ⟨true, 1, 2, true, 8, 2⟩) ∧
+    ((runTrace trace {})[2]?).map (·.2.codeId) = some 3 := by
+  decide
+
 /-! ## Grid for differential testing against `factory/control.py` and `factory/guardrails.py` -/
 
 def Stage.name : Stage → String
@@ -389,6 +518,16 @@ def BaselineVerdict.str : BaselineVerdict → String
   | .fails => "fails" | .vacuous => "vacuous" | .guard => "guard"
   | .holds => "holds" | .broken => "broken" | .recorded => "recorded"
 
+def SessionStage.name : SessionStage → String
+  | .design => "design" | .acceptance => "acceptance" | .code => "code" | .review => "review"
+  | .compactPr => "compact-pr" | .learn => "learn" | .respond => "respond"
+
+def SessionAction.name : SessionAction → String
+  | .fresh => "fresh" | .resumeDesign => "resume_design" | .forkDesign => "fork_design" | .resumeCode => "resume_code"
+
+def SessionSt.show (s : SessionSt) : String :=
+  s!"{s.hasDesign} {s.designId} {s.designRev} {s.hasCode} {s.codeId} {s.codeParentRev}"
+
 def grid : List String := Id.run do
   let mut out := []
   for (td, ta, tc, tm, mrl, mr, mo) in [(1, 1, 1, 1, 0, 0, 0), (2, 2, 2, 2, 2, 2, 2), (2, 1, 1, 2, 1, 1, 2)] do
@@ -408,6 +547,32 @@ def grid : List String := Id.run do
       for g in [false, true] do
         let bStr (b : Bool) := if b then "true" else "false"
         out := s!"baseline {exp.str} {bStr p} {bStr g} -> {(baselineVerdict exp p g).str}" :: out
+  let stages := [SessionStage.design, .acceptance, .code, .review, .compactPr, .learn, .respond]
+  let actions := [SessionAction.fresh, .resumeDesign, .forkDesign, .resumeCode]
+  for en in [false, true] do
+    for st in stages do
+      for hd in [false, true] do
+        for drev in List.range 3 do
+          for hc in [false, true] do
+            for cpr in List.range 3 do
+              let s : SessionSt := { hasDesign := hd, designRev := drev, hasCode := hc, codeId := 1, codeParentRev := cpr }
+              out := s!"session-resolve {en} {st.name} {hd} {drev} {hc} {cpr} -> {(resolveSession en st s).name}" :: out
+  for st in stages do
+    for a in actions do
+      for ok in [false, true] do
+        for n in List.range 3 do
+          for hd in [false, true] do
+            for did in List.range 2 do
+              for drev in List.range 3 do
+                for hc in [false, true] do
+                  for cid in List.range 2 do
+                    for cpr in List.range 3 do
+                      let s : SessionSt := ⟨hd, did, drev, hc, cid, cpr⟩
+                      out := s!"session-record {st.name} {a.name} {ok} {n} {s.show} -> {(recordSession st a ok n s).show}" :: out
+  for a in actions do
+    for hd in [false, true] do
+      let s : SessionSt := { hasDesign := hd, hasCode := true, codeId := 1 }
+      out := s!"session-fallback {a.name} {hd} -> {(fallback s a).name}" :: out
   return out.reverse
 
 end Factory

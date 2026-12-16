@@ -30,8 +30,11 @@ Instructions for coding agents working on this repository (the software factory 
   snapshot) and still publishes `verified = true` — proved in Lean (`compact_pr_preserves_verified`, `compact_pr_never_loses_work`).
 - **Converged `verify` stage.** `verify` runs enabled sub-steps in order (`validate` deterministic guardrails →
   adversarial stress-testing & multi-aspect `review`). Validation failures retry `code` (`tries.code`);
-  review critical findings loop back to `code` with `.factory/feedback.md` (`max_review_loops`). `review`
-  cleans throwaway worktree changes (`git.restore_worktree()`) while keeping `.factory/` artifacts.
+  review critical findings loop back to `code` with `.factory/feedback.md` (`max_review_loops`). When `validate`
+  passes with `commit_on_pass`, the engine checkpoint-commits the validated changes (never `.factory/`), stores
+  `state["validated_sha"]` (optional on load), and `review` reviews only that latest commit's diff; guardrails and
+  `compact-pr` metrics still measure the whole branch against `base_sha`. `review`
+  cleans throwaway worktree changes (`git.restore_worktree()`, back to `HEAD`) while keeping `.factory/` artifacts.
 - **Non-resetting replans/recodes.** Replanning or looping back to `code` keeps existing worktree edits so the model
   decides what to keep or revise instead of hard-resetting the branch.
 - **Diagram-first summaries & terminal UI.** `.factory/design.md` uses Mermaid diagrams + Decisions & Choices tables;
@@ -51,6 +54,12 @@ Instructions for coding agents working on this repository (the software factory 
 - **Self-learning memory is opt-in & bounded.** After a run ends, the best-effort `stages.learn` hook distills only
   non-obvious quirks/dead ends into `<memory.dir>/Lessons.md` and `repos/<repo>.md` (capped by `memory.max_chars` /
   `memory.max_repo_chars`), injected into stage briefs as `$lessons`. It never fails a run or alters the repo worktree.
+- **Session lineage is proved and verifiers stay isolated.** `design` resumes its own session on replan. `code` runs on
+  a local fork of the design session (`copilot.fork_session`, which never mutates the source). The fork is created
+  once per `design_rev` and resumed on feedback or retries. Every other stage always starts fresh
+  (`resolveSession`/`recordSession`/`fallback` in `Factory.lean`, mirrored in `control.py`). Resumed invocations bill
+  usage as deltas over a pre-run baseline (`snapshot_session_usage`). `sessions.enabled=false` / `--fresh-sessions`
+  disables reuse.
 - **Acquired repositories are untrusted.** Remote clones never load the foreign repository's `.factory.json`.
 
 ## Editing on Windows

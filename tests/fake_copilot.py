@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -28,12 +29,29 @@ def main() -> int:
     cwd = Path.cwd()
     scenario = os.environ.get("FAKE_SCENARIO", "happy")
     log_path = os.environ.get("FAKE_LOG")
+    review_info: dict = {}
+    if prompt.startswith("# Stage: verify (step: review"):
+        # Record the repo state the reviewer actually sees (before it writes any throwaway probe)
+        def _git(*args: str) -> str:
+            return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True).stdout
+        review_info = {
+            "review_prompt": prompt,
+            "review_head": _git("rev-parse", "HEAD").strip(),
+            "review_status": _git("status", "--porcelain", "-uall").splitlines(),
+        }
+        if os.environ.get("FAKE_HOME"):
+            # Persisted run state as seen while verify.review is running
+            review_info["review_saved_validated_sha"] = [
+                json.loads(p.read_text(encoding="utf-8")).get("validated_sha")
+                for p in sorted(Path(os.environ["FAKE_HOME"]).glob("runs/*/state.json"))
+            ]
     if log_path:
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({
                 "argv": sys.argv[1:],
                 "prompt_head": prompt.splitlines()[0] if prompt else "",
                 "has_learned_marker": "QUIRK_TEST_ENV_RESET" in prompt,
+                **review_info,
                 "learn_has_artifacts": (
                     "Implement add(a, b) cleanly." in prompt
                     and "goal-add" in prompt
