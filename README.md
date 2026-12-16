@@ -155,7 +155,7 @@ Precedence: `factory.json` (all defaults) ← `factory.local.json` ← `<repo>/.
 |---|---|
 | `home`, `memory` | `home: ./home` (`FACTORY_HOME` overrides); class-wise bounded memory (`setup`, `domain`, `code`, `workflow`) in `global/<class>.md` + `repos/<repo>/<class>.md` (1500 chars/class) with per-stage `stage_classes` filtering |
 | `ui` | `heartbeat_min: 10`, `summary_max_lines: 14`, `design_summary_max_lines: 120` / `12000` chars, `review_summary_max_lines: 120` / `12000` chars |
-| `limits` | `tries`: design `3`, acceptance `3`, code `4`, compact-pr `1`; `max_review_loops: 2`, `max_replans: 2`, `max_rounds: 3`, `session_timeout_min: 90` |
+| `limits` | `tries`: design `3`, acceptance `3`, code `4`, compact-pr `2`; `max_review_loops: 2`, `max_replans: 2`, `max_rounds: 3`, `session_timeout_min: 90` |
 | `stages` | Per-stage `enabled`, `brief`, `agent`, `model`, `reasoning_effort`, `timeout_min`, `guardrails` (`compact-pr.min_prod_lines: 40`). Set `stages.<stage>.model` (including `stages.verify.model`) in `factory.json`/`factory.local.json`, or pass `--stage-model STAGE=MODEL` per run, to override `copilot.model` for specific phases. |
 | `guardrails` | Settings for `files_exist`, `plan_valid`, `freeze`, `baseline`, `commands`, `protect_existing_tests`, `diff_budget`, `review_verdict`, `lean_check` |
 | `sessions` | `enabled: true`. `stages.design.session: "reuse"` resumes the design session on a replan. `stages.code.session: "fork:design"` forks the design session into a code session once per design revision and resumes that fork on feedback or retries. `--fresh-sessions` (on `run`, `resume`, `watch`, and `eval run`) disables reuse. Lineage is stored in `state.json` under `sessions`. |
