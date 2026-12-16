@@ -290,6 +290,8 @@ def _parse_event(line: str, tool_calls: list[str], echo: bool, cheat_hits: list[
             st["effort"] = str(e)
     elif etype in ("session.usage_checkpoint", "session.shutdown"):
         _apply_shutdown_usage(st, data)
+    elif etype == "session.compaction_complete" and data.get("success"):
+        st["context_compactions"] = st.get("context_compactions", 0) + 1
     elif etype == "assistant.usage":
         for dst, src in _TOK_MAP:
             if data.get(src):
@@ -298,8 +300,12 @@ def _parse_event(line: str, tool_calls: list[str], echo: bool, cheat_hits: list[
         srvs = [data.get("serverName")] + [s.get("name") or s.get("serverName") if isinstance(s, dict) else s for s in (data.get("servers") or [])]
         st.setdefault("mcp_servers", set()).update(str(s) for s in srvs if s)
     elif etype == "skill.invoked":
-        _record_inv(st, "skills", str(data.get("name") or data.get("skill") or ""), echo, "skill")
+        skill = str(data.get("name") or data.get("skill") or "")
+        _record_inv(st, "skills", skill, echo, "skill")
+        if skill:
+            st.setdefault("loaded_skills", []).append(skill)
     elif etype == "assistant.turn_start":
+        st["turns"] = st.get("turns", 0) + 1
         st["reason_buf"] = ""
         if spinner:
             spinner.set("Thinking...")
@@ -314,6 +320,11 @@ def _parse_event(line: str, tool_calls: list[str], echo: bool, cheat_hits: list[
         target = ui.format_tool_target(name, data, workdir)
         tool_calls.append(name)
         args = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
+        # Compare consecutive requests locally; don't retain tool arguments in telemetry.
+        key = hash((name, json.dumps(args, sort_keys=True))) if args and name != "read_powershell" else None
+        if key is not None and key == st.get("last_tool_key"):
+            st["repeat_calls"] = st.get("repeat_calls", 0) + 1
+        st["last_tool_key"] = key
         if name == "skill":
             _record_inv(st, "skills", str(args.get("skill") or (f"{args.get('server')}:{args.get('uri')}" if args.get("uri") else target)), echo, "skill")
         if mcp := _detect_mcp(name, data, args, st):
@@ -323,6 +334,8 @@ def _parse_event(line: str, tool_calls: list[str], echo: bool, cheat_hits: list[
             if m:
                 cheat_hits.append(f"{name}: {m.group(0)}")
         cid = str(data.get("toolCallId") or f"{name}:{len(tool_calls)}")
+        if name == "skill" and args.get("skill"):
+            st.setdefault("pending_skills", {})[cid] = str(args["skill"])
         st.setdefault("active", {})[cid] = (name, target, time.monotonic())
         if spinner:
             spinner.bump_tools(f"{name} {target}".strip())
@@ -331,8 +344,14 @@ def _parse_event(line: str, tool_calls: list[str], echo: bool, cheat_hits: list[
         elif echo and not data.get("toolCallId"):
             ui.tool_result(name, target, True, 0.0)
     elif etype == "tool.execution_complete":
+        if isinstance(data.get("success"), bool):
+            st["tool_results"] = st.get("tool_results", 0) + 1
+            st["tool_errors"] = st.get("tool_errors", 0) + int(not data["success"])
         cid = str(data.get("toolCallId") or "")
         info = st.get("active", {}).pop(cid, None)
+        skill = st.get("pending_skills", {}).pop(cid, None)
+        if skill and data.get("success") is True:
+            st.setdefault("loaded_skills", []).append(skill)
         if echo and info:
             name, target, t0 = info
             ui.tool_result(name, target, bool(data.get("success", True)), time.monotonic() - t0)
@@ -345,6 +364,9 @@ def _parse_event(line: str, tool_calls: list[str], echo: bool, cheat_hits: list[
                 st[dst] = int(st.get(dst) or 0) + int(data[src])
         content = data.get("content") or ""
         if content:
+            for name, reason in re.findall(r"(?m)^Skill skip: ([a-z0-9-]+) - ([^\r\n]+)", str(content)):
+                if reason.strip():
+                    st.setdefault("skill_skips", {})[name] = reason.strip()[:200]
             if echo:
                 ui.commentary(str(content))
             return str(content)

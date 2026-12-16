@@ -94,13 +94,25 @@ python sf.py config [--repo D:\src\my-repo]
 | `watch <pr_target> [-m PROMPT] [--repo DIR] [run flags...]` | Watch or revise an existing GitHub PR (`https://github.com/owner/repo/pull/N` or `owner/repo#N`). |
 | `review <pr_target> [-m PROMPT] [--repo DIR] [--model M] [--playwright] [--no-post] [--json]` | Review and locally validate an existing PR (posts bugs & inline comments, leaves/pushes no code changes). |
 | `status [run_id]` | List recent runs or print full JSON state for one run. |
-| `stats [--limit N] [--json] [--backfill]` | Aggregate run, session, model, stage, skill, and MCP metrics from `<home>/metrics.db`. |
+| `stats [--run RUN_ID] [--limit N] [--json] [--backfill]` | Aggregate metrics or one ordered attempt trace. `--limit` only limits recent runs. `--backfill` imports available run history and eligible session logs. |
 | `check [--repo DIR] [--base REF] [--stage S] [guardrails...]` | Run guardrails directly against a repo (defaults to `verify.validate` guardrails). |
 | `skills list\|validate` | List seed skills or validate `.github/skills/*` against the Agent Skills contract. |
 | `doctor` | Verify `python`, `git`, `gh`, `copilot`, and optional `lean`. |
 | `config [--repo DIR]` | Print the merged configuration. |
 | `prune [--all] [--dry-run]` | Remove finished per-run git worktrees under `<home>/worktrees` and prune git worktree metadata. |
 | `eval add\|run\|analyze\|report\|diagnose\|compare\|cleanup` | Automated benchmark eval runner (`--jobs 1\|2`), safe repo cleanup (preserving build caches), deterministic limits/gap tracking, and no-scoring Factory-vs-Reference PR diff diagnosis. |
+
+### Automatic run observations
+
+Each run writes `<home>/runs/<run_id>/observations.json` even when learning is disabled. The learning step gets the pre-learning snapshot. Finalization refreshes it with session usage, including learning. No stats command is needed. For later analysis use `sf stats --json` or `sf stats --run RUN_ID --json`.
+
+Follow `events.jsonl` by `trace.attempt_id` (one-based within a run). `retry_of` points to the previous attempt of that stage in the current round; `triggered_by` identifies the preceding non-OK transition. Compare `tree` fingerprints when available and open `session_logs` for the agent evidence. A repeated failure on an unchanged tree is different from a new failure after a change.
+
+- **First verify** counts only runs that reached verification. Recovery means a later verify advanced to `compact-pr` after the first did not. A minor verdict may trigger rework.
+- **Rework** is the share of repeated design, acceptance, code, verify and compaction attempts within each run, averaged with equal weight per run. A new PR feedback round resets the stage counters. Skips are excluded when recorded. Runtime is context, not a quality score.
+- **Problems** group check failures by role and exit status. `sf stats --run RUN_ID` identifies repeats by check ID and a digest of the normalized failure excerpt. Other failures and legacy history use broader categories, not proof of an identical bug. Expected failing baselines are excluded.
+- **Check cache** counts hits over eligible lookups, including cached failures. Cold, changed check, changed tree and bypassed lookups are misses. Skips, baselines and unavailable caches are excluded. Older runs without check traces do not contribute.
+- **Agent sessions** show cached input tokens as a share of reported input, turns, context compactions, tool errors among explicit completion results, and consecutive identical requests with arguments (excluding PowerShell polling). Repeats may be intentional. Missing event data is not evidence of zero errors.
 
 ### Terminal UI & logs
 
@@ -155,11 +167,11 @@ Precedence: `factory.json` (all defaults) ← `factory.local.json` ← `<repo>/.
 |---|---|
 | `home`, `memory` | `home: ./home` (`FACTORY_HOME` overrides); class-wise bounded memory (`setup`, `domain`, `code`, `workflow`) in `global/<class>.md` + `repos/<repo>/<class>.md` (1500 chars/class) with per-stage `stage_classes` filtering |
 | `ui` | `heartbeat_min: 10`, `summary_max_lines: 14`, `design_summary_max_lines: 120` / `12000` chars, `review_summary_max_lines: 120` / `12000` chars |
-| `limits` | `tries`: design `3`, acceptance `3`, code `4`, compact-pr `2`; `max_review_loops: 2`, `max_replans: 2`, `max_rounds: 3`, `session_timeout_min: 90` |
+| `limits` | `tries`: design `3`, acceptance `3`, code `4`, compact-pr `2`; `max_review_loops: 2`, `max_replans: 2`, `max_rounds: 3`, `session_timeout_min: 960` |
 | `stages` | Per-stage `enabled`, `brief`, `agent`, `model`, `reasoning_effort`, `timeout_min`, `guardrails` (`compact-pr.min_prod_lines: 40`). Set `stages.<stage>.model` (including `stages.verify.model`) in `factory.json`/`factory.local.json`, or pass `--stage-model STAGE=MODEL` per run, to override `copilot.model` for specific phases. |
 | `guardrails` | Settings for `files_exist`, `plan_valid`, `freeze`, `baseline`, `commands`, `protect_existing_tests`, `diff_budget`, `review_verdict`, `lean_check` |
 | `sessions` | `enabled: true`. `stages.design.session: "reuse"` resumes the design session on a replan. `stages.code.session: "fork:design"` forks the design session into a code session once per design revision and resumes that fork on feedback or retries. `--fresh-sessions` (on `run`, `resume`, `watch`, and `eval run`) disables reuse. Lineage is stored in `state.json` under `sessions`. |
-| `copilot` | `model: "claude-opus-5.5"`, `deny_tools`, `extra_args`, `phase_timeout_min: 30`, `infra_retries: 3`, `echo: true` |
+| `copilot` | `model: "claude-opus-5.5"`, `deny_tools`, `extra_args`, `phase_timeout_min: 180`, `infra_retries: 3`, `echo: true` |
 | `publish`, `workspace`, `watch` | `branch_prefix: "factory/"`, `exclude_from_commit`, `fork_on_readonly: true`, `interval_sec: 120`, `timeout_hours: 24` |
 
 ## Repository layout

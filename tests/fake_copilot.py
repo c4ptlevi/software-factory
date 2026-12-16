@@ -54,6 +54,8 @@ def main() -> int:
                 **review_info,
                 "learn_has_artifacts": (
                     "Implement add(a, b) cleanly." in prompt
+                    and '"first_verify": {"ok": 1}' in prompt
+                    and '"cached_input_pct"' in prompt
                     and "goal-add" in prompt
                     and "All 6 review dimensions passed." in prompt
                     and "RESEARCH_NOTE_MARKER" in prompt

@@ -14,7 +14,7 @@ $changed_files
 ## New PR Comments / Reviews / Failed Checks
 $pr_comments
 
-## Available Skills (optional)
+## Available Skills
 $skills
 
 ## Output Contract

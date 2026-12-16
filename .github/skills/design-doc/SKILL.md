@@ -12,15 +12,15 @@ description: Write or revise .factory/design.md (overview & root cause, decision
 2. **Inventory symmetry, callers & parity:** grep for (a) dual/counterpart methods (`Map`/`Verify`, `Encode`/`Decode`, `Write`/`Erase`, `RangeMap`, `Sync`/`Async`), (b) caller feature flags, config gates, and composed rules, and (c) sibling backends or fallbacks (`disk` vs `inmem`, byte/hash fallback). Either handle them in-scope or explicitly record why they stay out of scope.
 3. **Verify every factual claim in code:** before stating how a lock, lease, retry, timeout, default, or lower-layer helper behaves, read its implementation and cite `path:symbol` (or `path:line`). Never assert unverified behavior from memory.
 4. **Scope internal flags & lifecycles tightly:** avoid leaving transient state, shutdown/closed flags, or fallback toggles active outside the exact window they protect.
-5. **Resolve open choices from the codebase first:** follow the underlying invariant and task requirements first, then the closest analogous sibling in the repo.
+5. **Compare before selecting:** distinguish competing explanations of the problem from competing fixes. For a real choice, identify what would favor the simpler alternative before testing. Use a source constraint or a focused experiment to decide; a working prototype demonstrates feasibility, not necessity.
 6. **Close the invariant cleanly:** fix every adjacent seam where the new behavior would silently return wrong answers, OOM, bypass resource limits, or leave subsystem conformance tests skipped or failing — even across module boundaries — keeping edits focused on the invariant.
 
 ## Sections & visuals
 
 - **`## Overview & Root Cause`** — observed symptom/behavior, root cause, and fix summary (2–4 crisp bullets).
-- **`## Decisions & Choices`** — Markdown table (`| Decision / Choice | Alternatives Considered | Why / Trade-off |`) plus `### Scope & Non-Goals`.
+- **`## Decisions & Choices`** — Markdown table (`| Decision / Choice | Alternatives Considered | Why / Trade-off |`) plus `### Scope & Non-Goals`. Include decisive evidence and what would reverse the choice, not a list of hypothetical drawbacks.
 - **`## Edge Cases & Risks`** — failure modes, regressions, point-of-no-return / abort safety, and healthy-path behavior backed by `path:symbol` citations.
-- **`## Verification & Handoff Map`** — touched files/symbols plus **locally runnable** fast and full test/lint commands verified on this host.
+- **`## Verification & Handoff Map`** — integration points, constraints and choices left to Code. Separate commands actually run and results from proposed fast/full checks and CI-only commands. Do not run broad suites just to populate the handoff.
 
 Embed small inline ` ```mermaid ` diagrams (`flowchart`, `sequenceDiagram`, `stateDiagram-v2`, ≤ 10 nodes, real symbol names, 1-line italic caption) directly inside the section they clarify whenever they replace repetitive prose.
 

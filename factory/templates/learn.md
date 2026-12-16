@@ -8,6 +8,11 @@ $goal
 ## Run History
 $history
 
+## Observations
+$observations
+
+Use repeat signatures and retry links to locate the relevant attempts in the history. Check the evidence before proposing a lesson: a repeated call or a long run alone is not a defect. Distinguish a cached failure from a fresh execution. Leave uncertain explanations for later review rather than turning them into rules.
+
 ## Design & Markdown Artifacts
 $design
 

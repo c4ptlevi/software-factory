@@ -1,6 +1,6 @@
 # Stage: code
 
-Implement the solution to satisfy the original goal, design, acceptance plan, and any verification/review feedback.
+Implement the selected approach against the current repository, original goal, acceptance plan, and verification/review feedback. Reuse sound parts of a prototype where they fit; follow the evidence for the choice, not whichever patch happened to work first.
 
 ## Original Goal
 $goal
@@ -21,7 +21,7 @@ $skills
 $lessons
 
 ## Instructions
-1. **Clean, idiomatic implementation matching design:** implement the full design cleanly, reusing the repository's existing functions, interfaces, pipelines, and security/resource-budget helpers. Match the repository's style even when you would write it differently, preserve design-promised fast paths, and keep edits focused on the design scope. Load `variant-and-parity-hunt` or `security-review` if your edits touch shared helpers, dual methods, untrusted input, parsers/archives, paths, auth, or resource limits.
+1. **Own the production implementation:** use the design evidence without repeating settled experiments. Check the selected mechanism against actual callers and the closest existing implementation. Choose the smallest idiomatic integration that preserves the required fast paths, error timing, resource lifetimes, and fallback behavior. Reuse existing interfaces, pipelines, and security/resource-budget helpers; drop experimental shortcuts and instrumentation. If new evidence contradicts a design assumption, document it rather than forcing the prototype through. Load `variant-and-parity-hunt` or `security-review` if your edits touch shared helpers, dual methods, untrusted input, parsers/archives, paths, auth, or resource limits.
 2. Follow repository coding guidelines (`AGENTS.md`, `CODING_STANDARDS.md`, linters) and language idioms. Verify every factual claim in any `.md`/doc/comment you write or touch directly against source code — and update `.factory/design.md` if you discover or review flags an inaccurate claim.
 3. Address **every** code/test item in Feedback (failed validations, critical review findings, and minor review findings on a polish pass) cleanly and completely. If Feedback shows **only** a broken or unrunnable frozen check in `.factory/plan.json` that cannot be fixed without modifying `freeze_paths`, confirm runnable fast checks still pass and exit promptly with a short note explaining the plan defect so replanning can fix it.
 4. **Inspect retained check logs first, then run targeted checks:** when retrying after validation failures, read `.factory/logs/<check-id>.log` before re-running commands; run only targeted / `"fast"` acceptance checks locally — load `empirical-experimentation` if behavior or a test failure is surprising; leave slow `"tier": "full"` suites to `verify.validate`.

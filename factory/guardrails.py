@@ -262,8 +262,15 @@ def _run_batch(ctx: GuardrailContext, checks: list[dict], *, tier: str = "", fp:
                 if (isinstance(hit, dict) and hit.get("fp") == fp and hit.get("sig") == _check_sig(chk)
                         and isinstance(row, dict) and (row.get("passed") or (reuse_failed and not row.get("timed_out")))):
                     ui.check_line(cid, "cached", "(unchanged)" if row.get("passed") else "(unchanged fail)", tier=ctier)
-                    return {**row, "cached": True}
-                return _run_one(ctx, chk, env, g)
+                    return {**row, "cached": True, "cache_status": "hit"}
+                result = _run_one(ctx, chk, env, g)
+                if cache is not None:
+                    result["cache_status"] = (
+                        "unavailable" if not fp else "cold" if not isinstance(hit, dict)
+                        else "check_changed" if hit.get("sig") != _check_sig(chk)
+                        else "tree_changed" if hit.get("fp") != fp else "bypassed"
+                    )
+                return result
             finally:
                 with lock:
                     active.remove(cid); done += 1; _upd()
@@ -283,6 +290,7 @@ def check_baseline(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
     rows = _run_batch(ctx, checks)
     bad = []
     for r in rows:
+        before = len(bad)
         r["baseline_verdict"] = v = baseline_verdict(r["expect_baseline"], r["passed"], r["is_guard"])
         chk = by_id.get(r["id"], {})
         log_txt = (read_text(ctx.repo_dir / r["log_path"], "") or "") if r.get("log_path") else "\n".join(r.get("failure_lines", []))
@@ -297,6 +305,8 @@ def check_baseline(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
             if not re.search(pat, log_txt, re.M):
                 r["baseline_verdict"] = "regex_mismatch"
                 bad.append(f"{r['id']}: fail-first baseline output did not match baseline_regex {pat!r}")
+        if len(bad) > before:
+            r["rejected"] = True
     write_json(ctx.repo_dir / ".factory/state/baseline.json", {"checks": rows})
     return (GuardrailResult(False, "baseline", "fail", "; ".join(bad), {"checks": rows}) if bad
             else GuardrailResult(True, "baseline", "ok", f"baseline verified for {len(rows)} check(s)", {"checks": rows}))
@@ -363,6 +373,7 @@ def check_commands(ctx: GuardrailContext, _arg: str = "") -> GuardrailResult:
 
     evidence = {"passed": bool(rows) and all(r["passed"] for r in rows), "checks": rows}
     write_json(ctx.repo_dir / g["evidence_path"], evidence)
+    evidence["tree"] = fp
     failed = [r for r in rows if not r["passed"] and not r.get("skipped")]
     if failed:
         evidence["feedback_extra"] = "\n\n".join(

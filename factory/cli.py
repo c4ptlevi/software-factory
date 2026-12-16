@@ -171,7 +171,21 @@ def cmd_stats(args: argparse.Namespace) -> int:
     cfg = load_config()
     if args.backfill:
         nr, ns = metrics.backfill(cfg)
-        print(f"Backfilled {nr} run(s) and {ns} session(s) into {metrics.db_path(cfg)}")
+        if not args.json:
+            print(f"Backfilled {nr} run(s) and {ns} session(s) into {metrics.db_path(cfg)}")
+    if args.run:
+        usage = metrics.run_usage(cfg, args.run)
+        diag = usage["diagnostics"]
+        if not diag["timeline"] and not usage["total"]["sessions"]:
+            raise ValueError(f"No metrics for run {args.run}")
+        if args.json:
+            print(json.dumps(usage, indent=2))
+            return 0
+        lines = [f"{i}. {r['stage']} [{r['outcome']}] -> {r['next_stage']} " + ", ".join(r.get("problems", []))
+                 for i, r in enumerate(diag["timeline"], 1)]
+        ui.stage_summary(f"Run trace: {args.run}", lines)
+        ui.usage_summary(usage)
+        return 0
     d = metrics.summary(cfg, limit=args.limit)
     if args.json:
         print(json.dumps(d, indent=2)); return 0
@@ -477,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
     st.set_defaults(func=cmd_status)
 
     mt = sub.add_parser("stats", help="Show aggregate metrics and sessions from SQLite")
+    mt.add_argument("--run", metavar="RUN_ID", help="Show one run's attempt trace, rework and check cache")
     mt.add_argument("--limit", type=int, default=10, help="Number of recent runs to show")
     mt.add_argument("--json", action="store_true", help="Print JSON output")
     mt.add_argument("--backfill", action="store_true", help="Import existing run folders into metrics.db first")

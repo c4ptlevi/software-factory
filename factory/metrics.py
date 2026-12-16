@@ -1,15 +1,18 @@
 """Stdlib SQLite telemetry store for factory runs, agent sessions, stage outcomes, skills, and MCPs."""
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import sqlite3
 from collections import Counter
 from contextlib import contextmanager, suppress
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
 from .config import factory_env, factory_home
-from .util import now_iso, read_json
+from .util import append_jsonl, now_iso, read_json, write_json
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -39,6 +42,8 @@ _RUN_EXTRA_COLS = (
 )
 _SESS_EXTRA_COLS = (
     ("ai_credits", "REAL"), ("input_tokens", "INTEGER"), ("output_tokens", "INTEGER"), ("cache_read_tokens", "INTEGER"),
+    ("turns", "INTEGER"), ("tool_results", "INTEGER"), ("tool_errors", "INTEGER"),
+    ("repeat_calls", "INTEGER"), ("context_compactions", "INTEGER"),
 )
 _PHASE_ORDER = ("design", "acceptance", "code", "verify-review", "compact-pr", "respond", "learn")
 
@@ -81,13 +86,19 @@ ON CONFLICT(run_id) DO UPDATE SET
 _SESS_SQL = """INSERT INTO sessions(run_id, session_id, stage, agent, model, effort,
   exit_code, timed_out, ok, duration_sec, api_duration_ms, premium_requests,
   tool_count, skills_json, mcps_json, lines_added, lines_removed, files_modified,
-  events_path, started_at, finished_at, ai_credits, input_tokens, output_tokens, cache_read_tokens)
-  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  events_path, started_at, finished_at, ai_credits, input_tokens, output_tokens, cache_read_tokens,
+  turns, tool_results, tool_errors, repeat_calls, context_compactions)
+  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(events_path) DO UPDATE SET
   session_id=COALESCE(NULLIF(excluded.session_id,''), sessions.session_id),
   agent=COALESCE(NULLIF(excluded.agent,''), sessions.agent),
   model=COALESCE(NULLIF(excluded.model,''), sessions.model),
   effort=COALESCE(NULLIF(excluded.effort,''), sessions.effort),
+  turns=COALESCE(excluded.turns, sessions.turns),
+  tool_results=COALESCE(excluded.tool_results, sessions.tool_results),
+  tool_errors=COALESCE(excluded.tool_errors, sessions.tool_errors),
+  repeat_calls=COALESCE(excluded.repeat_calls, sessions.repeat_calls),
+  context_compactions=COALESCE(excluded.context_compactions, sessions.context_compactions),
   ai_credits=MAX(COALESCE(sessions.ai_credits,0), excluded.ai_credits),
   input_tokens=MAX(COALESCE(sessions.input_tokens,0), excluded.input_tokens),
   output_tokens=MAX(COALESCE(sessions.output_tokens,0), excluded.output_tokens),
@@ -125,7 +136,9 @@ def _sess_params(run_id: str, stage: str, agent: str, res: Any, started_at: str 
             int(chg.get("linesRemoved") or 0), len(chg.get("filesModified") or ()),
             str(res.events_path) if res.events_path else None, started_at, finished_at,
             round(float(t.get("ai_credits") or 0.0), 4), int(t.get("input_tokens") or 0),
-            int(t.get("output_tokens") or 0), int(t.get("cache_read_tokens") or 0))
+            int(t.get("output_tokens") or 0), int(t.get("cache_read_tokens") or 0),
+            t.get("turns"), t.get("tool_results"), t.get("tool_errors"),
+            t.get("repeat_calls", 0) if "last_tool_key" in t else None, t.get("context_compactions"))
 
 
 def record_run(cfg: dict, state: dict, *, duration_sec: float | None = None, finished: bool = False) -> None:
@@ -138,12 +151,121 @@ def record_session(cfg: dict, run_id: str, stage: str, agent: str | None, res: A
         con.execute(_SESS_SQL, _sess_params(run_id, stage, agent or "", res, started_at, now_iso()))
 
 
+class Recorder:
+    """Keep attempt evidence with run history; SQLite is a best-effort index."""
+
+    def __init__(self, cfg: dict, run_dir: Path, state: dict):
+        self.cfg, self.run_dir, self.state = cfg, run_dir, state
+        self.trace: dict = {}
+
+    def begin(self) -> None:
+        history = self.state["history"]
+        self.trace = {"attempt_id": len(history) + 1}
+        stage = self.state["ctl"]["stage"]
+        for i in range(len(history) - 1, -1, -1):
+            prev = history[i]
+            if prev["stage"] == "watch" and prev["outcome"] == "feedback":
+                break
+            if prev["stage"] == stage and not prev.get("trace", {}).get("skipped"):
+                self.trace["retry_of"] = i + 1
+                break
+        if history:
+            last = history[-1]
+            if last.get("next") == stage and last["outcome"] != "ok":
+                self.trace["triggered_by"] = len(history)
+
+    def session(self, label: str, agent: str | None, res: Any, started_at: str) -> None:
+        record_session(self.cfg, self.state["run_id"], label, agent, res, started_at=started_at)
+        if res.events_path:
+            self.trace.setdefault("session_logs", []).append(Path(res.events_path).name)
+        if res.timed_out:
+            self.trace["timeout_source"] = label
+
+    def log_path(self, label: str, attempt: int) -> Path:
+        prefix = f"{label}-{len(self.state['history'])}"
+        while True:
+            path = self.run_dir / (f"{prefix}.{attempt}.jsonl" if attempt else f"{prefix}.jsonl")
+            if not path.exists():
+                return path
+            attempt += 1
+
+    def checks(self, results: list) -> None:
+        with suppress(Exception):
+            capture_checks(self.trace, results)
+
+    def finish(self, outcome: str, next_stage: str, effect: str, elapsed: float, expired: bool) -> None:
+        ctl = self.state["ctl"]
+        if outcome == "timeout" and expired:
+            self.trace["timeout_source"] = "session"
+        rec = {"ts": datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z"),
+               "stage": ctl["stage"], "outcome": outcome, "next": next_stage, "effect": effect,
+               "duration_sec": round(elapsed, 2), "trace": self.trace,
+               "iter": ctl["iter"], "review_loops": ctl.get("review_loops", 0), "replans": ctl["replans"]}
+        self.state["history"].append(rec)
+        self.trace = {}
+        append_jsonl(self.run_dir / "events.jsonl", rec)
+        record_stage(self.cfg, self.state["run_id"], ctl["stage"], outcome, next_stage, effect,
+                     duration_sec=elapsed, ts=rec["ts"], trace=rec["trace"])
+
+    def snapshot(self, elapsed: float) -> dict:
+        rid = self.state["run_id"]
+        usage = {"diagnostics": _diagnostics(dict(h, run_id=rid, next_stage=h.get("next"))
+                                             for h in self.state["history"])}
+        with suppress(Exception):
+            usage.update(run_usage(self.cfg, rid, total_elapsed_sec=elapsed, include_trace=False))
+        with suppress(OSError):
+            write_json(self.run_dir / "observations.json", {
+                "run_id": rid, "status": self.state["status"], "verified": self.state["ctl"]["verified"],
+                "events": "events.jsonl", "log": "run.log",
+                "base_sha": self.state.get("base_sha"), "updated_at": now_iso(), **usage,
+            })
+        return usage
+
+
+def capture_checks(trace: dict, results: list) -> None:
+    """Keep counts and short failure signatures, never commands or their output."""
+    for result in results:
+        if result.name not in ("commands", "baseline"):
+            if not result.ok:
+                trace.setdefault("problems", []).append(f"{result.name}:{result.outcome}")
+            continue
+        if result.details.get("tree"):
+            trace["tree"] = result.details["tree"]
+        counts = trace.setdefault("checks", Counter())
+        for row in result.details.get("checks", []):
+            if row.get("skipped"):
+                counts["skipped"] += 1
+                continue
+            if result.name == "baseline":
+                counts["baseline"] += 1
+                if not row.get("rejected"):
+                    continue
+                reason = "baseline:" + row["baseline_verdict"]
+            else:
+                counts[row.get("cache_status", "unavailable")] += 1
+                if row.get("cached"):
+                    counts["cached_failures"] += int(not row["passed"])
+                elif row.get("retried"):
+                    counts["retried"] += 1
+                    counts["retry_passed"] += int(row["passed"])
+                if row["passed"]:
+                    continue
+                reason = "guard" if row.get("is_guard") else "goal" if row.get("goal") else "check"
+                reason += ":timeout" if row.get("timed_out") else f":exit={row['code']}"
+            check = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(row["id"]))[:64]
+            excerpt = " ".join(row.get("failure_lines", [])[:3])
+            normalized = re.sub(r"0x[\da-f]+|\b\d+(?:\.\d+)?\s*(?:ms|s)\b", "#", excerpt.lower())
+            sig = hashlib.sha256(normalized.encode()).hexdigest()[:12]
+            trace.setdefault("problems", []).append(f"{reason}/{check}/{sig}")
+
+
 def record_stage(cfg: dict, run_id: str, stage: str, outcome: str, next_stage: str = "",
-                 effect: str = "", duration_sec: float | None = None, detail: str = "", ts: str | None = None) -> None:
+                 effect: str = "", duration_sec: float | None = None, detail: str = "", ts: str | None = None,
+                 trace: dict | None = None) -> None:
     with suppress(Exception), _connect(cfg) as con:
         con.execute(_STAGE_SQL, (run_id, stage, outcome, next_stage, effect,
                                  round(float(duration_sec), 2) if duration_sec is not None else None,
-                                 detail[:300], ts or now_iso()))
+                                 json.dumps(trace) if trace else detail[:300], ts or now_iso()))
 
 
 def backfill(cfg: dict) -> tuple[int, int]:
@@ -165,7 +287,8 @@ def backfill(cfg: dict) -> tuple[int, int]:
             n_runs += 1
             for h in st.get("history") or []:
                 con.execute(_STAGE_SQL, (rid, h.get("stage", ""), h.get("outcome", ""), h.get("next", ""),
-                                         h.get("effect", ""), None, "", h.get("ts") or now_iso()))
+                                         h.get("effect", ""), h.get("duration_sec"), json.dumps(h.get("trace", {})),
+                                         h.get("ts") or now_iso()))
             # Resumed/forked invocations were billed live as deltas; re-importing would merge in cumulative totals.
             # A fresh session that is later resumed has newer cumulative totals in its session-state, so never enrich it.
             reused_log = [e for e in ((st.get("sessions") or {}).get("log") or [])
@@ -199,6 +322,8 @@ def _phase_rows(rows: list[dict]) -> tuple[dict, list[dict]]:
         **r, "duration_sec": round(float(r["duration_sec"]), 2),
         "ai_credits": round(float(r["ai_credits"]), 4), "premium_requests": round(float(r["premium_requests"]), 2),
         "total_tokens": (ttok := int(r["input_tokens"]) + int(r["output_tokens"])),
+        "cached_input_pct": pct(r["cache_read_tokens"], r["input_tokens"]) if r["input_tokens"] else None,
+        "tool_error_pct": pct(r["tool_errors"], r["tool_results"]) if r["tool_results"] else None,
         "credits_pct": pct(float(r["ai_credits"]), tot["ai_credits"]) if tot["ai_credits"] > 0 else pct(float(r["premium_requests"]), tot["premium_requests"]),
         "tokens_pct": pct(ttok, tot["total_tokens"]), "time_pct": pct(float(r["duration_sec"]), tot["duration_sec"]),
     } for r in sorted(rows, key=lambda x: (order.get(x["phase"], 99), x["phase"]))]
@@ -206,20 +331,99 @@ def _phase_rows(rows: list[dict]) -> tuple[dict, list[dict]]:
 
 
 _PHASE_SQL = """SELECT COALESCE(NULLIF(stage,''),'other') phase, COUNT(*) sessions,
+    COUNT(turns) turn_sessions, SUM(turns) turns, SUM(tool_results) tool_results, SUM(tool_errors) tool_errors,
+    SUM(repeat_calls) repeat_calls, SUM(context_compactions) context_compactions,
     COALESCE(SUM(duration_sec),0) duration_sec, COALESCE(SUM(ai_credits),0) ai_credits,
     COALESCE(SUM(premium_requests),0) premium_requests,
     COALESCE(SUM(input_tokens),0) input_tokens, COALESCE(SUM(output_tokens),0) output_tokens,
     COALESCE(SUM(cache_read_tokens),0) cache_read_tokens FROM sessions"""
 
 
-def run_usage(cfg: dict, run_id: str, *, total_elapsed_sec: float | None = None) -> dict:
+def _stage_rows(con: sqlite3.Connection, run_id: str | None) -> Iterator[dict]:
+    sql = "SELECT run_id, stage, outcome, next_stage, effect, duration_sec, detail, ts FROM stages"
+    args = () if run_id is None else (run_id,)
+    if run_id is not None:
+        sql += " WHERE run_id=?"
+    for row in con.execute(sql + " ORDER BY run_id, ts, id", args):
+        event = dict(row)
+        with suppress(ValueError):
+            data = json.loads(event.pop("detail") or "{}")
+            if isinstance(data, dict):
+                event["trace"] = data
+        yield event
+
+
+def _diagnostics(rows: Iterator[dict], *, timeline: bool = False) -> dict:
+    first, checks, causes, repeats, by_stage = Counter(), Counter(), Counter(), Counter(), Counter()
+    affected, verified, recovered, traced = set(), set(), set(), set()
+    attempts, rework, timeouts = Counter(), Counter(), Counter()
+    events = []
+    previous = None
+    for row in rows:
+        rid, stage, outcome = row["run_id"], row["stage"], row["outcome"]
+        if rid != previous:
+            previous = rid
+            seen, problems = set(), set()
+        trace = row.pop("trace", {})
+        if "checks" in trace:
+            traced.add(rid)
+            checks.update(trace["checks"])
+        redo = stage in seen and not trace.get("skipped")
+        if not trace.get("skipped") and stage in ("design", "acceptance", "code", "verify", "compact-pr"):
+            attempts[rid] += 1
+            seen.add(stage)
+            if redo:
+                by_stage[stage] += 1
+                rework[rid] += 1
+        elif stage == "watch" and outcome == "feedback":
+            seen.clear()
+        if stage == "verify" and not trace.get("skipped"):
+            if rid not in verified:
+                verified.add(rid)
+                first[outcome] += 1
+                if row["next_stage"] != "compact-pr":
+                    affected.add(rid)
+            elif rid in affected and row["next_stage"] == "compact-pr":
+                recovered.add(rid)
+        issues = set(trace.get("problems", []))
+        if outcome == "timeout":
+            timeouts[trace.get("timeout_source", "unknown")] += 1
+        if not issues and outcome in ("fail", "timeout", "critical", "redesign", "plan_defect"):
+            issues.add(f"{stage}:{outcome}")
+        for issue in issues:
+            category = issue.partition("/")[0]
+            causes[category] += 1
+            if issue in problems:
+                repeats[category] += 1
+        if timeline:
+            events.append({**row, **trace, "rework": redo, "repeated": sorted(problems & issues)})
+        problems.update(issues)
+    hits = checks["hit"]
+    lookups = hits + sum(checks[k] for k in ("cold", "tree_changed", "check_changed", "bypassed"))
+    total, extra = sum(attempts.values()), sum(rework.values())
+    return {
+        "first_verify": dict(first), "verify_runs": len(verified), "not_accepted_first": len(affected),
+        "recovered": len(recovered), "unresolved": len(affected - recovered),
+        "attempts": total, "rework_attempts": extra, "rework_runs": len(rework), "attempt_runs": len(attempts),
+        "mean_rework_pct": round(100 * sum(rework[k] / n for k, n in attempts.items()) / len(attempts), 1) if attempts else None,
+        "rework_by_stage": dict(by_stage), "timeout_sources": dict(timeouts),
+        "problems": dict(causes.most_common()), "repeated": dict(repeats.most_common()),
+        "check_runs": len(traced), "checks": dict(checks), "cache_lookups": lookups,
+        "cache_hit_pct": round(100 * hits / lookups, 1) if lookups else None,
+        **({"timeline": events} if timeline else {}),
+    }
+
+
+def run_usage(cfg: dict, run_id: str, *, total_elapsed_sec: float | None = None,
+              include_trace: bool = True) -> dict:
     """Aggregate total tokens, AI credits, premium requests, duration, and per-phase distribution for one run."""
     with _connect(cfg) as con:
         rows = [dict(r) for r in con.execute(f"{_PHASE_SQL} WHERE run_id=? GROUP BY 1", (run_id,))]
+        trace = {"diagnostics": _diagnostics(_stage_rows(con, run_id), timeline=True)} if include_trace else {}
     tot, by_phase = _phase_rows(rows)
     if total_elapsed_sec is not None:
         tot["total_elapsed_sec"] = round(float(total_elapsed_sec), 2)
-    return {"total": tot, "by_phase": by_phase}
+    return {"total": tot, "by_phase": by_phase, **trace}
 
 
 def summary(cfg: dict, *, limit: int = 10) -> dict:
@@ -243,6 +447,7 @@ def summary(cfg: dict, *, limit: int = 10) -> dict:
         by_stage = q("""SELECT stage, COUNT(*) runs, SUM(outcome='ok') ok, ROUND(AVG(duration_sec),1) avg_sec
             FROM stages GROUP BY stage ORDER BY runs DESC""")
         _, by_phase = _phase_rows(q(f"{_PHASE_SQL} GROUP BY 1"))
+        diagnostics = _diagnostics(_stage_rows(con, None))
         sk, mcp = Counter(), Counter()
         for r in con.execute("SELECT skills_json, mcps_json FROM sessions"):
             with suppress(Exception):
@@ -262,4 +467,4 @@ def summary(cfg: dict, *, limit: int = 10) -> dict:
             GROUP BY r.run_id ORDER BY COALESCE(r.updated_at, r.started_at) DESC LIMIT ?""", limit)
     return {"db_path": str(db_path(cfg)), "overall": {**r_ov, **s_ov}, "compaction": comp, "by_model": by_model,
             "by_stage": by_stage, "by_phase": by_phase, "skills": sk.most_common(12), "mcps": mcp.most_common(12),
-            "recent_runs": recent}
+            "recent_runs": recent, "diagnostics": diagnostics}

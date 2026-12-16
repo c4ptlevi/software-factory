@@ -40,7 +40,7 @@
     "max_review_loops": 2,
     "max_replans": 2,
     "max_rounds": 3,
-    "session_timeout_min": 180
+    "session_timeout_min": 960
   },
   "stages": {
     "design": {
@@ -50,7 +50,7 @@
       "skills": ["design-doc", "empirical-experimentation", "variant-and-parity-hunt", "security-review", "formal-verification", "lean-proving"],
       "model": null,
       "reasoning_effort": null,
-      "timeout_min": 20,
+      "timeout_min": 150,
       "session": "reuse",
       "guardrails": ["files_exist:design"]
     },
@@ -61,7 +61,7 @@
       "skills": ["verification-evidence-plan", "property-and-differential-testing", "adversarial-stress-testing", "security-review", "playwright-browser-testing"],
       "model": null,
       "reasoning_effort": null,
-      "timeout_min": 20,
+      "timeout_min": 150,
       "guardrails": ["plan_valid", "protect_existing_tests", "baseline", "freeze"]
     },
     "code": {
@@ -71,7 +71,7 @@
       "skills": ["empirical-experimentation", "code-simplification", "variant-and-parity-hunt", "security-review", "lean-proving"],
       "model": null,
       "reasoning_effort": null,
-      "timeout_min": 30,
+      "timeout_min": 180,
       "session": "fork:design",
       "guardrails": []
     },
@@ -95,7 +95,7 @@
           "skills": ["security-review", "variant-and-parity-hunt", "adversarial-stress-testing", "property-and-differential-testing", "playwright-browser-testing", "code-simplification", "formal-verification", "lean-proving"],
           "model": null,
           "reasoning_effort": null,
-          "timeout_min": 20,
+          "timeout_min": 150,
           "tries": 2,
           "clean_worktree": true,
           "guardrails": ["review_verdict"]
@@ -109,7 +109,7 @@
       "skills": ["code-simplification", "lean-proving", "property-and-differential-testing"],
       "model": null,
       "reasoning_effort": null,
-      "timeout_min": 15,
+      "timeout_min": 90,
       "min_prod_lines": 40,
       "min_total_lines": 100,
       "guardrails": ["plan_valid", "compact_pr_plan", "protect_existing_tests", "diff_budget", "commands"]
@@ -121,7 +121,7 @@
       "skills": ["empirical-experimentation"],
       "model": null,
       "reasoning_effort": null,
-      "timeout_min": 15
+      "timeout_min": 90
     },
     "learn": {
       "enabled": true,
@@ -129,7 +129,7 @@
       "agent": "factory-librarian",
       "model": null,
       "reasoning_effort": null,
-      "timeout_min": 5
+      "timeout_min": 30
     }
   },
   "guardrails": {
@@ -154,7 +154,7 @@
     },
     "commands": {
       "enabled": true,
-      "default_timeout_sec": 300,
+      "default_timeout_sec": 900,
       "output_tail_chars": 3000,
       "evidence_path": ".factory/state/evidence.json",
       "extra_checks_path": ".factory/extra_checks.json",
@@ -223,7 +223,7 @@
       "shell(git switch)",
       "shell(gh)"
     ],
-    "phase_timeout_min": 30,
+    "phase_timeout_min": 180,
     "infra_retries": 3,
     "infra_retry_backoff_sec": 10,
     "echo": true

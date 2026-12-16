@@ -16,7 +16,7 @@ from .config import FACTORY_ROOT, TEMPLATES_DIR, apply_env, factory_env, factory
 from .copilot import AgentResult, fork_session, run_agent, session_exists, session_state_dir, valid_session_id
 from .design_html import render_design_html
 from .guardrails import GuardrailContext, GuardrailResult, _worktree_fp, evidence_digest, render_pr_body, run_guardrails
-from .skills import catalog_text
+from .skills import catalog_text, skill_instructions
 from .util import (
     IS_WINDOWS, append_jsonl, extract_json, log, new_run_id, now_iso, read_json, read_text,
     render, write_json, write_text,
@@ -148,6 +148,7 @@ class Factory:
         if state is None:
             shutil.rmtree(self.repo_dir / ".factory", ignore_errors=True)
         self.state = state or self._init_state()
+        self.recorder = metrics.Recorder(cfg, self.run_dir, self.state)
         self._save()
 
     def _init_state(self) -> dict:
@@ -245,8 +246,10 @@ class Factory:
         tpl = TEMPLATES_DIR / spec["brief"]
         needed = set(re.findall(r"\$([a-zA-Z_][a-zA-Z0-9_]*)", read_text(tpl, "") or ""))
         bvars = {**self._brief_vars(label, needed - set(extra_vars or {}), stage_skills=spec.get("skills")), **(extra_vars or {})}
+        stage_skills = (spec.get("skills") or []) if "skills" in needed else []
+        if stage_skills:
+            bvars["skills"] = skill_instructions(stage_skills) + bvars["skills"]
         prompt = render(tpl, **bvars)
-        n = len(self.state["history"])
         extra_dirs = ([FACTORY_ROOT] if FACTORY_ROOT != self.repo_dir else []) + ([self.run_dir] if label == "learn" else [])
         kind = control.SESSION_STAGE.get(label, "respond")
         mode = _SESSION_MODES.get(kind)
@@ -255,7 +258,7 @@ class Factory:
         home = factory_env(self.cfg).get("COPILOT_HOME")
         action = control.resolve_session(enabled, kind, sess)
         for k in range(3):
-            ev_path = self.run_dir / (f"{label}-{n}.jsonl" if k == 0 else f"{label}-{n}.{k}.jsonl")
+            ev_path = self.recorder.log_path(label, k)
             resume, forked = None, None
             if action == "fork_design":
                 resume = forked = fork_session(sess["design_id"], home)
@@ -274,7 +277,7 @@ class Factory:
                             extra_dirs=extra_dirs or None, stage_label=label,
                             heartbeat_sec=float(self.cfg["ui"]["heartbeat_min"]) * 60.0,
                             remaining_fn=self._remaining_sec, resume_session=resume)
-            metrics.record_session(self.cfg, self.run_id, label, spec.get("agent"), res, started_at=started_at)
+            self.recorder.session(label, spec.get("agent"), res, started_at)
             if (resume and not res.ok and not res.timed_out and not res.tool_calls and not res.cheat_hits
                     and k < 2 and self._remaining_sec() > 0):
                 log(f"{label}: {action.replace('_', ' ')} {resume} failed (exit {res.exit_code}); falling back", level="warning")
@@ -287,6 +290,11 @@ class Factory:
                 timeout = min(timeout, self._remaining_sec())
                 continue
             break
+        if res.ok and stage_skills:
+            missing = set(stage_skills).difference(res.telemetry.get("loaded_skills", ()),
+                                                   res.telemetry.get("skill_skips", ()))
+            if missing:
+                log(f"{label}: skills without a confirmed load or skip reason: {', '.join(sorted(missing))}", level="warning")
         if kind in _SESSION_MODES:
             tid = str(res.telemetry.get("session_id") or "")
             new_id = resume or tid
@@ -446,6 +454,7 @@ class Factory:
             return "timeout"
         spec = self.cfg["stages"][stage]
         if not spec.get("enabled", True):
+            self.recorder.trace["skipped"] = True
             log(f"{stage}: disabled -- skipping")
             return "ok"
         if stage == "verify":
@@ -453,6 +462,7 @@ class Factory:
         snap = None
         if stage == "compact-pr":
             if (snap := self._compact_snap(spec)) is None:
+                self.recorder.trace["skipped"] = True
                 return "ok"
         rem, sep = ui.fmt_dur(self._remaining_sec()), ui.glyph("·", "|")
         it = self._iter_tag(stage)
@@ -497,6 +507,7 @@ class Factory:
                                replan=bool(ctl.get("replans") or ctl.get("rev")
                                            or (stage == "acceptance" and any(h.get("stage") == "code" for h in self.state.get("history", [])))))
         outcome, results = run_guardrails(spec.get("guardrails", []), ctx)
+        self.recorder.checks(results)
         final = "timeout" if self._remaining_sec() <= 0 else outcome
         if final != "ok":
             _record_feedback(self.repo_dir, f"{stage} guardrails failed", results)
@@ -526,6 +537,8 @@ class Factory:
 
     def _run_verify(self, spec: dict) -> str:
         """Converged verify stage: deterministic validation -> adversarial stress-test & multi-aspect review."""
+        if not any(s.get("enabled", True) for s in spec.get("steps", [])):
+            self.recorder.trace["skipped"] = True
         sep = ui.glyph("·", "|")
         review_vars: dict[str, str] | None = None
         for step_cfg in spec.get("steps", []):
@@ -565,6 +578,7 @@ class Factory:
             ctx = GuardrailContext(self.repo_dir, self.git, self.state["base_sha"], self.cfg, "verify",
                                    step=name, remaining_fn=self._remaining_sec, last_message=last_msg)
             outcome, results = run_guardrails(step_cfg.get("guardrails", []), ctx)
+            self.recorder.checks(results)
             if name == "validate" and outcome == "fail":
                 outcome = self._check_verify_stall(ctx, results, outcome)
             elif name == "validate" and outcome == "ok":
@@ -945,10 +959,7 @@ class Factory:
         sess_el = time.monotonic() - t0
         total_el = round(base_elapsed + sess_el, 2)
         self.state["elapsed_sec"] = total_el
-        try:
-            usage = metrics.run_usage(self.cfg, self.run_id, total_elapsed_sec=total_el)
-        except Exception:
-            usage = {}
+        usage = self.recorder.snapshot(total_el)
         tot = usage.get("total") or {}
         if tot.get("sessions"):
             self.state["usage"] = usage
@@ -975,6 +986,7 @@ class Factory:
         spec = self.cfg["stages"]["learn"]
         if not spec.get("enabled", True) or self._remaining_sec() <= 0:
             return
+        observations = self.recorder.snapshot(self.state.get("elapsed_sec", 0))
         log(f"Running post-run learn ({self._model_tag(spec)})", level="stage")
         gtxt, rtxt, _ = self._load_lessons()
         arts = self._learn_artifacts()
@@ -983,7 +995,8 @@ class Factory:
             classes = mcfg["classes"]
             res, timed_out = self._run_agent_spec("learn", spec, {
                 **arts,
-                "history": json.dumps(self.state["history"], indent=2),
+                "history": json.dumps(self.state["history"]),
+                "observations": json.dumps(observations),
                 "classes": ", ".join(classes),
                 "global_lessons": gtxt or "(empty)", "repo_lessons": rtxt or "(empty)",
                 "max_chars": str(int(mcfg["max_chars"])), "max_repo_chars": str(int(mcfg["max_repo_chars"])),
@@ -1039,6 +1052,7 @@ class Factory:
                 ui.stage_summary("goal", goal_lines, max_lines=8, max_chars=900)
             while self.state["ctl"]["stage"] != "done":
                 stage, st_t0 = self.state["ctl"]["stage"], time.monotonic()
+                self.recorder.begin()
                 if stage in ("design", "acceptance", "code", "verify", "compact-pr"):
                     outcome = self._run_stage(stage)
                 elif stage == "publish":
@@ -1053,12 +1067,7 @@ class Factory:
                 nxt, effect = control.step(lim, cur_ctl, outcome)
                 if stage == "verify" and outcome == "minor" and nxt["stage"] == "compact-pr":
                     (self.repo_dir / ".factory/feedback.md").unlink(missing_ok=True)
-                rec = {"ts": now_iso(), "stage": stage, "outcome": outcome, "next": nxt["stage"], "effect": effect,
-                       "iter": cur_ctl["iter"], "review_loops": cur_ctl.get("review_loops", 0), "replans": cur_ctl["replans"]}
-                self.state["history"].append(rec)
-                append_jsonl(self.run_dir / "events.jsonl", rec)
-                metrics.record_stage(self.cfg, self.run_id, stage, outcome, nxt["stage"], effect,
-                                     duration_sec=time.monotonic() - st_t0, ts=rec["ts"])
+                self.recorder.finish(outcome, nxt["stage"], effect, time.monotonic() - st_t0, self._remaining_sec() <= 0)
                 self.state["ctl"] = nxt
                 self._apply_effect(effect)
                 self.state["elapsed_sec"] = round(base_elapsed + (time.monotonic() - t0), 2)

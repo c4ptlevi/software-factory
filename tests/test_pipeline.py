@@ -77,6 +77,11 @@ class PipelineEndToEndTest(unittest.TestCase):
         # End-of-run telemetry tracks cumulative time, tokens, AI credits, and phase distribution
         self.assertGreaterEqual(state.get("elapsed_sec", -1), 0)
         usage = state.get("usage") or {}
+        diag = usage["diagnostics"]
+        self.assertEqual(diag["first_verify"], {"ok": 1})
+        self.assertEqual(diag["rework_attempts"], 0)
+        self.assertGreater(diag["checks"]["baseline"], 0)
+        self.assertEqual(diag["problems"], {})  # Expected red baseline is not a defect.
         self.assertAlmostEqual(usage["total"]["ai_credits"], 10.5, places=2)
         self.assertEqual(usage["total"]["input_tokens"], 67_000)
         self.assertEqual(usage["total"]["output_tokens"], 2_000)
@@ -89,6 +94,10 @@ class PipelineEndToEndTest(unittest.TestCase):
         state, _, _ = self._run("review_loop")
         self.assertTrue(state["ctl"]["verified"])
         self.assertEqual(state["ctl"]["review_loops"], 1)
+        diag = state["usage"]["diagnostics"]
+        self.assertEqual(diag["first_verify"], {"critical": 1})
+        self.assertEqual(diag["recovered"], 1)
+        self.assertEqual(diag["rework_by_stage"], {"code": 1, "verify": 1})
         outcomes = [(h["stage"], h["outcome"], h["next"]) for h in state["history"]]
         self.assertIn(("verify", "critical", "code"), outcomes)
         self.assertIn(("verify", "ok", "compact-pr"), outcomes)
@@ -218,6 +227,14 @@ class PipelineEndToEndTest(unittest.TestCase):
             st2 = start_run("Fix add(a, b) again", cfg2, repo_dir=repo2, no_push=True, no_watch=True)
             self.assertTrue(st2["ctl"]["verified"])
             self.assertNotIn("learned", st2)
+            for state in (st1, st2):
+                run = home / "runs" / state["run_id"]
+                obs = json.loads((run / "observations.json").read_text(encoding="utf-8"))
+                self.assertEqual(obs["diagnostics"], state["usage"]["diagnostics"])
+                self.assertNotIn("timeline", obs["diagnostics"])
+                self.assertEqual(obs["total"]["sessions"], len(calls1) - int(state is st2))
+                events = [json.loads(line) for line in (run / obs["events"]).read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(events, state["history"])
             calls2 = [json.loads(ln) for ln in log2.read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any(c["prompt_head"].startswith("# Stage: design") and c["has_learned_marker"] for c in calls2))
             self.assertFalse(any(c["prompt_head"].startswith("# Stage: learn") for c in calls2))
@@ -228,6 +245,15 @@ class PipelineEndToEndTest(unittest.TestCase):
     def test_verify_stall_routes_to_acceptance_and_review_crash_retries_in_place(self) -> None:
         # 1) Zero-diff retry with unchanged failing frozen check routes directly to acceptance (not design)
         state, _, calls = self._run("plan_defect_stall")
+        diag = state["usage"]["diagnostics"]
+        history = state["history"]
+        stalled = next(r["trace"] for r in history if r["outcome"] == "plan_defect")
+        previous = history[stalled["retry_of"] - 1]["trace"]
+        self.assertEqual(previous["tree"], stalled["tree"])
+        self.assertEqual(history[stalled["attempt_id"]]["trace"]["triggered_by"], stalled["attempt_id"])
+        self.assertTrue(diag["repeated"])
+        self.assertGreater(stalled["checks"]["cached_failures"], 0)
+        self.assertNotIn("broken frozen check", json.dumps(diag))
         self.assertTrue(state["ctl"]["verified"])
         self.assertTrue(any(h["stage"] == "verify" and h["outcome"] == "plan_defect" and h["next"] == "acceptance" for h in state["history"]))
         design_calls = [c for c in calls if c["prompt_head"].startswith("# Stage: design")]
@@ -237,6 +263,8 @@ class PipelineEndToEndTest(unittest.TestCase):
 
         # 2) verify.review process crash retries in-place without bouncing back to code
         st2, _, calls2 = self._run("review_crash_once")
+        logs = next(h["trace"]["session_logs"] for h in st2["history"] if h["stage"] == "verify")
+        self.assertEqual(len(set(logs)), 2)
         self.assertTrue(st2["ctl"]["verified"])
         code_calls = [c for c in calls2 if c["prompt_head"].startswith("# Stage: code")]
         rev_calls = [c for c in calls2 if c["prompt_head"].startswith("# Stage: verify (step: review")]

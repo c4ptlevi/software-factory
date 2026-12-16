@@ -29,6 +29,29 @@ def _init_repo(path: Path) -> Git:
 
 
 class GuardrailsAndSecurityTest(unittest.TestCase):
+    def test_diagnostics_weight_runs_equally_and_preserve_traces_on_backfill(self) -> None:
+        from unittest.mock import patch
+        from factory import metrics
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", FACTORY_HOME=tmp):
+            cfg = load_config()
+            for rid, outcomes in (("short", ["ok"]), ("long", ["fail", "fail", "fail", "ok"])):
+                folder = Path(tmp) / "runs" / rid
+                folder.mkdir(parents=True)
+                history = [{"stage": "verify", "outcome": outcome, "ts": f"2026-01-01T00:00:0{i}Z",
+                            "duration_sec": i + 1, "next": "code" if outcome == "fail" else "compact-pr",
+                            "trace": {"checks": {"cold": 1, "hit": 1, "skipped": 2}}}
+                           for i, outcome in enumerate(outcomes)]
+                (folder / "state.json").write_text(json.dumps({"run_id": rid, "history": history}), encoding="utf-8")
+            metrics.backfill(cfg)
+            metrics.backfill(cfg)
+            diag = metrics.summary(cfg)["diagnostics"]
+            self.assertEqual(diag["mean_rework_pct"], 37.5)
+            self.assertEqual(diag["repeated"], {"verify:fail": 2})
+            self.assertEqual(diag["cache_lookups"], 10)
+            self.assertEqual(diag["cache_hit_pct"], 50)
+            self.assertEqual(metrics.run_usage(cfg, "long")["diagnostics"]["timeline"][-1]["duration_sec"], 4)
+
     def test_seed_skills_valid_and_lean_is_optional_skill(self) -> None:
         report = validate_all(seed_skills_dir(FACTORY_ROOT))
         self.assertIn("lean-proving", report)
@@ -778,6 +801,10 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
                 ev_file = fac.run_dir / "design-0.jsonl"
                 ev_file.write_text(
                     json.dumps({"type": "session.model_change", "data": {"newModel": "gpt-6.2-sol", "reasoningEffort": "high"}}) + "\n"
+                    + json.dumps({"type": "assistant.turn_start"}) + "\n"
+                    + json.dumps({"type": "session.compaction_complete", "data": {"success": True}}) + "\n"
+                    + json.dumps({"type": "tool.execution_start", "data": {"toolCallId": "s0", "toolName": "skill", "arguments": {"skill": "design-doc"}}}) + "\n"
+                    + json.dumps({"type": "tool.execution_complete", "data": {"toolCallId": "s0", "success": False}}) + "\n"
                     + json.dumps({"type": "session.usage_checkpoint", "data": {"totalNanoAiu": 42_500_000_000, "totalPremiumRequests": 1.5}}) + "\n"
                     + json.dumps({"type": "tool.execution_start", "data": {"toolCallId": "s1", "toolName": "skill", "arguments": {"skill": "design-doc"}}}) + "\n"
                     + json.dumps({"type": "result", "sessionId": "sid-1", "exitCode": 0, "usage": {"premiumRequests": 1.5, "totalApiDurationMs": 2000, "sessionDurationMs": 4500, "codeChanges": {"linesAdded": 10, "linesRemoved": 2, "filesModified": ["a.py"]}}}) + "\n",
@@ -799,6 +826,12 @@ class GuardrailsAndSecurityTest(unittest.TestCase):
                 self.assertEqual(msum["compaction"]["compacted"], 1)
                 self.assertEqual(msum["compaction"]["net_lines"], 40)
                 self.assertEqual(msum["by_model"][0]["model"], "gpt-6.2-sol")
+                phase = msum["by_phase"][0]
+                self.assertEqual(phase["cached_input_pct"], 80)
+                self.assertEqual(phase["turns"], 1)
+                self.assertEqual(phase["context_compactions"], 1)
+                self.assertEqual(phase["repeat_calls"], 1)
+                self.assertEqual(phase["tool_error_pct"], 100)  # The second call has no completion.
                 self.assertEqual(msum["skills"], [("design-doc", 1)])
                 self.assertEqual(msum["mcps"], [("context7/docs", 1)])
                 # Usage & phase distribution UI box renders total time, credits, tokens, and phase breakdown

@@ -20,7 +20,7 @@ from unittest import mock
 
 from factory import control, metrics
 from factory.config import load_config
-from factory.copilot import AgentResult
+from factory.copilot import AgentResult, _parse_event
 from factory.vcs import Task
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -602,11 +602,34 @@ class SessionEngineEdgeTest(unittest.TestCase):
         calls: list = []
 
         def _agent(_prompt, _cfg, _cwd, **kw):
-            calls.append(kw)
+            calls.append({**kw, "prompt": _prompt})
             return results[len(calls) - 1]
         with mock.patch("factory.orchestrator.run_agent", side_effect=_agent):
             fac._run_agent_spec(label, cfg["stages"][label])
         return calls, fac.state["sessions"], chome
+
+    def test_fork_audits_current_stage_skill_decisions_without_retry(self) -> None:
+        state = {}
+        for cid, name, ok in (("a", "variant-and-parity-hunt", True), ("b", "empirical-experimentation", False)):
+            _parse_event(json.dumps({"type": "tool.execution_start", "data": {
+                "toolCallId": cid, "toolName": "skill", "arguments": {"skill": name}}}), [], False, state=state)
+            _parse_event(json.dumps({"type": "tool.execution_complete", "data": {
+                "toolCallId": cid, "success": ok}}), [], False, state=state)
+        _parse_event(json.dumps({"type": "assistant.message", "data": {"content":
+            "Skill skip: lean-proving - native parity test suffices\nSkill skip: security-review -   "}}),
+            [], False, state=state)
+        with mock.patch("factory.orchestrator.log") as log:
+            calls, sess, _ = self._run_stage("code", {"has_design": True, "design_id": "D", "design_rev": 1},
+                                              [AgentResult(0, "ok", 0.1, telemetry=state)])
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(sess["log"][-1]["ok"])
+        self.assertIn("Skill skip:", calls[0]["prompt"])
+        warning = next(c.args[0] for c in log.call_args_list if "confirmed load" in c.args[0])
+        self.assertIn("empirical-experimentation", warning)
+        self.assertIn("security-review", warning)
+        self.assertNotIn("variant-and-parity-hunt", warning)
+        self.assertNotIn("lean-proving", warning)
+        self.assertNotIn("design-doc", warning)
 
     def test_cli_reported_session_mismatch_is_recorded_as_fresh(self) -> None:
         calls, sess, _ = self._run_stage("design", {"has_design": True, "design_id": "D", "design_rev": 1},
