@@ -4,9 +4,19 @@ from __future__ import annotations
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
+from . import ui
 from .guardrails import GuardrailContext, _load_plan, _sha256, _worktree_fp, pr_guidance, pr_publication, resolution_gap
 from .util import read_json, write_json, write_text
 from .vcs import GitHub, Task
+
+
+class PublicationHeld(RuntimeError):
+    """An expected publication gate stopped the run, not an engine failure."""
+
+    def __init__(self, *reasons: str, pushed: bool = False):
+        self.reasons = reasons
+        self.pushed = pushed
+        super().__init__("; ".join(reasons))
 
 
 def validate_rules(ctx: GuardrailContext, plan: dict) -> list[str]:
@@ -55,19 +65,23 @@ def check_publication(ctx: GuardrailContext, state: dict, task: Task, gh: GitHub
     """Validate the exact commit and outgoing PR fields before any remote write."""
     existing, base, branch = state.get("pr"), state["base"], state["branch"]
     plan = _load_plan(ctx)
+    if state["ctl"]["verified"]:
+        ui.check_line("Verification", "pass", tier="publish")
     title, hold = pr_publication(ctx.repo_dir, verified=state["ctl"]["verified"], draft=draft and not existing)
     if hold:
-        raise RuntimeError(f"Publication held before push: {hold}")
+        raise PublicationHeld(hold)
+    ui.check_line("Repository submission policy", "pass", tier="publish")
     if not state["ctl"]["verified"] or "publication_rules" not in state or state["publication_rules"] != plan.get("publication"):
-        raise RuntimeError("Publication held: unverified revision or changed acceptance rules.")
+        raise PublicationHeld("Unverified revision or changed acceptance rules.")
     if ctx.git.changed_files():
-        raise RuntimeError("Publication held: uncommitted changes after checkpoint.")
+        raise PublicationHeld("Uncommitted changes after checkpoint.")
+    ui.check_line("Verified checkpoint and acceptance rules", "pass", tier="publish")
     if existing:
         live = gh.pr_view(state["repo"], existing["number"])
         actual_title = title or live["title"]
         base, draft = live["baseRefName"], live["isDraft"]
         if live["state"] != "OPEN" or live["headRefName"] != branch:
-            raise RuntimeError("Publication held: existing PR closed or head branch changed.")
+            raise PublicationHeld("Existing PR closed or head branch changed.")
     else:
         actual_title = title or task.title
     write_text(run_dir / "pr_title.txt", actual_title)
@@ -79,7 +93,8 @@ def check_publication(ctx: GuardrailContext, state: dict, task: Task, gh: GitHub
     write_json(run_dir / "publication.json", {"rules": plan.get("publication"), "errors": errors,
                                               "required_workflows": workflows})
     if errors:
-        raise RuntimeError("Publication held before push: " + "; ".join(errors))
+        raise PublicationHeld(*errors)
+    ui.check_line("PR content and verification evidence", "pass", tier="publish")
     return title if existing else actual_title, workflows
 
 

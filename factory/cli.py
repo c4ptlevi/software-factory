@@ -48,12 +48,14 @@ def _finish_run(state: dict, *, as_json: bool = False) -> int:
     if as_json:
         out = {"run_id": state["run_id"], "status": state["status"],
                "verified": state["ctl"]["verified"], "pr": state.get("pr")}
+        if state.get("publication_errors"):
+            out["publication_errors"] = state["publication_errors"]
         if state.get("elapsed_sec") is not None:
             out["elapsed_sec"] = state["elapsed_sec"]
         if state.get("usage"):
             out["usage"] = state["usage"]
         print(json.dumps(out, indent=2))
-    return 0 if state["ctl"]["verified"] else 1
+    return 0 if state["ctl"]["verified"] and state["status"] != "held" else 1
 
 
 def cmd_run(args: argparse.Namespace) -> int:

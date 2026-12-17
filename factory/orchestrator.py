@@ -19,7 +19,7 @@ from .guardrails import (
     GuardrailContext, GuardrailResult, _worktree_fp, evidence_digest, pr_guidance,
     render_pr_body, run_guardrails, submission_restriction,
 )
-from .publication import check_publication, validate_rules
+from .publication import PublicationHeld, check_publication, validate_rules
 from .skills import catalog_text, skill_instructions
 from .util import (
     IS_WINDOWS, append_jsonl, extract_json, log, new_run_id, now_iso, read_json, read_text,
@@ -795,8 +795,12 @@ class Factory:
             ctx = GuardrailContext(self.repo_dir, self.git, self.state["base_sha"], self.cfg, "publish")
             title, workflows = check_publication(ctx, self.state, self.task, gh, origin_repo, body, draft, self.run_dir)
             self.git.push(remote, self.state["branch"], force_with_lease=bool(ctl["rev"]))
-            if workflows and (pending := gh.pending_workflows(origin_repo, self.state["branch"], sha, workflows)):
-                raise RuntimeError(f"PR held for fork CI at {sha[:12]}: {', '.join(pending)}. Resume after success.")
+            ui.check_line("Branch pushed", "pass", sha[:12], tier="publish")
+            if workflows:
+                pending = gh.pending_workflows(origin_repo, self.state["branch"], sha, workflows)
+                if pending:
+                    raise PublicationHeld(f"Waiting for fork CI at {sha[:12]}: {', '.join(pending)}. Resume after success.", pushed=True)
+                ui.check_line("Required fork CI", "pass", tier="publish")
             if self.state.get("pr"):
                 gh.edit_pr(self.state["repo"], self.state["pr"]["number"], title=title or None, body=body)
             else:
@@ -1139,7 +1143,19 @@ class Factory:
                 elif stage == "publish":
                     self._compact_snap_path().unlink(missing_ok=True)
                     ui.stage_header("publish", done=self._done_stages("publish"))
-                    outcome = self._publish()
+                    try:
+                        outcome = self._publish()
+                    except PublicationHeld as hold:
+                        for reason in hold.reasons:
+                            ui.check_line(reason, "retry" if hold.pushed else "fail", tier="publish")
+                        self.state.update(status="held", publication_errors=list(hold.reasons))
+                        self.recorder.finish("held", stage, "none", time.monotonic() - st_t0, False)
+                        self._finalize_usage(t0, base_elapsed, finished=False)
+                        ui.banner("Publication held", [
+                            ("remote", "Branch pushed; PR not opened" if hold.pushed else "No push or PR changes"),
+                            ("run_id", self.run_id), ("log", str(log_path)),
+                        ])
+                        return self.state
                 elif stage == "watch":
                     outcome = self._watch()
                 else:
@@ -1321,6 +1337,7 @@ def resume_run(run_id: str, cfg: dict, *, from_stage: str | None = None,
     if not state:
         raise FileNotFoundError(f"run not found: {run_id}")
     state["status"] = "running"
+    state.pop("publication_errors", None)
     ctl = state.setdefault("ctl", control.start())
     ctl.setdefault("review_loops", 0)
     repo_dir = Path(state["repo_dir"])
